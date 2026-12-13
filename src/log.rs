@@ -1173,6 +1173,7 @@ mod tests {
         let session = &report.sessions[0];
         assert_eq!(session.compactions.len(), 1);
         assert_eq!(session.compactions[0].retained_from_turn_index, 1);
+        assert_eq!(session.compactions[0].first_kept_tool_round, None);
         assert_eq!(session.compactions[0].summary, "earlier context");
         assert_eq!(session.turns[1].rounds.len(), 2);
         assert_eq!(session.turns[1].tools.len(), 2);
@@ -1183,6 +1184,18 @@ mod tests {
                 .all(|pair| pair.result.is_some())
         );
         assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn parse_sessions_reads_split_compaction_round_boundaries() {
+        let trail = concat!(
+            "{\"event\":\"session_start\",\"ts_ms\":1,\"session_id\":\"sess-s\"}\n",
+            "{\"schema\":\"baton.exchange/v1\",\"event\":\"compaction\",\"ts_ms\":8,\"session_id\":\"sess-s\",\"turn_index\":1,\"retained_from_turn_index\":1,\"first_kept_tool_round\":2,\"summary\":\"span prefix\"}\n",
+            "{\"event\":\"session_end\",\"ts_ms\":9,\"session_id\":\"sess-s\",\"turns\":2}\n"
+        );
+        let report = parse_sessions(Cursor::new(trail)).expect("parses split compaction");
+        let session = &report.sessions[0];
+        assert_eq!(session.compactions[0].first_kept_tool_round, Some(2));
     }
 
     #[test]

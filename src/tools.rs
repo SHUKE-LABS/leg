@@ -324,6 +324,11 @@ struct ContextState {
 pub struct ContextCompaction {
     /// First session turn represented by the retained message suffix.
     pub retained_from_turn_index: u64,
+    /// When the compaction split the active span, the number of this turn's
+    /// leading tool rounds the summary replaces, counted from the still-kept
+    /// chain; resume skips them when replaying the split turn. `None` for a
+    /// complete-turn compaction.
+    pub split_first_kept_round: Option<u64>,
     /// Latest summary replacing the dropped history.
     pub summary: String,
 }
@@ -1217,6 +1222,8 @@ impl<T: Transport> ToolLoop<T> {
                     split,
                     compaction: Some(ContextCompaction {
                         retained_from_turn_index,
+                        split_first_kept_round: split
+                            .map(|(anchor, split_cut)| ((split_cut - anchor - 1) / 2) as u64),
                         summary: new_summary,
                     }),
                 });
@@ -3070,6 +3077,11 @@ pub(crate) mod tests {
             .expect("turn three fits after re-draining");
 
         assert_eq!(compactions.len(), 2);
+        // Turn one's split keeps the second round, so its first kept round is
+        // 1; turn two's split fires while the span holds a single round, so
+        // the whole chain stays and the boundary is 0.
+        assert_eq!(compactions[0].split_first_kept_round, Some(1));
+        assert_eq!(compactions[1].split_first_kept_round, Some(0));
         let requests = tool_loop.transport.requests.borrow();
         let first_split_request = &requests[2];
         assert!(

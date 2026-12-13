@@ -1174,6 +1174,7 @@ fn execute_exchange_session_core(
                         &session_id,
                         turn_index,
                         compaction.retained_from_turn_index,
+                        compaction.split_first_kept_round,
                         &compaction.summary,
                     ),
                 );
@@ -1752,6 +1753,7 @@ fn run_session_repl_with_warning_and_system_prompt(
                             &session_id,
                             turn_index,
                             compaction.retained_from_turn_index,
+                            compaction.split_first_kept_round,
                             &compaction.summary,
                         ),
                     );
@@ -2132,6 +2134,14 @@ fn select_and_rehydrate(
 
     let latest_compaction = record.compactions.last();
     let retained_from = latest_compaction.map(|event| event.retained_from_turn_index);
+    // Split compactions record how many leading tool rounds of the split turn
+    // their summary replaces; a turn split more than once sums the repeats.
+    let mut split_rounds: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for event in &record.compactions {
+        if let Some(rounds) = event.first_kept_tool_round {
+            *split_rounds.entry(event.turn_index).or_default() += rounds;
+        }
+    }
     let mut conversation = Conversation::new();
     let mut prior_turns = 0;
     let mut history_turn_indices = Vec::new();
@@ -2141,7 +2151,11 @@ fn select_and_rehydrate(
         {
             continue;
         }
-        if let Some(messages) = rehydrate_turn(turn) {
+        let skipped_rounds = turn
+            .request
+            .turn_index
+            .and_then(|index| split_rounds.get(&index).copied());
+        if let Some(messages) = rehydrate_turn(turn, skipped_rounds) {
             for message in messages {
                 conversation.push(message);
             }
@@ -2172,10 +2186,17 @@ fn select_and_rehydrate(
 /// user turn, each tool round's full assistant reply and its `tool_result`
 /// user turn, then the final reply (see [`run_session_repl_with_warning`]).
 ///
+/// `skipped_rounds` drops the turn's leading tool rounds — the prefix a
+/// split compaction summarized — keeping the anchor user message, the
+/// retained rounds, and the final reply.
+///
 /// `None` for a turn that contributed nothing to the live history — an
 /// `Error` or torn outcome — or whose tool results never all landed, since a
 /// `tool_use` without its `tool_result` is a history the provider rejects.
-fn rehydrate_turn(turn: &crate::log::SessionTurn) -> Option<Vec<Message>> {
+fn rehydrate_turn(
+    turn: &crate::log::SessionTurn,
+    skipped_rounds: Option<u64>,
+) -> Option<Vec<Message>> {
     let Some(Outcome::Ok {
         reply,
         content,
@@ -2191,7 +2212,10 @@ fn rehydrate_turn(turn: &crate::log::SessionTurn) -> Option<Vec<Message>> {
         &turn.request.prompt,
         &turn.request.content,
     )];
-    for round in &turn.rounds {
+    for (round_index, round) in turn.rounds.iter().enumerate() {
+        if skipped_rounds.is_some_and(|skip| (round_index as u64) < skip) {
+            continue;
+        }
         let results = round
             .iter()
             .filter_map(|block| match block {

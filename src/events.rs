@@ -316,6 +316,12 @@ pub enum ExchangeEvent {
         turn_index: u64,
         /// First turn retained after the summarized prefix.
         retained_from_turn_index: u64,
+        /// When the compaction split the active span, how many of that turn's
+        /// leading tool rounds the summary replaces (relative to the
+        /// still-kept chain; repeat splits sum per turn). `None` for a
+        /// complete-turn compaction.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        first_kept_tool_round: Option<u64>,
         /// Plain-text summary of the dropped history.
         summary: String,
     },
@@ -406,6 +412,11 @@ pub struct CompactionRecord {
     pub turn_index: u64,
     /// First turn retained after the summarized prefix.
     pub retained_from_turn_index: u64,
+    /// When the compaction split the active span, how many of that turn's
+    /// leading tool rounds the summary replaces; trails written before
+    /// active-span splitting lack the field. Repeat splits of one turn sum.
+    #[serde(default)]
+    pub first_kept_tool_round: Option<u64>,
     /// Plain-text summary of the dropped history.
     pub summary: String,
 }
@@ -417,6 +428,7 @@ impl ExchangeEvent {
         session_id: &str,
         turn_index: u64,
         retained_from_turn_index: u64,
+        first_kept_tool_round: Option<u64>,
         summary: &str,
     ) -> Self {
         ExchangeEvent::Compaction {
@@ -425,6 +437,7 @@ impl ExchangeEvent {
             session_id: session_id.to_string(),
             turn_index,
             retained_from_turn_index,
+            first_kept_tool_round,
             summary: summary.to_string(),
         }
     }
@@ -938,7 +951,8 @@ mod tests {
 
     #[test]
     fn compaction_event_serializes_the_resume_boundary() {
-        let event = ExchangeEvent::compaction(11, "sess-1", 5, 3, "keep the user's constraints");
+        let event =
+            ExchangeEvent::compaction(11, "sess-1", 5, 3, Some(2), "keep the user's constraints");
         let value = serde_json::to_value(event).expect("serializes");
         assert_eq!(value["schema"], SCHEMA);
         assert_eq!(value["event"], "compaction");
@@ -946,7 +960,12 @@ mod tests {
         assert_eq!(value["session_id"], "sess-1");
         assert_eq!(value["turn_index"], 5);
         assert_eq!(value["retained_from_turn_index"], 3);
+        assert_eq!(value["first_kept_tool_round"], 2);
         assert_eq!(value["summary"], "keep the user's constraints");
+
+        let complete = ExchangeEvent::compaction(12, "sess-1", 6, 6, None, "history only");
+        let value = serde_json::to_value(complete).expect("serializes");
+        assert!(value.get("first_kept_tool_round").is_none());
     }
 
     #[test]
