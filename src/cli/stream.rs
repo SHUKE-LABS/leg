@@ -347,6 +347,7 @@ fn execute_session_exchange_core<T: Transport, W: Write>(
                         &session_id,
                         turn_index,
                         compaction.retained_from_turn_index,
+                        compaction.split_first_kept_round,
                         &compaction.summary,
                     ),
                 );

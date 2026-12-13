@@ -2117,6 +2117,7 @@ fn select_and_rehydrate_uses_latest_compaction_summary_and_retained_suffix() {
                 session_id: "sess-compact".to_string(),
                 turn_index: 1,
                 retained_from_turn_index: 1,
+                first_kept_tool_round: None,
                 summary: "summary of turn zero".to_string(),
             }],
         }],
@@ -2194,6 +2195,114 @@ fn mid_turn_compaction_resume_keeps_tool_pairs_written_before_the_compaction_lin
             ),
             Message::assistant("done"),
         ]
+    );
+}
+
+#[test]
+fn split_compaction_resume_drops_the_summarized_prefix_rounds() {
+    let trail = concat!(
+        "{\"event\":\"session_start\",\"ts_ms\":1,\"session_id\":\"sess-split\"}\n",
+        "{\"event\":\"request\",\"ts_ms\":2,\"model\":\"m\",\"base_url\":\"u\",\"prompt\":\"old\",\"session_id\":\"sess-split\",\"turn_index\":0}\n",
+        "{\"event\":\"response_ok\",\"ts_ms\":3,\"duration_ms\":1,\"reply\":\"old done\",\"session_id\":\"sess-split\",\"turn_index\":0}\n",
+        "{\"event\":\"request\",\"ts_ms\":4,\"model\":\"m\",\"base_url\":\"u\",\"prompt\":\"active\",\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"event\":\"tool_round\",\"ts_ms\":5,\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}],\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"event\":\"tool_call\",\"ts_ms\":6,\"tool_use_id\":\"t1\",\"tool_name\":\"read\",\"input\":{},\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"event\":\"tool_result\",\"ts_ms\":7,\"tool_use_id\":\"t1\",\"tool_name\":\"read\",\"status\":\"completed\",\"result\":\"prefix result\",\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"schema\":\"baton.exchange/v1\",\"event\":\"compaction\",\"ts_ms\":8,\"session_id\":\"sess-split\",\"turn_index\":1,\"retained_from_turn_index\":1,\"first_kept_tool_round\":1,\"summary\":\"prefix summarized\"}\n",
+        "{\"event\":\"tool_round\",\"ts_ms\":9,\"content\":[{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"read\",\"input\":{}}],\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"event\":\"tool_call\",\"ts_ms\":10,\"tool_use_id\":\"t2\",\"tool_name\":\"read\",\"input\":{},\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"event\":\"tool_result\",\"ts_ms\":11,\"tool_use_id\":\"t2\",\"tool_name\":\"read\",\"status\":\"completed\",\"result\":\"kept result\",\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"event\":\"response_ok\",\"ts_ms\":12,\"duration_ms\":1,\"reply\":\"done\",\"session_id\":\"sess-split\",\"turn_index\":1}\n",
+        "{\"event\":\"session_end\",\"ts_ms\":13,\"session_id\":\"sess-split\",\"turns\":2}\n"
+    );
+    let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses trail");
+    assert!(report.warnings.is_empty());
+    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates split session");
+
+    assert_eq!(resumed.summary.as_deref(), Some("prefix summarized"));
+    assert_eq!(resumed.history_turn_indices, [1]);
+    assert_eq!(
+        resumed.conversation.messages(),
+        [
+            Message::user("active"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "t2".to_string(),
+                    name: "read".to_string(),
+                    input: serde_json::json!({}),
+                }]
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t2".to_string(),
+                    content: "kept result".to_string(),
+                    is_error: None,
+                }]
+            ),
+            Message::assistant("done"),
+        ],
+        "resume keeps the anchor, the kept round, and the reply — the summarized prefix never replays"
+    );
+}
+
+#[test]
+fn split_compaction_resume_sums_repeat_split_boundaries() {
+    let round = |ts_ms: u64, id: &str, result: &str| {
+        let mut lines = String::new();
+        lines.push_str(&format!("{{\"event\":\"tool_round\",\"ts_ms\":{ts_ms},\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"read\",\"input\":{{}}}}],\"session_id\":\"sess-again\",\"turn_index\":1}}\n"));
+        lines.push_str(&format!("{{\"event\":\"tool_call\",\"ts_ms\":{},\"tool_use_id\":\"{id}\",\"tool_name\":\"read\",\"input\":{{}},\"session_id\":\"sess-again\",\"turn_index\":1}}\n", ts_ms + 1));
+        lines.push_str(&format!("{{\"event\":\"tool_result\",\"ts_ms\":{},\"tool_use_id\":\"{id}\",\"tool_name\":\"read\",\"status\":\"completed\",\"result\":\"{result}\",\"session_id\":\"sess-again\",\"turn_index\":1}}\n", ts_ms + 2));
+        lines
+    };
+    let compaction = |ts_ms: u64, kept_round: u64| {
+        format!(
+            "{{\"schema\":\"baton.exchange/v1\",\"event\":\"compaction\",\"ts_ms\":{ts_ms},\"session_id\":\"sess-again\",\"turn_index\":1,\"retained_from_turn_index\":1,\"first_kept_tool_round\":{kept_round},\"summary\":\"split\"}}\n"
+        )
+    };
+    let trail = format!(
+        concat!(
+            "{{\"event\":\"session_start\",\"ts_ms\":1,\"session_id\":\"sess-again\"}}\n",
+            "{{\"event\":\"request\",\"ts_ms\":2,\"model\":\"m\",\"base_url\":\"u\",\"prompt\":\"active\",\"session_id\":\"sess-again\",\"turn_index\":1}}\n",
+            "{}{}{}{}{}",
+            "{{\"event\":\"response_ok\",\"ts_ms\":30,\"duration_ms\":1,\"reply\":\"done\",\"session_id\":\"sess-again\",\"turn_index\":1}}\n",
+            "{{\"event\":\"session_end\",\"ts_ms\":31,\"session_id\":\"sess-again\",\"turns\":2}}\n"
+        ),
+        round(3, "t1", "one"),
+        compaction(10, 1),
+        round(11, "t2", "two"),
+        compaction(20, 1),
+        round(21, "t3", "three"),
+    );
+    let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses trail");
+    assert!(report.warnings.is_empty());
+    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates");
+
+    assert_eq!(resumed.summary.as_deref(), Some("split"));
+    assert_eq!(
+        resumed.conversation.messages(),
+        [
+            Message::user("active"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "t3".to_string(),
+                    name: "read".to_string(),
+                    input: serde_json::json!({}),
+                }]
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t3".to_string(),
+                    content: "three".to_string(),
+                    is_error: None,
+                }]
+            ),
+            Message::assistant("done"),
+        ],
+        "repeat splits of one turn accumulate into the full skipped prefix"
     );
 }
 

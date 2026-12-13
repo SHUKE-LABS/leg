@@ -106,6 +106,26 @@ pub(crate) fn retained_group_count(messages: &[Message], active_start: usize, cu
         .count()
 }
 
+/// Starts of assistant tool-call rounds strictly inside the active span.
+///
+/// Cutting at one of these indexes keeps only complete tool-call/result
+/// rounds in the suffix, so a split compaction never isolates a tool result
+/// from its call. The active user message itself stays the anchor.
+pub(crate) fn active_span_split_boundaries(
+    messages: &[Message],
+    active_start: usize,
+) -> Vec<usize> {
+    (active_start.saturating_add(1)..messages.len())
+        .filter(|&index| {
+            messages[index].role == Role::Assistant
+                && messages[index]
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        })
+        .collect()
+}
+
 /// Adds a prior compaction summary as a system-context prefix.
 pub(crate) fn system_prompt_with_summary(
     system_prompt: Option<&str>,
@@ -204,6 +224,43 @@ mod tests {
         ];
         assert_eq!(historical_group_starts(&messages, 5), [0]);
         assert_eq!(cut_after_groups(&messages, 5, 1), Some(5));
+    }
+
+    #[test]
+    fn split_boundaries_are_assistant_tool_call_rounds_inside_the_span() {
+        let messages = vec![
+            Message::user("old"),
+            Message::assistant("historical reply"),
+            Message::user("active"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: "ok".into(),
+                    is_error: None,
+                }],
+            ),
+            Message::assistant("plain assistant text"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "t2".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                }],
+            ),
+        ];
+        assert_eq!(active_span_split_boundaries(&messages, 2), [3, 6]);
+        assert!(active_span_split_boundaries(&messages, 7).is_empty());
+        assert!(active_span_split_boundaries(&messages, 6).is_empty());
     }
 
     #[test]

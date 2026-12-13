@@ -16,8 +16,9 @@ use std::cell::RefCell;
 
 use crate::config::ContextBudget;
 use crate::context::{
-    baseline_tokens, calibrated_tokens, cut_after_groups, historical_group_starts,
-    project_tool_results, retained_group_count, summary_source, system_prompt_with_summary,
+    active_span_split_boundaries, baseline_tokens, calibrated_tokens, cut_after_groups,
+    historical_group_starts, project_tool_results, retained_group_count, summary_source,
+    system_prompt_with_summary,
 };
 use crate::error::Result;
 use crate::events::ToolStatus;
@@ -323,6 +324,11 @@ struct ContextState {
 pub struct ContextCompaction {
     /// First session turn represented by the retained message suffix.
     pub retained_from_turn_index: u64,
+    /// When the compaction split the active span, the number of this turn's
+    /// leading tool rounds the summary replaces, counted from the still-kept
+    /// chain; resume skips them when replaying the split turn. `None` for a
+    /// complete-turn compaction.
+    pub split_first_kept_round: Option<u64>,
     /// Latest summary replacing the dropped history.
     pub summary: String,
 }
@@ -1048,6 +1054,7 @@ impl<T: Transport> ToolLoop<T> {
                 baseline_tokens: 0,
                 cut: 0,
                 dropped_groups: 0,
+                split: None,
                 compaction: None,
             });
         };
@@ -1068,6 +1075,7 @@ impl<T: Transport> ToolLoop<T> {
                 baseline_tokens: baseline,
                 cut: 0,
                 dropped_groups: 0,
+                split: None,
                 compaction: None,
             });
         }
@@ -1079,7 +1087,17 @@ impl<T: Transport> ToolLoop<T> {
         }
 
         let starts = historical_group_starts(messages, active_start);
-        if starts.is_empty() {
+        let span_tokens = baseline_tokens(self.transport.estimate_input_bytes(
+            &projection[active_start.min(projection.len())..],
+            None,
+            streaming,
+        )?);
+        let split_boundaries = if span_tokens > budget.keep_recent_tokens && span_tokens <= usable {
+            active_span_split_boundaries(messages, active_start)
+        } else {
+            Vec::new()
+        };
+        if starts.is_empty() && split_boundaries.is_empty() {
             return Err(context_window_error(
                 "the active user turn and tool chain cannot fit within the usable context budget",
             ));
@@ -1112,25 +1130,75 @@ impl<T: Transport> ToolLoop<T> {
                 break;
             }
         }
-        let Some((mut groups_to_drop, mut cut)) = chosen else {
-            return Err(context_window_error(
-                "the active user turn and tool chain cannot fit after dropping complete historical turns",
-            ));
+        let walk = if split_boundaries.is_empty() {
+            None
+        } else {
+            Some(self.split_walk_boundary(
+                &projection,
+                streaming,
+                &split_boundaries,
+                budget.keep_recent_tokens,
+            )?)
+        };
+        let (chosen_groups, chosen_cut) = match chosen {
+            Some((groups_to_drop, cut)) => (groups_to_drop, cut),
+            None if walk.is_some() => (starts.len(), active_start),
+            None => {
+                return Err(context_window_error(
+                    "the active user turn and tool chain cannot fit after dropping complete historical turns",
+                ));
+            }
         };
 
+        // Candidate cuts in preference order: deeper complete-turn cuts first,
+        // then deeper split cuts. Inside the keep-recent band the split is
+        // mandatory on every candidate — a complete-turn cut alone would keep
+        // an oversized active span, which is exactly what splitting removes.
+        let mut candidates = Vec::new();
+        match walk {
+            Some(split_cut) => {
+                for groups_to_drop in chosen_groups..=starts.len() {
+                    let cut = cut_after_groups(messages, active_start, groups_to_drop)
+                        .expect("a cut count within the historical group count is valid");
+                    candidates.push((groups_to_drop, cut, Some((active_start, split_cut))));
+                }
+                for &boundary in split_boundaries.iter().filter(|&&b| b > split_cut) {
+                    candidates.push((chosen_groups, chosen_cut, Some((active_start, boundary))));
+                }
+                candidates.push((
+                    chosen_groups,
+                    chosen_cut,
+                    Some((active_start, messages.len())),
+                ));
+            }
+            None => {
+                for groups_to_drop in chosen_groups..=starts.len() {
+                    let cut = cut_after_groups(messages, active_start, groups_to_drop)
+                        .expect("a cut count within the historical group count is valid");
+                    candidates.push((groups_to_drop, cut, None));
+                }
+            }
+        }
+
         let summary_max = budget.reserve_tokens.min(4096) as u32;
-        loop {
+        for &(groups_to_drop, cut, split) in &candidates {
+            let dropped = split_summary_material(messages, cut, split);
+            if dropped.is_empty() {
+                // Nothing new to summarize (a re-entry after an equivalent
+                // cut); this candidate cannot shrink the request further.
+                continue;
+            }
             let prior_summary = state.summary.clone();
             let new_summary = self.generate_summary(
                 prior_summary.as_deref(),
-                &messages[..cut],
+                &dropped,
                 summary_max,
                 usable,
                 &mut state.calibration_factor,
                 attempts,
             )?;
             let system_prompt = system_prompt_with_summary(base_prompt, Some(&new_summary));
-            let tail = project_tool_results(&messages[cut..]);
+            let tail = compacted_kept(messages, cut, split);
             let request_baseline = baseline_tokens(self.transport.estimate_input_bytes(
                 &tail,
                 system_prompt.as_deref(),
@@ -1151,21 +1219,49 @@ impl<T: Transport> ToolLoop<T> {
                     baseline_tokens: request_baseline,
                     cut,
                     dropped_groups: groups_to_drop,
+                    split,
                     compaction: Some(ContextCompaction {
                         retained_from_turn_index,
+                        split_first_kept_round: split
+                            .map(|(anchor, split_cut)| ((split_cut - anchor - 1) / 2) as u64),
                         summary: new_summary,
                     }),
                 });
             }
-            if groups_to_drop >= starts.len() {
-                return Err(context_window_error(
-                    "the active user turn, retained summary, and required provider framing exceed the usable context budget",
-                ));
-            }
-            groups_to_drop += 1;
-            cut = cut_after_groups(messages, active_start, groups_to_drop)
-                .expect("the next complete historical group boundary exists");
         }
+        Err(context_window_error(
+            "the active user turn, retained summary, and required provider framing exceed the usable context budget",
+        ))
+    }
+
+    /// Walks the split boundaries deepest-first, accumulating per-round token
+    /// estimates until `keep_recent_tokens` is reached, and returns the
+    /// boundary where the kept chain crosses it. When the whole chain stays
+    /// under the target the shallowest boundary is returned, keeping the most
+    /// recent context that still honors the budget.
+    fn split_walk_boundary(
+        &self,
+        messages: &[Message],
+        streaming: bool,
+        boundaries: &[usize],
+        keep_recent_tokens: u64,
+    ) -> Result<usize> {
+        let mut accumulated = 0;
+        let mut boundary_position = boundaries[0];
+        let mut chunk_end = messages.len();
+        for &boundary in boundaries.iter().rev() {
+            accumulated += baseline_tokens(self.transport.estimate_input_bytes(
+                &messages[boundary..chunk_end],
+                None,
+                streaming,
+            )?);
+            boundary_position = boundary;
+            if accumulated >= keep_recent_tokens {
+                break;
+            }
+            chunk_end = boundary;
+        }
+        Ok(boundary_position)
     }
 
     fn generate_summary(
@@ -1256,12 +1352,28 @@ impl<T: Transport> ToolLoop<T> {
         prepared: &mut PreparedContext,
         context_call: &mut Option<ContextCall<'_>>,
     ) {
-        if prepared.cut == 0 {
+        if prepared.cut == 0 && prepared.split.is_none() {
             return;
         }
-        messages.drain(..prepared.cut);
+        if let Some((anchor, split_cut)) = prepared.split
+            && anchor + 1 < split_cut
+        {
+            // Remove the summarized span prefix before the group cut so the
+            // lower group-cut index stays valid. The prefix is dropped from
+            // this invocation only: the caller re-appends just the kept
+            // transcript, so the summarized prefix never re-enters history.
+            messages.drain(anchor + 1..split_cut);
+        }
+        if prepared.cut > 0 {
+            messages.drain(..prepared.cut);
+        }
         *active_start = active_start.saturating_sub(prepared.cut);
-        *transcript_start = transcript_start.saturating_sub(prepared.cut);
+        let split_len = prepared
+            .split
+            .map_or(0, |(anchor, split_cut)| split_cut - anchor - 1);
+        *transcript_start = transcript_start
+            .saturating_sub(prepared.cut)
+            .saturating_sub(split_len);
         state.dropped_groups = state.dropped_groups.saturating_add(prepared.dropped_groups);
         if let Some(compaction) = prepared.compaction.take() {
             state.summary = Some(compaction.summary.clone());
@@ -1307,9 +1419,47 @@ struct PreparedContext {
     system_prompt: Option<String>,
     use_configured_prompt: bool,
     baseline_tokens: u64,
+    /// First message of the retained suffix in invocation-local indexes; a
+    /// complete historical-turn boundary.
     cut: usize,
+    /// Complete historical groups dropped by this compaction.
     dropped_groups: usize,
+    /// Intra-span split `(anchor, cut)` in invocation-local indexes: the
+    /// active user message stays the anchor and `messages[anchor+1..cut]` is
+    /// summarized away.
+    split: Option<(usize, usize)>,
     compaction: Option<ContextCompaction>,
+}
+
+/// The retained request for a candidate cut: complete historical turns after
+/// `cut`, the anchor user message, and — for a split — the complete
+/// tool-call/result chain from the split cut, all with capped tool results.
+fn compacted_kept(messages: &[Message], cut: usize, split: Option<(usize, usize)>) -> Vec<Message> {
+    let mut kept = Vec::new();
+    match split {
+        Some((anchor, split_cut)) => {
+            kept.extend_from_slice(&messages[cut..anchor]);
+            kept.push(messages[anchor].clone());
+            kept.extend_from_slice(&messages[split_cut..]);
+        }
+        None => kept.extend_from_slice(&messages[cut..]),
+    }
+    project_tool_results(&kept)
+}
+
+/// The dropped material a candidate cut summarizes: complete historical turns
+/// before `cut` plus, for a split, the active-span prefix after the anchor.
+/// The anchor itself is retained verbatim, never summarized twice.
+fn split_summary_material(
+    messages: &[Message],
+    cut: usize,
+    split: Option<(usize, usize)>,
+) -> Vec<Message> {
+    let mut dropped = messages[..cut].to_vec();
+    if let Some((anchor, split_cut)) = split {
+        dropped.extend_from_slice(&messages[anchor + 1..split_cut]);
+    }
+    dropped
 }
 
 fn hook_prompt(history: &[Message]) -> String {
@@ -1592,6 +1742,33 @@ pub(crate) mod tests {
                 serde_json::json!({"type":"object", "properties":{"path":{"type":"string"}}}),
             ),
             Box::new(LargeResultTool(result)),
+        );
+        registry
+    }
+
+    /// A read tool whose results come back in call order, one per invocation.
+    struct SequenceResultTool(std::rc::Rc<std::cell::RefCell<VecDeque<String>>>);
+
+    impl ToolHandler for SequenceResultTool {
+        fn call(&self, _input: &serde_json::Value) -> std::result::Result<String, String> {
+            self.0
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| "no scripted result left".to_string())
+        }
+    }
+
+    pub(crate) fn sequence_result_registry(results: Vec<String>) -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            ToolSpec::new(
+                "read",
+                "Read a file.",
+                serde_json::json!({"type":"object", "properties":{"path":{"type":"string"}}}),
+            ),
+            Box::new(SequenceResultTool(std::rc::Rc::new(
+                std::cell::RefCell::new(results.into()),
+            ))),
         );
         registry
     }
@@ -2614,6 +2791,450 @@ pub(crate) mod tests {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
         }));
+    }
+
+    /// Builds one completed historical turn: user prompt plus text reply.
+    fn historical_turn(prompt: &str) -> [Message; 2] {
+        [Message::user(prompt), Message::assistant("old answer")]
+    }
+
+    /// Every retained tool result keeps its matching call, in order.
+    fn assert_paired_tool_rounds(request: &CapturedContextRequest) {
+        let tool_use_ids = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let result_ids = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tool_use_ids, result_ids, "tool calls and results pair up");
+    }
+
+    #[test]
+    fn split_compacts_oversized_active_span_at_a_tool_call_boundary() {
+        let big = "x".repeat(2_501);
+        let transport = BudgetTransport::new(vec![
+            Ok(tool_use_reply("t1", "read")),
+            Ok(tool_use_reply("t2", "read")),
+            Ok(AssistantReply::new("done")),
+        ]);
+        let tool_loop = ToolLoop::new(
+            transport,
+            sequence_result_registry(vec![big.clone(), big.clone()]),
+            None,
+        )
+        .with_context_budget(Some(context_budget(2_300, 300, 500)));
+        let (first, second) = (
+            historical_turn(&"old context ".repeat(100)),
+            historical_turn(&"second old turn ".repeat(100)),
+        );
+        let history = vec![
+            first[0].clone(),
+            first[1].clone(),
+            second[0].clone(),
+            second[1].clone(),
+            Message::user("active request"),
+        ];
+        let mut compactions = Vec::new();
+        tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-split", 2),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("the oversized active span splits instead of failing");
+
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            assert_paired_tool_rounds(request);
+            assert!(
+                baseline_tokens(request.estimated_bytes) <= 2_000,
+                "every retained request stays within the usable budget"
+            );
+        }
+        // The split keeps the anchor plus the cut-to-end chain only: the
+        // historical turns and the first oversized round are summarized.
+        assert_eq!(
+            requests[2]
+                .messages
+                .iter()
+                .filter(|message| message.text().contains("active request"))
+                .count(),
+            1,
+            "the active user message stays exactly once as the anchor"
+        );
+        assert!(
+            !requests[2]
+                .messages
+                .iter()
+                .any(|message| message.text().contains("old context"))
+        );
+        assert!(
+            !requests[2]
+                .messages
+                .iter()
+                .any(|message| message.text().contains(&big[..2_000]))
+        );
+        assert_eq!(
+            requests[2]
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["t2"],
+            "the retained chain starts at an assistant tool-call boundary"
+        );
+
+        assert_eq!(compactions.len(), 1);
+        assert_eq!(compactions[0].retained_from_turn_index, 2);
+
+        let summaries = tool_loop.transport.summaries.borrow();
+        assert!(!summaries.is_empty());
+        let source = summaries
+            .iter()
+            .flat_map(|summary| summary.messages.iter())
+            .map(Message::text)
+            .collect::<String>();
+        assert!(
+            source.contains("old context") && source.contains("second old turn"),
+            "both historical turns are summarized"
+        );
+        assert!(
+            source.contains(&big[..2_000]),
+            "the dropped active-span prefix round is summarized with its truncated result"
+        );
+        assert!(
+            !source.contains("active request"),
+            "the anchor user message is retained verbatim, never summarized"
+        );
+    }
+
+    #[test]
+    fn split_keeps_two_complete_tool_rounds_within_the_keep_recent_budget() {
+        let big = "x".repeat(2_501);
+        let transport = BudgetTransport::new(vec![
+            Ok(tool_use_reply("t1", "read")),
+            Ok(tool_use_reply("t2", "read")),
+            Ok(tool_use_reply("t3", "read")),
+            Ok(AssistantReply::new("done")),
+        ]);
+        let tool_loop = ToolLoop::new(
+            transport,
+            sequence_result_registry(vec![big.clone(), big.clone(), big.clone()]),
+            None,
+        )
+        .with_context_budget(Some(context_budget(3_300, 300, 1_000)));
+        let (first, second) = (
+            historical_turn(&"old context ".repeat(100)),
+            historical_turn(&"second old turn ".repeat(100)),
+        );
+        let history = vec![
+            first[0].clone(),
+            first[1].clone(),
+            second[0].clone(),
+            second[1].clone(),
+            Message::user("active request"),
+        ];
+        let mut compactions = Vec::new();
+        tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-multiround", 2),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("the multi-round span splits at a legal boundary");
+
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(requests.len(), 4);
+        let kept_ids = requests[3]
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kept_ids,
+            ["t2", "t3"],
+            "the walk-back keeps two complete rounds and drops the older prefix"
+        );
+        assert_paired_tool_rounds(&requests[3]);
+        assert!(
+            !requests[3]
+                .messages
+                .iter()
+                .any(|message| message.text().contains("old context"))
+        );
+        assert!(
+            requests[3]
+                .messages
+                .iter()
+                .filter(|message| message.text().contains("active request"))
+                .count()
+                == 1
+        );
+        assert_eq!(compactions.len(), 1);
+        assert!(
+            baseline_tokens(requests[3].estimated_bytes) <= 3_000,
+            "the retained request stays within the usable budget"
+        );
+    }
+
+    #[test]
+    fn split_summaries_are_never_resent_by_later_turns_or_splits() {
+        let big = "x".repeat(2_501);
+        let transport = BudgetTransport::new(vec![
+            Ok(tool_use_reply("t1", "read")),
+            Ok(tool_use_reply("t2", "read")),
+            Ok(AssistantReply::new("turn one done")),
+            Ok(tool_use_reply("t3", "read")),
+            Ok(tool_use_reply("t4", "read")),
+            Ok(AssistantReply::new("turn two done")),
+            Ok(AssistantReply::new("turn three done")),
+        ]);
+        let tool_loop = ToolLoop::new(
+            transport,
+            sequence_result_registry(vec![big.clone(), big.clone(), big.clone(), big.clone()]),
+            None,
+        )
+        .with_context_budget(Some(context_budget(2_300, 300, 500)));
+        let (first, second) = (
+            historical_turn(&"old context ".repeat(60)),
+            historical_turn(&"second old turn ".repeat(60)),
+        );
+        let mut history = vec![first[0].clone(), first[1].clone()];
+        let mut compactions = Vec::new();
+
+        // Turn one: a two-round span pushes the request over budget and the
+        // span splits, keeping the anchor plus the second round.
+        history.extend_from_slice(&second);
+        history.push(Message::user("first active request"));
+        let outcome = tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-redrain", 2),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("turn one splits");
+        history.extend(outcome.transcript);
+        history.push(Message::assistant("turn one done"));
+
+        // Turn two: the re-drained history already excludes the summarized
+        // prefix; a second split fires inside this turn's own span.
+        history.push(Message::user("second active request"));
+        let outcome = tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-redrain", 3),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("turn two splits again");
+        history.extend(outcome.transcript);
+        history.push(Message::assistant("turn two done"));
+
+        // Turn three: later complete-turn drops cover the earlier split turn;
+        // the request must never resurrect any summarized material.
+        history.push(Message::user("third active request"));
+        tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-redrain", 4),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("turn three fits after re-draining");
+
+        assert_eq!(compactions.len(), 2);
+        // Turn one's split keeps the second round, so its first kept round is
+        // 1; turn two's split fires while the span holds a single round, so
+        // the whole chain stays and the boundary is 0.
+        assert_eq!(compactions[0].split_first_kept_round, Some(1));
+        assert_eq!(compactions[1].split_first_kept_round, Some(0));
+        let requests = tool_loop.transport.requests.borrow();
+        let first_split_request = &requests[2];
+        assert!(
+            !first_split_request
+                .messages
+                .iter()
+                .any(|message| message.text().contains(&big[..2_000]))
+        );
+        let final_request = requests.last().unwrap();
+        for summarized in [
+            "old context",
+            "second old turn",
+            "first active request",
+            &big[..2_000],
+        ] {
+            assert!(
+                !final_request
+                    .messages
+                    .iter()
+                    .any(|message| message.text().contains(summarized)),
+                "summarized material must not re-enter later requests: {summarized}"
+            );
+        }
+        assert!(
+            final_request
+                .messages
+                .iter()
+                .filter(|message| message.text().contains("second active request"))
+                .count()
+                == 1
+        );
+        assert!(baseline_tokens(final_request.estimated_bytes) <= 2_000);
+    }
+
+    #[test]
+    fn resumed_split_turn_replays_with_restored_summary_without_duplication() {
+        let big = "x".repeat(2_501);
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("resumed"))]);
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(2_300, 300, 500)));
+        tool_loop.set_context_summary(Some("summary of the split turn's prefix".to_string()));
+        tool_loop.set_context_history_turn_indices(vec![7]);
+        let history = vec![
+            Message::user("resumed active request"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({"path": "f.txt"}),
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: big,
+                    is_error: None,
+                }],
+            ),
+            Message::assistant("turn done"),
+            Message::user("next request"),
+        ];
+        let mut compactions = Vec::new();
+        tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-resumed-split", 8),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("the replayed turn fits beside the restored summary");
+
+        assert!(compactions.is_empty(), "resume adds no new compaction");
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        let prompt = requests[0].system_prompt.as_deref().unwrap();
+        assert!(
+            prompt.starts_with("Earlier conversation summary:\nsummary of the split turn's prefix")
+        );
+        assert_eq!(requests[0].messages, project_tool_results(&history));
+    }
+
+    #[test]
+    fn short_active_span_compacts_only_complete_history_without_splitting() {
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("done"))]);
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(1_200, 200, 400)));
+        let history = vec![
+            Message::user("old context ".repeat(300)),
+            Message::assistant("old answer"),
+            Message::user("small active request"),
+        ];
+        let mut compactions = Vec::new();
+        tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-short-span", 1),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("history compacts, short span stays whole");
+
+        assert_eq!(compactions.len(), 1);
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].messages,
+            [Message::user("small active request")],
+            "a short active span is never split"
+        );
+        assert!(
+            !tool_loop.transport.summaries.borrow()[0].messages[0]
+                .text()
+                .contains("small active request"),
+            "the active user message is not summarized when no split fires"
+        );
+    }
+
+    #[test]
+    fn active_span_over_the_usable_budget_still_fails_with_history() {
+        let result = "x".repeat(2_501);
+        let transport = BudgetTransport::new(vec![Ok(tool_use_reply("t1", "read"))]);
+        let tool_loop = ToolLoop::new(transport, large_result_registry(result.clone()), None)
+            .with_context_budget(Some(context_budget(900, 200, 100)));
+        let history = vec![
+            Message::user("old context ".repeat(30)),
+            Message::assistant("old answer"),
+            Message::user("active request"),
+        ];
+        let mut compactions = Vec::new();
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-oversized-span", 1),
+            &mut |_| {},
+            &mut |event| compactions.push(event),
+        );
+
+        let error = call.result.unwrap_err();
+        assert_eq!(error.kind(), "context_window");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot fit after dropping complete historical turns"),
+            "an active span over the usable budget keeps the stable error"
+        );
+        assert!(compactions.is_empty());
+        assert_eq!(tool_loop.transport.requests.borrow().len(), 1);
     }
 
     #[test]
