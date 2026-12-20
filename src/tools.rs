@@ -57,7 +57,7 @@ mod edit;
 mod hook_runtime;
 mod pretool;
 mod process;
-mod read;
+pub(crate) mod read;
 mod skills;
 mod write;
 

@@ -201,7 +201,7 @@ fn read_window(text: &str, offset: Option<u64>, limit: Option<u64>) -> Result<St
             let last_display = first_display + lines - 1;
             let limit_note = match by {
                 TruncatedBy::Lines => String::new(),
-                TruncatedBy::Bytes => format!(" ({} limit)", format_size(MAX_BYTES)),
+                TruncatedBy::Bytes => byte_limit_note(),
             };
             format!(
                 "{content}\n\n[Showing lines {first_display}-{last_display} of \
@@ -271,6 +271,14 @@ fn truncate_head(content: &str) -> Truncation {
         lines: kept,
         by,
     }
+}
+
+/// The parenthetical note `read` appends when its byte cap truncated a window.
+///
+/// The tool-result projection recognises this exact note, so the two stay
+/// in one place.
+pub(crate) fn byte_limit_note() -> String {
+    format!(" ({} limit)", format_size(MAX_BYTES))
 }
 
 /// Renders a byte count as `B`, `KB` or `MB` with one decimal.

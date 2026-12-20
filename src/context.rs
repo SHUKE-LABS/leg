@@ -1,6 +1,7 @@
 //! Context-window projection helpers shared by the tool loop and resume path.
 
 use crate::model::{ContentBlock, Message, Role};
+use crate::tools::read::byte_limit_note;
 
 /// Marker appended after a projected tool result exceeds its source cap.
 pub const TOOL_RESULT_TRUNCATION_MARKER: &str = "\n[tool result truncated by leg]";
@@ -100,36 +101,52 @@ fn parse_read_footer(inner: &str) -> Option<ReadFooter> {
         let (first, last) = range.split_once('-')?;
         let first: usize = first.parse().ok()?;
         let last: usize = last.parse().ok()?;
-        if last < first {
-            return None;
-        }
         let (total, note) = split_leading_usize(tail)?;
-        if total < last {
-            return None;
-        }
         let next: usize = next.parse().ok()?;
-        if next != last.saturating_add(1) {
-            return None;
-        }
-        return Some(ReadFooter::ShowingLines {
-            first,
-            last,
-            total,
-            note: note.to_string(),
-        });
+        return canonical_showing_lines(first, last, total, note, next);
     }
     if let Some((head, tail)) = inner.split_once(" more lines in file. Use offset=") {
         let remaining: usize = head.parse().ok()?;
-        if remaining == 0 {
+        let next = tail.strip_suffix(" to continue.")?;
+        let next: usize = next.parse().ok()?;
+        if remaining == 0 || next == 0 {
             return None;
         }
-        let next = tail.strip_suffix(" to continue.")?;
-        let _: usize = next.parse().ok()?;
         return Some(ReadFooter::MoreLines {
             text: format!("[{inner}]"),
         });
     }
     None
+}
+
+/// Accepts a `Showing lines` footer only in the exact shape `read` emits.
+///
+/// The line numbers must be canonical (`read` counts from 1 and points the
+/// next offset right after the last shown line) and the note must be the
+/// byte-limit note or nothing at all. Anything else is unrelated output
+/// that must keep the plain prefix-plus-marker truncation.
+fn canonical_showing_lines(
+    first: usize,
+    last: usize,
+    total: usize,
+    note: &str,
+    next: usize,
+) -> Option<ReadFooter> {
+    if first == 0 || last < first || total < last {
+        return None;
+    }
+    if next != last.checked_add(1)? {
+        return None;
+    }
+    if !note.is_empty() && note != byte_limit_note() {
+        return None;
+    }
+    Some(ReadFooter::ShowingLines {
+        first,
+        last,
+        total,
+        note: note.to_string(),
+    })
 }
 
 /// Splits `{head}. Use offset={next} to continue.` into its two parts.
@@ -206,7 +223,7 @@ fn project_read_footer(body: &str, footer: &ReadFooter) -> Option<String> {
 fn showing_lines_footer(first: usize, last: usize, total: usize, note: &str) -> String {
     format!(
         "[Showing lines {first}-{last} of {total}{note}. Use offset={} to continue.]",
-        last + 1
+        last.saturating_add(1)
     )
 }
 
@@ -543,6 +560,37 @@ mod tests {
             format!(
                 "{}{TOOL_RESULT_TRUNCATION_MARKER}",
                 near_miss.chars().take(2_000).collect::<String>()
+            )
+        );
+    }
+
+    #[test]
+    fn a_malformed_note_is_not_read_as_a_continuation_footer() {
+        let content = format!(
+            "{}\n\n[Showing lines 1-2 of 2 unrelated text. Use offset=3 to continue.]",
+            read_body(30, 100)
+        );
+        assert_eq!(
+            truncate_tool_result(&content),
+            format!(
+                "{}{TOOL_RESULT_TRUNCATION_MARKER}",
+                content.chars().take(2_000).collect::<String>()
+            )
+        );
+    }
+
+    #[test]
+    fn overflowing_line_numbers_are_rejected_without_panicking() {
+        let content = format!(
+            "{}\n\n[Showing lines 1-18446744073709551615 of 18446744073709551615. Use \
+             offset=18446744073709551615 to continue.]",
+            read_body(30, 100)
+        );
+        assert_eq!(
+            truncate_tool_result(&content),
+            format!(
+                "{}{TOOL_RESULT_TRUNCATION_MARKER}",
+                content.chars().take(2_000).collect::<String>()
             )
         );
     }
