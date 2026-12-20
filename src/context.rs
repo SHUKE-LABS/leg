@@ -99,16 +99,16 @@ fn parse_read_footer(inner: &str) -> Option<ReadFooter> {
         let (head, next) = split_continue_suffix(rest)?;
         let (range, tail) = head.split_once(" of ")?;
         let (first, last) = range.split_once('-')?;
-        let first: usize = first.parse().ok()?;
-        let last: usize = last.parse().ok()?;
+        let first = parse_canonical_usize(first)?;
+        let last = parse_canonical_usize(last)?;
         let (total, note) = split_leading_usize(tail)?;
-        let next: usize = next.parse().ok()?;
+        let next = parse_canonical_usize(next)?;
         return canonical_showing_lines(first, last, total, note, next);
     }
     if let Some((head, tail)) = inner.split_once(" more lines in file. Use offset=") {
-        let remaining: usize = head.parse().ok()?;
+        let remaining = parse_canonical_usize(head)?;
         let next = tail.strip_suffix(" to continue.")?;
-        let next: usize = next.parse().ok()?;
+        let next = parse_canonical_usize(next)?;
         if remaining == 0 || next == 0 {
             return None;
         }
@@ -164,7 +164,16 @@ fn split_leading_usize(text: &str) -> Option<(usize, &str)> {
     if end == 0 {
         return None;
     }
-    Some((text[..end].parse().ok()?, &text[end..]))
+    Some((parse_canonical_usize(&text[..end])?, &text[end..]))
+}
+
+/// Parses a decimal number in its canonical spelling.
+///
+/// `read` renders line numbers with `Display`, so a leading zero never
+/// appears; a non-canonical spelling means the text is not a `read` footer.
+fn parse_canonical_usize(text: &str) -> Option<usize> {
+    let value: usize = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
 }
 
 /// Rebuilds a projected result that keeps a `read` continuation footer.
@@ -593,6 +602,24 @@ mod tests {
                 content.chars().take(2_000).collect::<String>()
             )
         );
+    }
+
+    #[test]
+    fn non_canonical_line_numbers_are_not_read_as_continuation_footers() {
+        for footer in [
+            "[Showing lines 01-02 of 02. Use offset=03 to continue.]",
+            "[01 more lines in file. Use offset=03 to continue.]",
+        ] {
+            let content = format!("{}\n\n{footer}", read_body(30, 100));
+            assert_eq!(
+                truncate_tool_result(&content),
+                format!(
+                    "{}{TOOL_RESULT_TRUNCATION_MARKER}",
+                    content.chars().take(2_000).collect::<String>()
+                ),
+                "{footer}"
+            );
+        }
     }
 
     #[test]
