@@ -481,6 +481,31 @@ mod tests {
     }
 
     #[test]
+    fn truncated_projection_keeps_the_showing_lines_footer() {
+        let file = vec!["y".repeat(100); 3_000].join("\n");
+        let out = read(&file, serde_json::json!({})).unwrap();
+        assert!(out.contains("Showing lines 1-"), "{out}");
+        let projected = crate::context::truncate_tool_result(&out);
+        assert!(projected.contains(crate::context::TOOL_RESULT_TRUNCATION_MARKER));
+        assert!(projected.contains("Use offset="), "{projected}");
+        assert!(projected.contains("to continue."), "{projected}");
+    }
+
+    #[test]
+    fn truncated_projection_keeps_the_more_lines_footer() {
+        let file = vec!["y".repeat(100); 3_000].join("\n");
+        let out = read(&file, serde_json::json!({"limit": 100})).unwrap();
+        assert!(out.contains("more lines in file"), "{out}");
+        let projected = crate::context::truncate_tool_result(&out);
+        assert!(projected.contains(crate::context::TOOL_RESULT_TRUNCATION_MARKER));
+        assert!(projected.contains("more lines in file"), "{projected}");
+        assert!(
+            projected.contains("Use offset=101 to continue."),
+            "{projected}"
+        );
+    }
+
+    #[test]
     fn trailing_newline_is_not_charged_to_the_byte_cap() {
         let file = format!("{}\n", "x".repeat(MAX_BYTES));
         assert_eq!(read(&file, serde_json::json!({})).unwrap(), file);

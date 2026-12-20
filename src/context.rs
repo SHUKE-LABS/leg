@@ -46,17 +46,182 @@ fn project_blocks(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
 }
 
 /// Truncates by Unicode scalar values, then appends leg's exact marker.
+///
+/// A `read` result whose tail carries a continuation footer keeps that footer
+/// after the marker, so the model still learns where to resume.
 pub(crate) fn truncate_tool_result(content: &str) -> String {
+    if content.chars().count() <= TOOL_RESULT_SOURCE_LIMIT {
+        return content.to_string();
+    }
+    if let Some((body, footer)) = split_read_footer(content)
+        && let Some(projected) = project_read_footer(body, &footer)
+    {
+        return projected;
+    }
     let mut chars = content.chars();
     let prefix = chars
         .by_ref()
         .take(TOOL_RESULT_SOURCE_LIMIT)
         .collect::<String>();
-    if chars.next().is_some() {
-        format!("{prefix}{TOOL_RESULT_TRUNCATION_MARKER}")
-    } else {
-        content.to_string()
+    format!("{prefix}{TOOL_RESULT_TRUNCATION_MARKER}")
+}
+
+/// A `read` continuation footer recognised at the tail of a tool result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadFooter {
+    /// `[Showing lines {first}-{last} of {total}{note}. Use offset={next} to continue.]`
+    ShowingLines {
+        first: usize,
+        last: usize,
+        total: usize,
+        note: String,
+    },
+    /// `[{remaining} more lines in file. Use offset={next} to continue.]`, kept verbatim.
+    MoreLines { text: String },
+}
+
+/// Splits a `read` result into its body and its trailing continuation footer.
+///
+/// Only the two shapes `read` emits are recognised; anything else falls back
+/// to the plain prefix-plus-marker truncation.
+fn split_read_footer(content: &str) -> Option<(&str, ReadFooter)> {
+    let at = content.rfind("\n\n[")?;
+    let tail = &content[at + 2..];
+    let inner = tail.strip_prefix('[')?.strip_suffix(']')?;
+    let footer = parse_read_footer(inner)?;
+    Some((&content[..at], footer))
+}
+
+/// Parses the inner text of a `read` continuation footer.
+fn parse_read_footer(inner: &str) -> Option<ReadFooter> {
+    if let Some(rest) = inner.strip_prefix("Showing lines ") {
+        let (head, next) = split_continue_suffix(rest)?;
+        let (range, tail) = head.split_once(" of ")?;
+        let (first, last) = range.split_once('-')?;
+        let first: usize = first.parse().ok()?;
+        let last: usize = last.parse().ok()?;
+        if last < first {
+            return None;
+        }
+        let (total, note) = split_leading_usize(tail)?;
+        if total < last {
+            return None;
+        }
+        let next: usize = next.parse().ok()?;
+        if next != last.saturating_add(1) {
+            return None;
+        }
+        return Some(ReadFooter::ShowingLines {
+            first,
+            last,
+            total,
+            note: note.to_string(),
+        });
     }
+    if let Some((head, tail)) = inner.split_once(" more lines in file. Use offset=") {
+        let remaining: usize = head.parse().ok()?;
+        if remaining == 0 {
+            return None;
+        }
+        let next = tail.strip_suffix(" to continue.")?;
+        let _: usize = next.parse().ok()?;
+        return Some(ReadFooter::MoreLines {
+            text: format!("[{inner}]"),
+        });
+    }
+    None
+}
+
+/// Splits `{head}. Use offset={next} to continue.` into its two parts.
+fn split_continue_suffix(text: &str) -> Option<(&str, &str)> {
+    let (head, tail) = text.split_once(". Use offset=")?;
+    let next = tail.strip_suffix(" to continue.")?;
+    Some((head, next))
+}
+
+/// Splits a leading decimal number from the text that follows it.
+fn split_leading_usize(text: &str) -> Option<(usize, &str)> {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    if end == 0 {
+        return None;
+    }
+    Some((text[..end].parse().ok()?, &text[end..]))
+}
+
+/// Rebuilds a projected result that keeps a `read` continuation footer.
+///
+/// The kept body, the marker and the footer together stay within the source
+/// cap: the body is trimmed to complete lines and the footer is rebuilt from
+/// the last kept line.
+fn project_read_footer(body: &str, footer: &ReadFooter) -> Option<String> {
+    match footer {
+        ReadFooter::ShowingLines {
+            first,
+            last,
+            total,
+            note,
+        } => {
+            let lines: Vec<&str> = body.split('\n').collect();
+            let lengths = cumulative_lengths(&lines);
+            let max_lines = lines
+                .len()
+                .min(last.saturating_sub(*first).saturating_add(1));
+            for kept in (1..=max_lines).rev() {
+                let last_display = first.saturating_add(kept - 1);
+                let text = showing_lines_footer(*first, last_display, *total, note);
+                if lengths[kept - 1] + 1 + text.chars().count() <= TOOL_RESULT_SOURCE_LIMIT {
+                    let kept_body = lines[..kept].join("\n");
+                    return Some(format!(
+                        "{kept_body}{TOOL_RESULT_TRUNCATION_MARKER}\n{text}"
+                    ));
+                }
+            }
+            // The first line alone fills the body budget, so no line is kept.
+            // The footer names the first line instead of an inverted range.
+            let text = format!("[Line {first} was truncated. Use offset={first} to continue.]");
+            Some(format!("{TOOL_RESULT_TRUNCATION_MARKER}\n{text}"))
+        }
+        ReadFooter::MoreLines { text } => {
+            let budget = TOOL_RESULT_SOURCE_LIMIT.checked_sub(1 + text.chars().count())?;
+            let lines: Vec<&str> = body.split('\n').collect();
+            let lengths = cumulative_lengths(&lines);
+            let mut kept = 0;
+            for (index, length) in lengths.iter().enumerate() {
+                if *length > budget {
+                    break;
+                }
+                kept = index + 1;
+            }
+            let kept_body = lines[..kept].join("\n");
+            Some(format!(
+                "{kept_body}{TOOL_RESULT_TRUNCATION_MARKER}\n{text}"
+            ))
+        }
+    }
+}
+
+/// Renders the `Showing lines` footer in the shape `read` emits.
+fn showing_lines_footer(first: usize, last: usize, total: usize, note: &str) -> String {
+    format!(
+        "[Showing lines {first}-{last} of {total}{note}. Use offset={} to continue.]",
+        last + 1
+    )
+}
+
+/// Scalar length of the first `k` lines of `lines`, counting joining newlines.
+fn cumulative_lengths(lines: &[&str]) -> Vec<usize> {
+    let mut lengths = Vec::with_capacity(lines.len());
+    let mut running = 0;
+    for (index, line) in lines.iter().enumerate() {
+        running += line.chars().count();
+        if index > 0 {
+            running += 1;
+        }
+        lengths.push(running);
+    }
+    lengths
 }
 
 /// True for the user-side tool-result half of a provider tool exchange.
@@ -261,6 +426,154 @@ mod tests {
         assert_eq!(active_span_split_boundaries(&messages, 2), [3, 6]);
         assert!(active_span_split_boundaries(&messages, 7).is_empty());
         assert!(active_span_split_boundaries(&messages, 6).is_empty());
+    }
+
+    /// Splits a projected result into its kept body and its trailing footer.
+    fn split_projected(projected: &str) -> (&str, &str) {
+        let (body, tail) = projected
+            .split_once(TOOL_RESULT_TRUNCATION_MARKER)
+            .expect("a truncated result carries the marker");
+        (body, tail.trim_start_matches('\n'))
+    }
+
+    /// The displayed line range of a `Showing lines` footer, if it has one.
+    fn displayed_range(text: &str) -> Option<(usize, usize)> {
+        let at = text.find("Showing lines ")?;
+        let rest = &text[at + "Showing lines ".len()..];
+        let (range, _) = rest.split_once(" of ")?;
+        let (first, last) = range.split_once('-')?;
+        Some((first.parse().ok()?, last.parse().ok()?))
+    }
+
+    /// A `read` body of `count` lines, each `width` scalars wide.
+    fn read_body(count: usize, width: usize) -> String {
+        let line = "x".repeat(width);
+        (0..count)
+            .map(|_| line.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn read_showing_lines_footer_survives_truncation_with_the_exact_next_offset() {
+        let content = format!(
+            "{}\n\n[Showing lines 1-30 of 30. Use offset=31 to continue.]",
+            read_body(30, 100)
+        );
+        let projected = truncate_tool_result(&content);
+        let (kept, footer) = split_projected(&projected);
+        let kept_lines = kept.lines().count();
+        assert!(
+            kept_lines > 0 && kept_lines < 30,
+            "the body was cut: {kept_lines}"
+        );
+        assert!(kept.lines().all(|line| line == "x".repeat(100)));
+        assert_eq!(
+            footer,
+            format!(
+                "[Showing lines 1-{kept_lines} of 30. Use offset={} to continue.]",
+                kept_lines + 1
+            )
+        );
+        assert!(
+            !footer.contains("offset=31"),
+            "the stale offset is dropped: {footer}"
+        );
+        assert!(
+            kept.chars().count() + footer.chars().count() < TOOL_RESULT_SOURCE_LIMIT,
+            "the kept body and the footer share the source cap"
+        );
+    }
+
+    #[test]
+    fn read_showing_lines_footer_keeps_the_byte_limit_note() {
+        let content = format!(
+            "{}\n\n[Showing lines 1-30 of 1000 (50.0KB limit). Use offset=31 to continue.]",
+            read_body(30, 100)
+        );
+        let projected = truncate_tool_result(&content);
+        let (_, footer) = split_projected(&projected);
+        assert!(footer.contains(" (50.0KB limit)"), "{footer}");
+        assert!(footer.contains("Use offset="), "{footer}");
+    }
+
+    #[test]
+    fn read_first_line_too_long_yields_no_inverted_range() {
+        let content = format!(
+            "{}\nsecond\n\n[Showing lines 1-3 of 3. Use offset=4 to continue.]",
+            "y".repeat(2_500)
+        );
+        let projected = truncate_tool_result(&content);
+        assert!(projected.contains(TOOL_RESULT_TRUNCATION_MARKER));
+        let (_, footer) = split_projected(&projected);
+        match displayed_range(&projected) {
+            None => assert!(footer.contains("Use offset=1 to continue."), "{footer}"),
+            Some((first, last)) => assert!(first <= last, "inverted range: {first}-{last}"),
+        }
+    }
+
+    #[test]
+    fn read_more_lines_footer_survives_truncation_verbatim() {
+        let footer = "[3 more lines in file. Use offset=31 to continue.]";
+        let content = format!("{}\n\n{footer}", read_body(30, 100));
+        let projected = truncate_tool_result(&content);
+        let (kept, kept_footer) = split_projected(&projected);
+        assert_eq!(kept_footer, footer, "the original footer is kept verbatim");
+        assert!(
+            !kept_footer.contains("Showing lines"),
+            "no line number is fabricated"
+        );
+        assert!(kept.lines().all(|line| line == "x".repeat(100)));
+    }
+
+    #[test]
+    fn non_read_results_keep_the_exact_prefix_and_marker() {
+        let source = "é".repeat(2_500);
+        let projected = truncate_tool_result(&source);
+        assert_eq!(
+            projected,
+            format!("{}{TOOL_RESULT_TRUNCATION_MARKER}", "é".repeat(2_000))
+        );
+        let near_miss = format!(
+            "{}\n\n[Showing lines 1-30 of 30. Use offset=31 to continue",
+            read_body(30, 100)
+        );
+        assert_eq!(
+            truncate_tool_result(&near_miss),
+            format!(
+                "{}{TOOL_RESULT_TRUNCATION_MARKER}",
+                near_miss.chars().take(2_000).collect::<String>()
+            )
+        );
+    }
+
+    #[test]
+    fn results_within_the_cap_are_unchanged() {
+        let content = "line one\nline two\n\n[Showing lines 1-2 of 2. Use offset=3 to continue.]";
+        assert_eq!(truncate_tool_result(content), content);
+    }
+
+    #[test]
+    fn projected_tool_results_keep_the_read_footer() {
+        let content = format!(
+            "{}\n\n[Showing lines 1-30 of 30. Use offset=31 to continue.]",
+            read_body(30, 100)
+        );
+        let messages = vec![Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult {
+                tool_use_id: "t".into(),
+                content: content.clone(),
+                is_error: None,
+            }],
+        )];
+        let projected = project_tool_results(&messages);
+        let ContentBlock::ToolResult { content, .. } = &projected[0].content[0] else {
+            panic!("the tool result is projected");
+        };
+        assert!(content.contains(TOOL_RESULT_TRUNCATION_MARKER));
+        assert!(content.contains("Use offset="), "{content}");
+        assert!(content.contains("to continue."), "{content}");
     }
 
     #[test]
