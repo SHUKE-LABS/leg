@@ -499,6 +499,13 @@ system-context prefix. A provider context-window rejection triggers at most one
 compact-and-retry; an active turn that still cannot fit returns
 `kind: context_window`.
 
+Images are charged a fixed conservative allowance of 12,000 characters (about
+4,000 tokens) each while budgeting, not their serialized base64 length:
+provider vision cost scales with the decoded image, so a large attachment
+cannot consume the context window. The provider request still carries the
+original image, and the Messages API per-image and per-request size limits
+still apply to it.
+
 Tool results sent to a provider or internal summary are capped at 2,000 source
 characters followed by `\n[tool result truncated by leg]`; the complete result
 remains in the append-only session trail. A `read` result keeps its

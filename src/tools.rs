@@ -17,8 +17,8 @@ use std::cell::RefCell;
 use crate::config::ContextBudget;
 use crate::context::{
     active_span_split_boundaries, baseline_tokens, calibrated_tokens, cut_after_groups,
-    historical_group_starts, project_tool_results, retained_group_count, summary_source,
-    system_prompt_with_summary,
+    historical_group_starts, project_budget_messages, project_tool_results, retained_group_count,
+    summary_source, system_prompt_with_summary,
 };
 use crate::error::Result;
 use crate::events::ToolStatus;
@@ -1058,8 +1058,12 @@ impl<T: Transport> ToolLoop<T> {
                 compaction: None,
             });
         };
+        // Budgeting never sees the original image blocks: every estimate uses a
+        // projection that charges each image a fixed allowance, so a large
+        // base64 payload cannot consume the context window.
+        let budget_projection = project_budget_messages(messages);
         let base_bytes = self.transport.estimate_input_bytes(
-            &projection,
+            &budget_projection,
             original_prompt.as_deref(),
             streaming,
         )?;
@@ -1088,7 +1092,7 @@ impl<T: Transport> ToolLoop<T> {
 
         let starts = historical_group_starts(messages, active_start);
         let span_tokens = baseline_tokens(self.transport.estimate_input_bytes(
-            &projection[active_start.min(projection.len())..],
+            &budget_projection[active_start.min(budget_projection.len())..],
             None,
             streaming,
         )?);
@@ -1107,7 +1111,7 @@ impl<T: Transport> ToolLoop<T> {
         for groups_to_drop in 1..=starts.len() {
             let cut = cut_after_groups(messages, active_start, groups_to_drop)
                 .expect("a cut count within the historical group count is valid");
-            let tail = project_tool_results(&messages[cut..]);
+            let tail = project_budget_messages(&messages[cut..]);
             let tail_baseline = baseline_tokens(self.transport.estimate_input_bytes(
                 &tail,
                 base_prompt,
@@ -1134,7 +1138,7 @@ impl<T: Transport> ToolLoop<T> {
             None
         } else {
             Some(self.split_walk_boundary(
-                &projection,
+                &budget_projection,
                 streaming,
                 &split_boundaries,
                 budget.keep_recent_tokens,
@@ -1198,9 +1202,10 @@ impl<T: Transport> ToolLoop<T> {
                 attempts,
             )?;
             let system_prompt = system_prompt_with_summary(base_prompt, Some(&new_summary));
-            let tail = compacted_kept(messages, cut, split);
+            let kept = compacted_kept(messages, cut, split);
+            let tail = project_tool_results(&kept);
             let request_baseline = baseline_tokens(self.transport.estimate_input_bytes(
-                &tail,
+                &project_budget_messages(&kept),
                 system_prompt.as_deref(),
                 streaming,
             )?);
@@ -1239,19 +1244,22 @@ impl<T: Transport> ToolLoop<T> {
     /// boundary where the kept chain crosses it. When the whole chain stays
     /// under the target the shallowest boundary is returned, keeping the most
     /// recent context that still honors the budget.
+    ///
+    /// `budget_projection` carries the fixed per-image allowance, so a large
+    /// base64 payload never inflates the accumulated round estimates.
     fn split_walk_boundary(
         &self,
-        messages: &[Message],
+        budget_projection: &[Message],
         streaming: bool,
         boundaries: &[usize],
         keep_recent_tokens: u64,
     ) -> Result<usize> {
         let mut accumulated = 0;
         let mut boundary_position = boundaries[0];
-        let mut chunk_end = messages.len();
+        let mut chunk_end = budget_projection.len();
         for &boundary in boundaries.iter().rev() {
             accumulated += baseline_tokens(self.transport.estimate_input_bytes(
-                &messages[boundary..chunk_end],
+                &budget_projection[boundary..chunk_end],
                 None,
                 streaming,
             )?);
@@ -1431,10 +1439,18 @@ struct PreparedContext {
     compaction: Option<ContextCompaction>,
 }
 
-/// The retained request for a candidate cut: complete historical turns after
+/// The retained messages of a candidate cut: complete historical turns after
 /// `cut`, the anchor user message, and — for a split — the complete
-/// tool-call/result chain from the split cut, all with capped tool results.
-fn compacted_kept(messages: &[Message], cut: usize, split: Option<(usize, usize)>) -> Vec<Message> {
+/// tool-call/result chain from the split cut.
+///
+/// The slice is still unprojected: the provider-facing request and the
+/// budgeting estimate each apply their own projection, so every tool result
+/// is truncated exactly once.
+fn compacted_kept(
+    messages: &[Message],
+    cut: usize,
+    split: Option<(usize, usize)>,
+) -> Vec<Message> {
     let mut kept = Vec::new();
     match split {
         Some((anchor, split_cut)) => {
@@ -1444,7 +1460,7 @@ fn compacted_kept(messages: &[Message], cut: usize, split: Option<(usize, usize)
         }
         None => kept.extend_from_slice(&messages[cut..]),
     }
-    project_tool_results(&kept)
+    kept
 }
 
 /// The dropped material a candidate cut summarizes: complete historical turns
@@ -1598,6 +1614,9 @@ pub(crate) mod tests {
         pub(crate) requests: RefCell<Vec<CapturedContextRequest>>,
         pub(crate) summaries: RefCell<Vec<CapturedSummaryRequest>>,
         pub(crate) summary_replies: RefCell<VecDeque<Result<AssistantReply>>>,
+        /// The byte size of every context-budget estimate the tool loop asked
+        /// for, in call order.
+        pub(crate) estimated_inputs: RefCell<Vec<usize>>,
     }
 
     impl BudgetTransport {
@@ -1607,6 +1626,7 @@ pub(crate) mod tests {
                 requests: RefCell::new(Vec::new()),
                 summaries: RefCell::new(Vec::new()),
                 summary_replies: RefCell::new(VecDeque::new()),
+                estimated_inputs: RefCell::new(Vec::new()),
             }
         }
 
@@ -1681,13 +1701,9 @@ pub(crate) mod tests {
             system_prompt: Option<&str>,
             streaming: bool,
         ) -> Result<usize> {
-            Ok(Self::input_bytes(
-                messages,
-                system_prompt,
-                streaming,
-                true,
-                32_000,
-            ))
+            let bytes = Self::input_bytes(messages, system_prompt, streaming, true, 32_000);
+            self.estimated_inputs.borrow_mut().push(bytes);
+            Ok(bytes)
         }
 
         fn estimate_summary_input_bytes(
@@ -3235,6 +3251,192 @@ pub(crate) mod tests {
         );
         assert!(compactions.is_empty());
         assert_eq!(tool_loop.transport.requests.borrow().len(), 1);
+    }
+
+    /// A user turn carrying one base64 image of the given encoded size.
+    fn image_turn(data_len: usize, text: &str) -> Message {
+        Message::new(
+            Role::User,
+            vec![
+                ContentBlock::text(text),
+                ContentBlock::Image {
+                    source: crate::model::ImageSource::Base64 {
+                        media_type: "image/png".to_string(),
+                        data: "A".repeat(data_len),
+                    },
+                },
+            ],
+        )
+    }
+
+    /// The base64 image data carried by a captured provider request.
+    fn captured_image_data(request: &CapturedContextRequest) -> Option<&str> {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::Image {
+                    source: crate::model::ImageSource::Base64 { data, .. },
+                } => Some(data.as_str()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn image_payload_size_does_not_change_the_context_budget_estimate() {
+        let mut estimates = Vec::new();
+        for data_len in [100, 700_000] {
+            let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("done"))]);
+            let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+                .with_context_budget(Some(context_budget(256_000, 32_000, 8_192)));
+            tool_loop
+                .run(&[image_turn(data_len, "what is this?")])
+                .expect("the image turn fits the window");
+            estimates.push(tool_loop.transport.estimated_inputs.borrow().clone());
+        }
+
+        assert!(!estimates[0].is_empty(), "the turn estimated its context");
+        assert_eq!(
+            estimates[0], estimates[1],
+            "the budget estimate is independent of the base64 payload length"
+        );
+    }
+
+    #[test]
+    fn a_large_image_fits_a_256k_window_without_compaction() {
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("done"))]);
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(256_000, 32_000, 8_192)));
+        let data_len = 700_000;
+
+        tool_loop
+            .run(&[image_turn(data_len, "what is this?")])
+            .expect("a 0.5 MB image does not exhaust the usable budget");
+
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            captured_image_data(&requests[0]).map(str::len),
+            Some(data_len),
+            "the provider request keeps the original base64 image"
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_the_original_image_in_the_retained_suffix() {
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("done"))]);
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(17_000, 1_000, 8_000)));
+        let data_len = 700_000;
+        let history = vec![
+            Message::user("oldest context ".repeat(3_000)),
+            Message::assistant("oldest answer"),
+            image_turn(data_len, "middle request"),
+            Message::assistant("middle answer"),
+            Message::user("current request"),
+        ];
+        let mut compactions = Vec::new();
+
+        tool_loop
+            .run_observed_with_system_prompt_and_context_with_attempts(
+                &history,
+                None,
+                ContextTurn::new("sess-image", 1),
+                &mut |_| {},
+                &mut |event| compactions.push(event),
+            )
+            .result
+            .expect("the retained image turn survives the compaction");
+
+        assert_eq!(compactions.len(), 1);
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            captured_image_data(&requests[0]).map(str::len),
+            Some(data_len),
+            "the kept suffix carries the original image block"
+        );
+        assert!(
+            !requests[0]
+                .messages
+                .iter()
+                .any(|message| message.text().contains("oldest context")),
+            "the dropped turn is summarized instead of resent"
+        );
+        let summaries = tool_loop.transport.summaries.borrow();
+        assert!(
+            summaries
+                .iter()
+                .flat_map(|summary| summary.messages.iter())
+                .map(Message::text)
+                .collect::<String>()
+                .contains("oldest context"),
+            "the dropped turn reaches the summary"
+        );
+    }
+
+    #[test]
+    fn a_split_compaction_keeps_the_original_image_in_the_anchor() {
+        let rejection = crate::error::LegError::Api {
+            status: 400,
+            error_type: Some("invalid_request_error".to_string()),
+            message: "maximum context length exceeded".to_string(),
+        };
+        let transport =
+            BudgetTransport::new(vec![Err(rejection), Ok(AssistantReply::new("retried"))]);
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(9_000, 1_000, 2_000)));
+        let data_len = 700_000;
+        let history = vec![
+            Message::user("old turn"),
+            Message::assistant("old answer"),
+            image_turn(data_len, "active request"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "t1".to_string(),
+                    name: "read".to_string(),
+                    input: serde_json::json!({"path": "a"}),
+                }],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".to_string(),
+                    content: "x".repeat(2_500),
+                    is_error: None,
+                }],
+            ),
+        ];
+        let mut compactions = Vec::new();
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-image-split", 1),
+            &mut |_| {},
+            &mut |event| compactions.push(event),
+        );
+
+        assert_eq!(
+            call.result.expect("the compact retry succeeds").reply.text,
+            "retried"
+        );
+        assert_eq!(compactions.len(), 1);
+        assert_eq!(
+            compactions[0].split_first_kept_round,
+            Some(0),
+            "the oversized active span splits at a tool-call boundary"
+        );
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            captured_image_data(&requests[1]).map(str::len),
+            Some(data_len),
+            "the retained anchor keeps the original image block"
+        );
+        assert_paired_tool_rounds(&requests[1]);
     }
 
     #[test]

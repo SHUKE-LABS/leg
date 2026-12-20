@@ -1674,6 +1674,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_over_limit_image_before_dispatching_the_request() {
+        let calls = Rc::new(Cell::new(0));
+        let client = ClaudeClient::with_http(
+            config_with("https://api.anthropic.com", "claude-sonnet-4-6"),
+            ScriptedHttp::new(Vec::new(), calls.clone()),
+        );
+        let image = ContentBlock::Image {
+            source: crate::model::ImageSource::Base64 {
+                media_type: "image/png".to_string(),
+                data: "x".repeat(crate::image_input::MAX_BASE64_IMAGE_BYTES + 1),
+            },
+        };
+
+        let error = client
+            .send_conversation(&[Message::new(Role::User, vec![image])])
+            .expect_err("an over-limit image is rejected before dispatch");
+
+        assert!(matches!(error, LegError::Usage(_)));
+        assert_eq!(calls.get(), 0, "the request never reached the provider");
+    }
+
+    #[test]
     fn malformed_tool_use_block_is_decode_error() {
         let body = r#"{"content": [{"type": "tool_use", "name": "x"}]}"#;
         let client = ClaudeClient::with_http(
