@@ -1446,11 +1446,7 @@ struct PreparedContext {
 /// The slice is still unprojected: the provider-facing request and the
 /// budgeting estimate each apply their own projection, so every tool result
 /// is truncated exactly once.
-fn compacted_kept(
-    messages: &[Message],
-    cut: usize,
-    split: Option<(usize, usize)>,
-) -> Vec<Message> {
+fn compacted_kept(messages: &[Message], cut: usize, split: Option<(usize, usize)>) -> Vec<Message> {
     let mut kept = Vec::new();
     match split {
         Some((anchor, split_cut)) => {
