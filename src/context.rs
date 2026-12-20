@@ -9,6 +9,13 @@ pub const TOOL_RESULT_TRUNCATION_MARKER: &str = "\n[tool result truncated by leg
 /// Maximum source characters of a tool result sent to a provider or summarizer.
 pub const TOOL_RESULT_SOURCE_LIMIT: usize = 2_000;
 
+/// Fixed ASCII characters charged for every image during context budgeting.
+///
+/// Twelve thousand characters is roughly 4,000 tokens at the `bytes / 3`
+/// conversion, deliberately above the provider's worst-case vision cost for a
+/// full-size image.
+pub(crate) const IMAGE_BUDGET_ALLOWANCE_CHARS: usize = 12_000;
+
 /// Conservative baseline from serialized request bytes to tokens.
 pub(crate) fn baseline_tokens(serialized_bytes: usize) -> u64 {
     (serialized_bytes as u64).saturating_add(2) / 3
@@ -44,6 +51,41 @@ fn project_blocks(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
             other => other.clone(),
         })
         .collect()
+}
+
+/// Projects messages for context-budget estimation.
+///
+/// Tool results are capped exactly as in [`project_tool_results`], and every
+/// image is replaced by a fixed-size text placeholder. Provider vision billing
+/// scales with decoded pixels rather than base64 length, so the budget
+/// estimate must not grow with the encoded payload. The provider-facing
+/// projection keeps the original image blocks.
+pub(crate) fn project_budget_messages(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| Message::new(message.role, project_budget_blocks(&message.content)))
+        .collect()
+}
+
+fn project_budget_blocks(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
+    project_blocks(blocks)
+        .into_iter()
+        .map(|block| match block {
+            ContentBlock::Image { .. } => ContentBlock::text(image_budget_placeholder()),
+            other => other,
+        })
+        .collect()
+}
+
+/// The fixed-size text charged for one image during context budgeting.
+fn image_budget_placeholder() -> String {
+    const FILLER: &str = "[image]";
+    let mut text = String::with_capacity(IMAGE_BUDGET_ALLOWANCE_CHARS);
+    while text.len() < IMAGE_BUDGET_ALLOWANCE_CHARS {
+        text.push_str(FILLER);
+    }
+    text.truncate(IMAGE_BUDGET_ALLOWANCE_CHARS);
+    text
 }
 
 /// Truncates by Unicode scalar values, then appends leg's exact marker.
@@ -377,6 +419,49 @@ pub(crate) fn summary_source(prior_summary: Option<&str>, messages: &[Message]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ImageSource;
+
+    /// A user turn carrying one base64 image of the given encoded size.
+    fn image_message(data_len: usize) -> Message {
+        Message::new(
+            Role::User,
+            vec![ContentBlock::Image {
+                source: ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "A".repeat(data_len),
+                },
+            }],
+        )
+    }
+
+    #[test]
+    fn budget_projection_charges_every_image_the_same_allowance() {
+        let small = project_budget_messages(&[image_message(100)]);
+        let large = project_budget_messages(&[image_message(700_000)]);
+        assert_eq!(
+            small, large,
+            "the budget projection ignores the base64 payload length"
+        );
+
+        let ContentBlock::Text { text } = &small[0].content[0] else {
+            panic!("the budget projection replaces the image with text");
+        };
+        assert_eq!(text.chars().count(), IMAGE_BUDGET_ALLOWANCE_CHARS);
+        assert!(text.is_ascii());
+        assert!(
+            baseline_tokens(text.len()) >= 4_000,
+            "the allowance is a real budget, not a near-zero placeholder"
+        );
+    }
+
+    #[test]
+    fn provider_projection_keeps_the_original_image_block() {
+        let projected = project_tool_results(&[image_message(100)]);
+        assert!(
+            matches!(projected[0].content[0], ContentBlock::Image { .. }),
+            "the provider-facing projection carries the original image"
+        );
+    }
 
     #[test]
     fn tool_result_projection_caps_source_and_adds_exact_marker() {
