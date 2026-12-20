@@ -201,7 +201,7 @@ fn read_window(text: &str, offset: Option<u64>, limit: Option<u64>) -> Result<St
             let last_display = first_display + lines - 1;
             let limit_note = match by {
                 TruncatedBy::Lines => String::new(),
-                TruncatedBy::Bytes => format!(" ({} limit)", format_size(MAX_BYTES)),
+                TruncatedBy::Bytes => byte_limit_note(),
             };
             format!(
                 "{content}\n\n[Showing lines {first_display}-{last_display} of \
@@ -271,6 +271,14 @@ fn truncate_head(content: &str) -> Truncation {
         lines: kept,
         by,
     }
+}
+
+/// The parenthetical note `read` appends when its byte cap truncated a window.
+///
+/// The tool-result projection recognises this exact note, so the two stay
+/// in one place.
+pub(crate) fn byte_limit_note() -> String {
+    format!(" ({} limit)", format_size(MAX_BYTES))
 }
 
 /// Renders a byte count as `B`, `KB` or `MB` with one decimal.
@@ -477,6 +485,31 @@ mod tests {
         assert_eq!(
             notice,
             Some("[Showing lines 1-2000 of 3001. Use offset=2001 to continue.]")
+        );
+    }
+
+    #[test]
+    fn truncated_projection_keeps_the_showing_lines_footer() {
+        let file = vec!["y".repeat(100); 3_000].join("\n");
+        let out = read(&file, serde_json::json!({})).unwrap();
+        assert!(out.contains("Showing lines 1-"), "{out}");
+        let projected = crate::context::truncate_tool_result(&out);
+        assert!(projected.contains(crate::context::TOOL_RESULT_TRUNCATION_MARKER));
+        assert!(projected.contains("Use offset="), "{projected}");
+        assert!(projected.contains("to continue."), "{projected}");
+    }
+
+    #[test]
+    fn truncated_projection_keeps_the_more_lines_footer() {
+        let file = vec!["y".repeat(100); 3_000].join("\n");
+        let out = read(&file, serde_json::json!({"limit": 100})).unwrap();
+        assert!(out.contains("more lines in file"), "{out}");
+        let projected = crate::context::truncate_tool_result(&out);
+        assert!(projected.contains(crate::context::TOOL_RESULT_TRUNCATION_MARKER));
+        assert!(projected.contains("more lines in file"), "{projected}");
+        assert!(
+            projected.contains("Use offset=101 to continue."),
+            "{projected}"
         );
     }
 

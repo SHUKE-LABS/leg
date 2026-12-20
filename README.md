@@ -501,7 +501,9 @@ compact-and-retry; an active turn that still cannot fit returns
 
 Tool results sent to a provider or internal summary are capped at 2,000 source
 characters followed by `\n[tool result truncated by leg]`; the complete result
-remains in the append-only session trail. Each compaction adds a
+remains in the append-only session trail. A `read` result keeps its
+continuation footer (`Use offset=... to continue.`) after that marker, so a
+truncated body still names the offset to resume from. Each compaction adds a
 `baton.exchange/v1` `compaction` event before the request that uses it. Resume
 uses the latest summary and retained suffix without rewriting earlier trail
 lines. Older trails without compaction events remain readable and compact on
