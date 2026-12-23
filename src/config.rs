@@ -118,6 +118,23 @@ pub enum Credential {
     Bearer(String),
 }
 
+/// One ordered fallback route for a quota-exhausted gateway pool.
+///
+/// A route carries its own credential, model, and context window. The
+/// provider, base URL, and wire protocol stay shared with the primary route:
+/// a route may swap the credential and the model, never the protocol.
+#[derive(Debug, Clone)]
+pub struct FallbackRoute {
+    /// The route's credential, in the primary route's credential form.
+    pub credential: Credential,
+    /// The model this route requests.
+    pub model: String,
+    /// The route's own context window, in tokens.
+    pub context_window_tokens: u64,
+    /// The route's resolved thinking configuration.
+    pub(crate) thinking: ThinkingConfig,
+}
+
 /// Runtime configuration for leg's first-reply path.
 #[derive(Debug, Clone)]
 pub struct LegConfig {
@@ -178,6 +195,11 @@ pub struct LegConfig {
     pub pre_tool_hook: Option<PathBuf>,
     /// Declarative hooks loaded from the highest-precedence v1 configuration.
     pub hooks: HookSet,
+    /// Ordered fallback routes, from `LEG_FALLBACK_ROUTES`.
+    ///
+    /// Empty when the variable is unset, which keeps the single-route
+    /// behavior byte-identical to a run without fallback routes.
+    pub fallback_routes: Vec<FallbackRoute>,
 }
 
 impl LegConfig {
@@ -239,6 +261,13 @@ impl LegConfig {
             &model,
             non_empty(lookup("LEG_THINKING")),
             non_empty(lookup("LEG_THINKING_MAP")),
+        )?;
+
+        let fallback_routes = parse_fallback_routes(
+            non_empty(lookup("LEG_FALLBACK_ROUTES")),
+            provider,
+            &credential,
+            &thinking,
         )?;
 
         let timeout_secs = match non_empty(lookup("LEG_TIMEOUT_SECS")) {
@@ -321,12 +350,13 @@ impl LegConfig {
             "LEG_CONTEXT_KEEP_RECENT_TOKENS",
             non_empty(lookup("LEG_CONTEXT_KEEP_RECENT_TOKENS")),
         )?;
-        let context_budget = match context_window_tokens {
+        let context_budget = match effective_context_window(context_window_tokens, &fallback_routes)
+        {
             Some(window_tokens) => {
                 let reserve_tokens = configured_reserve.unwrap_or(max_tokens as u64);
                 if reserve_tokens >= window_tokens {
                     return Err(LegError::Config(format!(
-                        "LEG_CONTEXT_RESERVE_TOKENS ({reserve_tokens}) must be less than LEG_CONTEXT_WINDOW_TOKENS ({window_tokens})"
+                        "LEG_CONTEXT_RESERVE_TOKENS ({reserve_tokens}) must be less than the effective context window ({window_tokens}); a LEG_FALLBACK_ROUTES route window can lower it"
                     )));
                 }
                 let usable = window_tokens - reserve_tokens;
@@ -408,6 +438,7 @@ impl LegConfig {
             system_prompt,
             pre_tool_hook,
             hooks: HookSet::default(),
+            fallback_routes,
         })
     }
 
@@ -453,6 +484,123 @@ fn parse_optional_positive_u64(name: &str, raw: Option<String>) -> Result<Option
         )));
     }
     Ok(Some(parsed))
+}
+
+/// The effective context window of a session: the smallest window of the
+/// configured window and every fallback route's window.
+///
+/// A route may be a narrower model than the primary, so the session budget
+/// uses the smallest window any route could be served with. Without a
+/// configured window there is no budget at all — session entry points still
+/// require `LEG_CONTEXT_WINDOW_TOKENS`.
+fn effective_context_window(configured: Option<u64>, routes: &[FallbackRoute]) -> Option<u64> {
+    let configured = configured?;
+    Some(
+        routes
+            .iter()
+            .map(|route| route.context_window_tokens)
+            .min()
+            .map_or(configured, |route_window| configured.min(route_window)),
+    )
+}
+
+/// Parses `LEG_FALLBACK_ROUTES` into the ordered route list.
+///
+/// The value is a JSON array of route objects; each route names its
+/// `credential`, `model`, and `context_window_tokens`, and may name a
+/// `thinking` level. Every error names the variable and the offending field
+/// and never echoes the raw JSON or a credential value.
+fn parse_fallback_routes(
+    raw: Option<String>,
+    provider: Provider,
+    primary_credential: &Credential,
+    primary_thinking: &ThinkingConfig,
+) -> Result<Vec<FallbackRoute>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        LegError::Config(format!(
+            "LEG_FALLBACK_ROUTES must be a JSON array of route objects ({error})"
+        ))
+    })?;
+    let entries = value.as_array().ok_or_else(|| {
+        LegError::Config("LEG_FALLBACK_ROUTES must be a JSON array of route objects".to_string())
+    })?;
+
+    let mut routes = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let object = entry.as_object().ok_or_else(|| {
+            LegError::Config(format!(
+                "LEG_FALLBACK_ROUTES[{index}] must be a JSON object"
+            ))
+        })?;
+
+        let credential = match object.get("credential").and_then(serde_json::Value::as_str) {
+            Some(token) if !token.trim().is_empty() => token.trim().to_string(),
+            _ => {
+                return Err(LegError::Config(format!(
+                    "LEG_FALLBACK_ROUTES[{index}].credential must be a non-blank string"
+                )));
+            }
+        };
+        let model = match object.get("model").and_then(serde_json::Value::as_str) {
+            Some(model) if !model.trim().is_empty() => model.trim().to_string(),
+            _ => {
+                return Err(LegError::Config(format!(
+                    "LEG_FALLBACK_ROUTES[{index}].model must be a non-blank string"
+                )));
+            }
+        };
+        let context_window_tokens = match object.get("context_window_tokens") {
+            Some(serde_json::Value::Number(number)) => match number.as_u64() {
+                Some(0) | None => {
+                    return Err(LegError::Config(format!(
+                        "LEG_FALLBACK_ROUTES[{index}].context_window_tokens must be a positive integer"
+                    )));
+                }
+                Some(value) => value,
+            },
+            _ => {
+                return Err(LegError::Config(format!(
+                    "LEG_FALLBACK_ROUTES[{index}].context_window_tokens must be a positive integer"
+                )));
+            }
+        };
+        let thinking = match object.get("thinking") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(raw)) => Some(crate::thinking::parse_level(
+                raw.trim(),
+                &format!("LEG_FALLBACK_ROUTES[{index}].thinking"),
+            )?),
+            Some(_) => {
+                return Err(LegError::Config(format!(
+                    "LEG_FALLBACK_ROUTES[{index}].thinking must be a string"
+                )));
+            }
+        };
+
+        let thinking = primary_thinking.resolve_route(provider, &model, thinking)?;
+        routes.push(FallbackRoute {
+            credential: credential_like(primary_credential, credential),
+            model,
+            context_window_tokens,
+            thinking,
+        });
+    }
+    Ok(routes)
+}
+
+/// Builds a route credential in the primary route's credential form.
+///
+/// A route may swap the credential value, never its wire form: an
+/// `x-api-key` primary stays an `x-api-key` route.
+fn credential_like(primary: &Credential, token: String) -> Credential {
+    match primary {
+        Credential::ApiKey(_) => Credential::ApiKey(token),
+        Credential::OAuth(_) => Credential::OAuth(token),
+        Credential::Bearer(_) => Credential::Bearer(token),
+    }
 }
 
 /// Resolves the optional system prompt from the `LEG_SYSTEM_PROMPT` path.
@@ -587,11 +735,14 @@ static ANTHROPIC_CREDENTIAL_CANDIDATES: [(&str, CredentialBuilder); 3] = [
     ("CLAUDE_CODE_OAUTH_TOKEN", Credential::OAuth),
 ];
 
-static CREDENTIAL_ENV_VARS: [&str; 4] = [
+static CREDENTIAL_ENV_VARS: [&str; 5] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "OPENAI_API_KEY",
+    // `LEG_FALLBACK_ROUTES` carries route credentials, so a tool child must
+    // never inherit it.
+    "LEG_FALLBACK_ROUTES",
 ];
 
 pub(crate) fn credential_env_vars() -> impl Iterator<Item = &'static str> {
@@ -1238,5 +1389,189 @@ mod tests {
             Duration::from_millis(DEFAULT_RETRY_BASE_DELAY_MS)
         );
         assert_eq!(cfg.pre_tool_hook, None);
+    }
+
+    #[test]
+    fn parses_ordered_fallback_routes() {
+        let routes = r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":120000},{"credential":"second-key","model":"second-model","context_window_tokens":80000}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        assert_eq!(config.fallback_routes.len(), 2);
+        assert_eq!(config.fallback_routes[0].model, "fallback-model");
+        assert_eq!(config.fallback_routes[0].context_window_tokens, 120_000);
+        assert_eq!(config.fallback_routes[1].model, "second-model");
+        assert!(matches!(
+            &config.fallback_routes[0].credential,
+            Credential::ApiKey(token) if token == "fallback-key"
+        ));
+    }
+
+    #[test]
+    fn a_route_keeps_the_primary_credential_form() {
+        let routes = r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":120000}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_AUTH_TOKEN", "primary-token"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        assert!(matches!(
+            &config.fallback_routes[0].credential,
+            Credential::OAuth(token) if token == "fallback-key"
+        ));
+    }
+
+    #[test]
+    fn no_fallback_routes_leaves_the_route_list_empty() {
+        let config = LegConfig::from_lookup(lookup_from(&[("ANTHROPIC_API_KEY", "primary-key")]))
+            .expect("config");
+        assert!(config.fallback_routes.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_fallback_routes_value_names_the_variable() {
+        let error = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_FALLBACK_ROUTES", "not json"),
+        ]))
+        .expect_err("rejects a malformed value");
+        let message = error.to_string();
+        assert!(message.contains("LEG_FALLBACK_ROUTES"), "{message}");
+    }
+
+    #[test]
+    fn a_fallback_routes_value_that_is_not_an_array_is_rejected() {
+        let error = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            (
+                "LEG_FALLBACK_ROUTES",
+                r#"{"credential":"k","model":"m","context_window_tokens":1}"#,
+            ),
+        ]))
+        .expect_err("rejects a non-array value");
+        assert!(error.to_string().contains("LEG_FALLBACK_ROUTES"));
+    }
+
+    #[test]
+    fn a_missing_route_field_is_reported_with_its_index() {
+        let error = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            (
+                "LEG_FALLBACK_ROUTES",
+                r#"[{"credential":"fallback-key","context_window_tokens":1000}]"#,
+            ),
+        ]))
+        .expect_err("rejects a route without a model");
+        let message = error.to_string();
+        assert!(
+            message.contains("LEG_FALLBACK_ROUTES[0].model"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_route_error_never_echoes_the_credential() {
+        let error = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            (
+                "LEG_FALLBACK_ROUTES",
+                r#"[{"credential":"super-secret","model":"","context_window_tokens":1000}]"#,
+            ),
+        ]))
+        .expect_err("rejects a route without a model");
+        let message = error.to_string();
+        assert!(
+            message.contains("LEG_FALLBACK_ROUTES[0].model"),
+            "{message}"
+        );
+        assert!(!message.contains("super-secret"), "{message}");
+        assert!(!message.contains("primary-key"), "{message}");
+    }
+
+    #[test]
+    fn a_zero_context_window_is_rejected() {
+        let error = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            (
+                "LEG_FALLBACK_ROUTES",
+                r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":0}]"#,
+            ),
+        ]))
+        .expect_err("rejects a zero window");
+        let message = error.to_string();
+        assert!(
+            message.contains("LEG_FALLBACK_ROUTES[0].context_window_tokens"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_session_window_is_the_smallest_route_window() {
+        let routes = r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":120000}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_CONTEXT_WINDOW_TOKENS", "200000"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        let budget = config.context_budget.expect("a context budget");
+        assert_eq!(budget.window_tokens, 120_000);
+    }
+
+    #[test]
+    fn a_route_without_thinking_inherits_the_primarys_resolved_level() {
+        let routes = r#"[{"credential":"fallback-key","model":"claude-sonnet-4-6","context_window_tokens":120000}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_MODEL", "claude-sonnet-4-6"),
+            ("LEG_THINKING", "high"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        assert_eq!(
+            config.fallback_routes[0].thinking.resolved_level(),
+            config.thinking.resolved_level()
+        );
+    }
+
+    #[test]
+    fn a_route_with_thinking_resolves_it_against_the_route_model() {
+        let routes = r#"[{"credential":"fallback-key","model":"claude-sonnet-4-6","context_window_tokens":120000,"thinking":"low"}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_MODEL", "claude-sonnet-4-6"),
+            ("LEG_THINKING", "high"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        assert_eq!(
+            config.fallback_routes[0].thinking.resolved_level(),
+            Some(crate::thinking::ThinkingLevel::Low)
+        );
+    }
+
+    #[test]
+    fn a_route_with_an_unusable_thinking_level_is_rejected() {
+        let error = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            (
+                "LEG_FALLBACK_ROUTES",
+                r#"[{"credential":"fallback-key","model":"claude-sonnet-4-6","context_window_tokens":120000,"thinking":"loud"}]"#,
+            ),
+        ]))
+        .expect_err("rejects an unusable thinking level");
+        assert!(
+            error
+                .to_string()
+                .contains("LEG_FALLBACK_ROUTES[0].thinking"),
+            "{error}"
+        );
     }
 }

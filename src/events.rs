@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ContentBlock, as_single_text};
 use crate::tools::ToolEvent;
+use crate::transport::routes::RouteSwitchReason;
 
 /// Schema discriminator stamped on the nested exchange record.
 pub const SCHEMA: &str = "baton.exchange/v1";
@@ -252,6 +253,10 @@ pub enum ExchangeEvent {
         ts_ms: u64,
         /// The `tool_use` reply's content blocks, in reply order.
         content: Vec<ContentBlock>,
+        /// The model that served this round; absent when it is unknown or
+        /// when the round was served by the configured primary.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         /// Session this round belongs to, when emitted for a session turn.
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
@@ -301,6 +306,34 @@ pub enum ExchangeEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         /// Turn number of the session request this call runs within.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_index: Option<u64>,
+    },
+    /// Emitted once per route switch: the provider moved from one fallback
+    /// route to another.
+    ///
+    /// The line names the models involved, the reason, and when the previous
+    /// route becomes eligible again. It never carries a credential, a provider
+    /// status, a response body, or an error message.
+    RouteSwitch {
+        /// Schema discriminator ([`SCHEMA`]).
+        schema: &'static str,
+        /// Wall-clock emission time, Unix epoch milliseconds.
+        ts_ms: u64,
+        /// The model that was serving before the switch.
+        from_model: String,
+        /// The model that serves after the switch.
+        to_model: String,
+        /// Why the switch happened.
+        reason: RouteSwitchReason,
+        /// When the previous route becomes eligible again, in epoch
+        /// milliseconds; absent when the route is eligible again immediately.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cooldown_until_ms: Option<u64>,
+        /// Session this switch belongs to, when emitted for a session turn.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        /// Turn number of the session request this switch runs within.
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_index: Option<u64>,
     },
@@ -364,6 +397,10 @@ pub enum ToolStatus {
 pub struct ToolRoundRecord {
     /// The `tool_use` reply's content blocks, in reply order.
     pub content: Vec<ContentBlock>,
+    /// The model that served the round; absent in older lines and when the
+    /// round was served by the configured primary.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Read-side mirror of a `tool_call` trail line.
@@ -448,10 +485,11 @@ impl ExchangeEvent {
         let session_id = turn.map(|(id, _)| id.to_string());
         let turn_index = turn.map(|(_, index)| index);
         match event {
-            ToolEvent::Round { content } => ExchangeEvent::ToolRound {
+            ToolEvent::Round { content, model } => ExchangeEvent::ToolRound {
                 schema: SCHEMA,
                 ts_ms,
                 content: content.to_vec(),
+                model: model.map(str::to_string),
                 session_id,
                 turn_index,
             },
@@ -486,6 +524,21 @@ impl ExchangeEvent {
                     turn_index,
                 }
             }
+            ToolEvent::RouteSwitch {
+                from_model,
+                to_model,
+                reason,
+                cooldown_until_ms,
+            } => ExchangeEvent::RouteSwitch {
+                schema: SCHEMA,
+                ts_ms,
+                from_model: from_model.to_string(),
+                to_model: to_model.to_string(),
+                reason,
+                cooldown_until_ms,
+                session_id,
+                turn_index,
+            },
         }
     }
 
@@ -842,6 +895,23 @@ pub trait EventSink {
     /// the caller decides whether that is fatal (it is not, on `leg`'s
     /// paths — a sink failure is downgraded to a stderr warning).
     fn record(&mut self, event: &ExchangeEvent) -> io::Result<()>;
+
+    /// Names the model that served the turn, when it is only known after the
+    /// provider call.
+    ///
+    /// Sinks that write each record as it happens ignore this; a sink that
+    /// holds a turn's records until the model is known uses it to name the
+    /// turn's request line.
+    fn set_served_model(&mut self, _model: &str) {}
+
+    /// Writes the records the sink is holding, in occurrence order.
+    ///
+    /// A sink that writes every record as it happens has nothing to flush; a
+    /// sink that defers its records writes them here, so a session boundary
+    /// is recorded before the sink is released.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A shared handle records through the sink it wraps, so one opened trail can
@@ -850,11 +920,90 @@ impl<S: EventSink + ?Sized> EventSink for std::rc::Rc<std::cell::RefCell<S>> {
     fn record(&mut self, event: &ExchangeEvent) -> io::Result<()> {
         self.borrow_mut().record(event)
     }
+
+    fn set_served_model(&mut self, model: &str) {
+        self.borrow_mut().set_served_model(model);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.borrow_mut().flush()
+    }
 }
 
 impl<S: EventSink + ?Sized> EventSink for Box<S> {
     fn record(&mut self, event: &ExchangeEvent) -> io::Result<()> {
         (**self).record(event)
+    }
+
+    fn set_served_model(&mut self, model: &str) {
+        (**self).set_served_model(model);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (**self).flush()
+    }
+}
+
+/// A sink that holds a turn's records until the model that served it is
+/// known.
+///
+/// With fallback routes the serving model is only resolved once the provider
+/// call has returned, so the turn's request line cannot name it when it is
+/// written. This sink holds the turn's records and writes them in occurrence
+/// order when the turn's terminal outcome arrives: the request line first,
+/// naming the resolved model, followed by the intermediate records.
+///
+/// Without fallback routes the records are written as they happen, keeping
+/// the pre-call request line and its torn-request behavior.
+pub struct DeferredSink {
+    inner: Box<dyn EventSink>,
+    served_model: Option<String>,
+    records: Vec<ExchangeEvent>,
+}
+
+impl DeferredSink {
+    /// Creates a deferred sink over `inner`.
+    pub fn new(inner: Box<dyn EventSink>) -> Self {
+        Self {
+            inner,
+            served_model: None,
+            records: Vec::new(),
+        }
+    }
+
+    /// Writes the held records, naming the served model on the request line.
+    fn flush_records(&mut self) -> io::Result<()> {
+        let served_model = self.served_model.clone();
+        for mut event in std::mem::take(&mut self.records) {
+            if let ExchangeEvent::Request { model, .. } = &mut event
+                && let Some(served_model) = &served_model
+            {
+                *model = served_model.clone();
+            }
+            self.inner.record(&event)?;
+        }
+        Ok(())
+    }
+}
+
+impl EventSink for DeferredSink {
+    fn record(&mut self, event: &ExchangeEvent) -> io::Result<()> {
+        self.records.push(event.clone());
+        if matches!(
+            event,
+            ExchangeEvent::ResponseOk { .. } | ExchangeEvent::ResponseError { .. }
+        ) {
+            self.flush_records()?;
+        }
+        Ok(())
+    }
+
+    fn set_served_model(&mut self, model: &str) {
+        self.served_model = Some(model.to_string());
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_records()
     }
 }
 
@@ -1039,7 +1188,10 @@ mod tests {
         ];
         let event = ExchangeEvent::from_tool_event(
             4,
-            ToolEvent::Round { content: &content },
+            ToolEvent::Round {
+                content: &content,
+                model: None,
+            },
             Some(("sess-1", 3)),
         );
         assert_eq!(
@@ -1163,5 +1315,67 @@ mod tests {
         let mut sink = NoopSink;
         sink.record(&ExchangeEvent::request(1, &meta(), "hello"))
             .expect("noop never fails");
+    }
+
+    #[test]
+    fn a_route_switch_event_names_only_the_models_the_reason_and_the_cooldown() {
+        let event = ExchangeEvent::from_tool_event(
+            7,
+            ToolEvent::RouteSwitch {
+                from_model: "primary-model",
+                to_model: "fallback-model",
+                reason: RouteSwitchReason::EmptyPool,
+                cooldown_until_ms: Some(1_700_000_030_000),
+            },
+            Some(("sess-1", 3)),
+        );
+        let value: Value = serde_json::to_value(&event).expect("serializes");
+
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "event": "route_switch",
+                "schema": SCHEMA,
+                "ts_ms": 7,
+                "from_model": "primary-model",
+                "to_model": "fallback-model",
+                "reason": "empty_pool",
+                "cooldown_until_ms": 1_700_000_030_000u64,
+                "session_id": "sess-1",
+                "turn_index": 3,
+            })
+        );
+        // The record carries no credential, no provider status, and no body.
+        let text = value.to_string();
+        for forbidden in ["credential", "api_key", "status", "body", "error"] {
+            assert!(
+                !text.to_lowercase().contains(forbidden),
+                "the route switch record must not carry {forbidden}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_switch_reason_serializes_in_snake_case() {
+        for (reason, expected) in [
+            (RouteSwitchReason::EmptyPool, "empty_pool"),
+            (RouteSwitchReason::RateLimited, "rate_limited"),
+            (RouteSwitchReason::CooldownActive, "cooldown_active"),
+            (RouteSwitchReason::CooldownExpired, "cooldown_expired"),
+        ] {
+            let event = ExchangeEvent::from_tool_event(
+                1,
+                ToolEvent::RouteSwitch {
+                    from_model: "a",
+                    to_model: "b",
+                    reason,
+                    cooldown_until_ms: None,
+                },
+                None,
+            );
+            let value: Value = serde_json::to_value(&event).expect("serializes");
+            assert_eq!(value["reason"], expected);
+            assert!(value.get("cooldown_until_ms").is_none());
+        }
     }
 }

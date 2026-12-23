@@ -42,7 +42,7 @@ pub(crate) fn resolve_messages(
     messages
         .iter()
         .map(|message| {
-            Ok(Message::new(
+            Ok(Message::with_model(
                 message.role,
                 resolve_content_with_total(
                     &message.content,
@@ -50,6 +50,7 @@ pub(crate) fn resolve_messages(
                     &mut encoded_total,
                     false,
                 )?,
+                message.model.clone(),
             ))
         })
         .collect()

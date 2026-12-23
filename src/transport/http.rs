@@ -45,6 +45,19 @@ impl HttpCall {
     }
 }
 
+/// Per-call options for the HTTP seam.
+///
+/// The retry layer normally retries a retryable status. A gateway whose pool
+/// is exhausted answers `503` with a body that says so, and retrying that
+/// response only spends the pool's quota again: the caller asks for the
+/// response to be returned as-is so it can move to another route.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HttpCallOptions {
+    /// Whether an exhausted-pool response ends the call instead of being
+    /// retried.
+    pub stop_on_empty_pool: bool,
+}
+
 /// Sends a single JSON POST request and returns the raw response.
 ///
 /// Implementations must return `Ok` for any completed HTTP exchange, including
@@ -85,6 +98,35 @@ pub trait HttpClient {
         });
         HttpCall::new(result, call.attempts)
     }
+
+    /// [`HttpClient::post_json_with_attempts`] with per-call options.
+    ///
+    /// Implementations that do not honour the options behave like the plain
+    /// attempt-counting call.
+    fn post_json_with_attempts_and_options(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        _options: HttpCallOptions,
+    ) -> HttpCall {
+        self.post_json_with_attempts(url, headers, body)
+    }
+
+    /// [`HttpClient::post_json_streaming`] with per-call options.
+    ///
+    /// Implementations that do not honour the options behave like the plain
+    /// streaming call.
+    fn post_json_streaming_and_options(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        _options: HttpCallOptions,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> HttpCall {
+        self.post_json_streaming(url, headers, body, on_chunk)
+    }
 }
 
 impl<T: HttpClient + ?Sized> HttpClient for &T {
@@ -104,6 +146,27 @@ impl<T: HttpClient + ?Sized> HttpClient for &T {
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> HttpCall {
         (**self).post_json_streaming(url, headers, body, on_chunk)
+    }
+
+    fn post_json_with_attempts_and_options(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        options: HttpCallOptions,
+    ) -> HttpCall {
+        (**self).post_json_with_attempts_and_options(url, headers, body, options)
+    }
+
+    fn post_json_streaming_and_options(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        options: HttpCallOptions,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> HttpCall {
+        (**self).post_json_streaming_and_options(url, headers, body, options, on_chunk)
     }
 }
 

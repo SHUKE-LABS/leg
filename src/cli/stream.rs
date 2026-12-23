@@ -35,8 +35,9 @@ fn execute_cold_exchange(in_path: Option<&str>) -> Result<()> {
     let meta = exchange_meta(&config);
     let raw = read_exchange_input(in_path)?;
     let (request, _) = parse_exchange_request(&raw)?;
+    let fallback = !config.fallback_routes.is_empty();
     let transport = build_transport(config);
-    let mut sink = open_event_sink();
+    let mut sink = deferred_sink(open_event_sink(), fallback);
     let stdout = std::io::stdout();
     let writer = Rc::new(RefCell::new(StreamJsonWriter::new(stdout.lock())));
     let stderr = std::io::stderr();
@@ -58,12 +59,17 @@ fn execute_session_exchange(
     session: ExchangeSession,
     session_id_out: Option<&str>,
 ) -> Result<()> {
+    // The configuration is read before the session is opened: it decides
+    // whether the resumed history keeps its per-model provenance.
+    let config = LegConfig::from_env()?;
+    config.require_context_budget()?;
+    let fallback = !config.fallback_routes.is_empty();
     let store_dir = session_store_dir()?;
     let (mut resumed, session_path, create_new) = match session {
         ExchangeSession::Existing(session_id) => {
             let path = exchange_session_path(&store_dir, &session_id)
                 .ok_or_else(|| LegError::SessionNotFound(session_id.clone()))?;
-            let resumed = load_exchange_session(&path, &session_id)?;
+            let resumed = load_exchange_session(&path, &session_id, fallback)?;
             (resumed, path, false)
         }
         ExchangeSession::New => {
@@ -101,8 +107,6 @@ fn execute_session_exchange(
         }
     };
 
-    let config = LegConfig::from_env()?;
-    config.require_context_budget()?;
     let base_system_prompt = config.system_prompt.clone();
     let provider = config.provider;
     let meta = exchange_meta(&config);
@@ -122,7 +126,9 @@ fn execute_session_exchange(
         sink,
         session_write_error,
     } = open_session_event_sink(&session_path, create_new)?;
-    let mut sink = sink;
+    // With fallback routes the serving model is only known once the provider
+    // call has returned, so the turn's request line waits for it.
+    let mut sink = deferred_sink(sink, fallback);
     let transport = build_transport(config);
     transport.set_context_summary(resumed.summary.clone());
     transport.set_context_history_turn_indices(resumed.history_turn_indices.clone());
@@ -185,6 +191,7 @@ fn execute_cold_exchange_core<T: Transport, W: Write>(
         Err(error) => TransportCall::completed(Err(error), 0),
     };
     let duration_ms = start.elapsed().as_millis() as u64;
+    sink.set_served_model(&call.trace.request_model(&meta.model));
     let result = match interrupt::error() {
         Some(error) => Err(error),
         None => call.result,
@@ -240,7 +247,9 @@ fn execute_cold_exchange_core<T: Transport, W: Write>(
     };
     let request_record = RequestRecord {
         ts_ms: request_ts_ms,
-        model: meta.model.clone(),
+        // The record names the model that served the turn, which with
+        // fallback routes may be a route other than the configured primary.
+        model: call.trace.request_model(&meta.model),
         base_url: meta.base_url.clone(),
         prompt: request.body.clone(),
         content: trail_content(&request.content_blocks()),
@@ -400,6 +409,7 @@ fn execute_session_exchange_core<T: Transport, W: Write>(
             resumed.conversation.push(session_reply_message(
                 turn.reply.content.clone(),
                 turn.capped,
+                reply_model(transport, &call.trace),
             ));
             let outcome = Outcome::Ok {
                 ts_ms: outcome_ts_ms,
@@ -443,7 +453,9 @@ fn execute_session_exchange_core<T: Transport, W: Write>(
     };
     let request_record = RequestRecord {
         ts_ms: request_ts_ms,
-        model: meta.model.clone(),
+        // The record names the model that served the turn, which with
+        // fallback routes may be a route other than the configured primary.
+        model: call.trace.request_model(&meta.model),
         base_url: meta.base_url.clone(),
         prompt: request.body.clone(),
         // The private session trail carries resolved provider content; the
@@ -530,14 +542,15 @@ fn write_tool_event<W: Write>(
     event: OwnedToolEvent,
 ) -> Result<()> {
     match event {
-        OwnedToolEvent::Round { content } => {
+        OwnedToolEvent::Round { content, model } => {
             let round_index = counters.provider_round.get();
             counters.tool_round.set(round_index);
             counters.provider_round.set(round_index.saturating_add(1));
-            writer.borrow_mut().write_event(
-                "tool_round",
-                json!({"round_index": round_index, "content": content}),
-            )
+            let mut fields = json!({"round_index": round_index, "content": content});
+            if let Some(model) = model {
+                fields["model"] = json!(model);
+            }
+            writer.borrow_mut().write_event("tool_round", fields)
         }
         OwnedToolEvent::Call { id, name, input } => writer.borrow_mut().write_event(
             "tool_call",
@@ -546,6 +559,20 @@ fn write_tool_event<W: Write>(
                 "tool_use_id": id,
                 "tool_name": name,
                 "input": input,
+            }),
+        ),
+        OwnedToolEvent::RouteSwitch {
+            from_model,
+            to_model,
+            reason,
+            cooldown_until_ms,
+        } => writer.borrow_mut().write_event(
+            "route_switch",
+            json!({
+                "from_model": from_model,
+                "to_model": to_model,
+                "reason": reason,
+                "cooldown_until_ms": cooldown_until_ms,
             }),
         ),
         OwnedToolEvent::Result {

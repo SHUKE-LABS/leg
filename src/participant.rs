@@ -72,10 +72,13 @@ impl<T: Transport> LocalParticipant<T> {
         let duration_ms = start.elapsed().as_millis() as u64;
         let outcome_ts = now_ms();
         let attempts = Some(call.attempts);
+        // The record names the model that served the call: with fallback
+        // routes that may be a route other than the configured primary.
+        let model = call.trace.request_model(&self.meta.model);
 
         let request_record = RequestRecord {
             ts_ms: request_ts,
-            model: self.meta.model.clone(),
+            model,
             base_url: self.meta.base_url.clone(),
             prompt: request.body.clone(),
             content: trail_content(&request.content_blocks()),

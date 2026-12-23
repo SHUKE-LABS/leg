@@ -2,13 +2,15 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{LegError, Result, is_image_input_rejection_response};
 use crate::interrupt;
 
-use super::http::{HttpCall, HttpClient, HttpResponse};
+use super::http::{HttpCall, HttpCallOptions, HttpClient, HttpResponse};
+use super::routes::is_empty_pool_response;
 
 /// Maximum delay used for both exponential backoff and `Retry-After`.
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -51,16 +53,39 @@ impl RetryPolicy {
     }
 }
 
+/// A delay callback used by the retry loop.
+///
+/// Production uses the interruptible sleep; tests substitute a recorder that
+/// returns immediately, so a retry's backoff is observable without waiting.
+pub type SleepFn = Arc<dyn Fn(Duration) -> Result<()> + Send + Sync>;
+
 /// Retries eligible HTTP failures before a provider client receives a response.
 pub struct RetryingHttpClient<H> {
     inner: H,
     policy: RetryPolicy,
+    sleep: SleepFn,
 }
 
 impl<H> RetryingHttpClient<H> {
     /// Wraps `inner` with a bounded retry policy.
     pub fn new(inner: H, policy: RetryPolicy) -> Self {
-        Self { inner, policy }
+        Self {
+            inner,
+            policy,
+            sleep: Arc::new(sleep_interruptibly),
+        }
+    }
+
+    /// Wraps `inner` with a bounded retry policy and a recorded delay.
+    ///
+    /// The delay callback replaces the interruptible sleep, so a test can
+    /// observe the backoff a retry would have taken without waiting for it.
+    pub fn with_sleep(inner: H, policy: RetryPolicy, sleep: SleepFn) -> Self {
+        Self {
+            inner,
+            policy,
+            sleep,
+        }
     }
 }
 
@@ -70,6 +95,16 @@ impl<H: HttpClient> HttpClient for RetryingHttpClient<H> {
     }
 
     fn post_json_with_attempts(&self, url: &str, headers: &[(&str, &str)], body: &str) -> HttpCall {
+        self.post_json_with_attempts_and_options(url, headers, body, HttpCallOptions::default())
+    }
+
+    fn post_json_with_attempts_and_options(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        options: HttpCallOptions,
+    ) -> HttpCall {
         let mut retries = 0;
         let mut attempts = 0_u64;
 
@@ -85,12 +120,14 @@ impl<H: HttpClient> HttpClient for RetryingHttpClient<H> {
                 Ok(response) => {
                     if !is_retryable_status(response.status)
                         || is_image_input_rejection_response(response.status, &response.body)
+                        || (options.stop_on_empty_pool
+                            && is_empty_pool_response(response.status, &response.body))
                         || retries >= self.policy.max_retries
                     {
                         return HttpCall::new(Ok(response), attempts);
                     }
 
-                    if let Err(error) = sleep_interruptibly(
+                    if let Err(error) = (self.sleep)(
                         self.policy
                             .delay(retries + 1, response.retry_after.as_deref()),
                     ) {
@@ -104,7 +141,7 @@ impl<H: HttpClient> HttpClient for RetryingHttpClient<H> {
                         return HttpCall::new(Err(error), attempts);
                     }
 
-                    if let Err(error) = sleep_interruptibly(self.policy.delay(retries + 1, None)) {
+                    if let Err(error) = (self.sleep)(self.policy.delay(retries + 1, None)) {
                         return HttpCall::new(Err(error), attempts);
                     }
                 }
@@ -120,6 +157,23 @@ impl<H: HttpClient> HttpClient for RetryingHttpClient<H> {
         body: &str,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> HttpCall {
+        self.post_json_streaming_and_options(
+            url,
+            headers,
+            body,
+            HttpCallOptions::default(),
+            on_chunk,
+        )
+    }
+
+    fn post_json_streaming_and_options(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        options: HttpCallOptions,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> HttpCall {
         let mut retries = 0;
         let mut attempts = 0_u64;
 
@@ -128,19 +182,23 @@ impl<H: HttpClient> HttpClient for RetryingHttpClient<H> {
                 return HttpCall::new(Err(error), attempts);
             }
 
-            let call = self.inner.post_json_streaming(url, headers, body, on_chunk);
+            let call = self
+                .inner
+                .post_json_streaming_and_options(url, headers, body, options, on_chunk);
             attempts = attempts.saturating_add(call.attempts);
 
             match call.result {
                 Ok(response) => {
                     if !is_retryable_status(response.status)
                         || is_image_input_rejection_response(response.status, &response.body)
+                        || (options.stop_on_empty_pool
+                            && is_empty_pool_response(response.status, &response.body))
                         || retries >= self.policy.max_retries
                     {
                         return HttpCall::new(Ok(response), attempts);
                     }
 
-                    if let Err(error) = sleep_interruptibly(
+                    if let Err(error) = (self.sleep)(
                         self.policy
                             .delay(retries + 1, response.retry_after.as_deref()),
                     ) {
@@ -154,7 +212,7 @@ impl<H: HttpClient> HttpClient for RetryingHttpClient<H> {
                         return HttpCall::new(Err(error), attempts);
                     }
 
-                    if let Err(error) = sleep_interruptibly(self.policy.delay(retries + 1, None)) {
+                    if let Err(error) = (self.sleep)(self.policy.delay(retries + 1, None)) {
                         return HttpCall::new(Err(error), attempts);
                     }
                 }
@@ -176,6 +234,23 @@ fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
 
     let deadline = httpdate::parse_http_date(value).ok()?;
     Some(deadline.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// Parses a `Retry-After` value into the delay it asks for.
+///
+/// Both forms are accepted: the standard delay in seconds, and an HTTP-date
+/// naming the instant the resource becomes available again. The date form is
+/// measured against `now_ms` (epoch milliseconds), so a date in the past asks
+/// for no delay at all. An unusable value yields `None`, so the caller can
+/// fall back to its own default.
+pub fn parse_retry_after_delay(value: &str, now_ms: u64) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let deadline = httpdate::parse_http_date(value).ok()?;
+    let deadline_ms = deadline.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some(Duration::from_millis(deadline_ms.saturating_sub(now_ms)))
 }
 
 fn full_jitter(ceiling: Duration) -> Duration {
