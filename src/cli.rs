@@ -1058,7 +1058,9 @@ fn execute_exchange_session(
         sink: event_sink,
         session_write_error,
     } = open_session_event_sink(&session_path, create_new)?;
-    let mut sink = Rc::new(RefCell::new(event_sink));
+    // With fallback routes the serving model is only known once the provider
+    // call has returned, so the turn's request line waits for it.
+    let mut sink = Rc::new(RefCell::new(deferred_sink(event_sink, fallback)));
     let transport = build_transport(config);
     transport.set_context_summary(resumed.summary.clone());
     transport.set_context_history_turn_indices(resumed.history_turn_indices.clone());
@@ -1256,7 +1258,9 @@ fn execute_exchange_session_core(
 
     let request_record = crate::events::RequestRecord {
         ts_ms: request_ts_ms,
-        model: meta.model.clone(),
+        // The model that served the turn, which with fallback routes may be a
+        // route other than the configured primary.
+        model: call.trace.request_model(&meta.model),
         base_url: meta.base_url.clone(),
         prompt: request.body.clone(),
         // The private trail already carries the resolved provider content;
@@ -1868,6 +1872,9 @@ fn run_session_repl_with_warning_and_system_prompt(
         sink,
         &ExchangeEvent::session_end(now_ms(), &session_id, turn_index),
     );
+    // A sink that defers its records writes the session boundary here, so it
+    // is never lost when the sink is released.
+    sink.flush().map_err(io_err)?;
 
     Ok(())
 }

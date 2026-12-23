@@ -22,7 +22,9 @@ use crate::thinking::{ThinkingConfig, ThinkingRequest};
 use crate::transport::http::{HttpCallOptions, HttpClient, UreqHttpClient};
 use crate::transport::routes::{self, Clock, PreparedRequest, RouteAttempt, RouteState};
 use crate::transport::sse::{SseDecoder, SseEvent};
-use crate::transport::{RetryPolicy, RetryingHttpClient, StreamEvent, Transport, TransportCall};
+use crate::transport::{
+    CallPrompt, RetryPolicy, RetryingHttpClient, StreamEvent, Transport, TransportCall,
+};
 
 /// The Messages API version pinned by this client.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -143,32 +145,14 @@ impl<H: HttpClient> ClaudeClient<H> {
                 )
         })
     }
-}
 
-impl<H: HttpClient> Transport for ClaudeClient<H> {
-    fn configured_system_prompt(&self) -> Option<&str> {
-        self.config.system_prompt.as_deref()
-    }
-
-    fn has_fallback_routes(&self) -> bool {
-        self.routes.routes().len() > 1
-    }
-
-    fn send_conversation(&self, messages: &[Message]) -> Result<AssistantReply> {
-        self.send_conversation_with_attempts(messages).result
-    }
-
-    fn send_conversation_with_attempts(
-        &self,
-        messages: &[Message],
-    ) -> TransportCall<AssistantReply> {
-        self.send_conversation_with_system_prompt(messages, self.config.system_prompt.as_deref())
-    }
-
-    fn send_conversation_with_system_prompt(
+    /// Sends one buffered conversation, reporting the route switches of the
+    /// call as they happen.
+    fn send_buffered(
         &self,
         messages: &[Message],
         system_prompt: Option<&str>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
         let max_tokens = self.config.max_tokens;
         let has_images = has_image_input(messages);
@@ -192,15 +176,12 @@ impl<H: HttpClient> Transport for ClaudeClient<H> {
                     Ok(response) => {
                         let result =
                             Self::parse_route_response(route, &response, max_tokens, has_images);
-                        let failure = if (200..300).contains(&response.status) {
-                            None
-                        } else {
-                            routes::classify_gateway_failure(
-                                response.status,
-                                &response.body,
-                                response.retry_after.clone(),
-                            )
-                        };
+                        let failure = routes::classify_route_failure(
+                            &result,
+                            response.status,
+                            &response.body,
+                            response.retry_after.clone(),
+                        );
                         RouteAttempt {
                             result,
                             attempts,
@@ -216,26 +197,18 @@ impl<H: HttpClient> Transport for ClaudeClient<H> {
                     },
                 }
             },
+            on_switch,
         )
     }
 
-    fn send_conversation_streaming_with_attempts(
-        &self,
-        messages: &[Message],
-        on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
-    ) -> TransportCall<AssistantReply> {
-        self.send_conversation_streaming_with_system_prompt(
-            messages,
-            self.config.system_prompt.as_deref(),
-            on_event,
-        )
-    }
-
-    fn send_conversation_streaming_with_system_prompt(
+    /// Sends one streaming conversation, reporting the route switches of the
+    /// call as they happen.
+    fn send_streamed(
         &self,
         messages: &[Message],
         system_prompt: Option<&str>,
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
         let max_tokens = self.config.max_tokens;
         let has_images = has_image_input(messages);
@@ -296,7 +269,8 @@ impl<H: HttpClient> Transport for ClaudeClient<H> {
                     Ok(response) => {
                         let result =
                             Self::parse_route_response(route, &response, max_tokens, has_images);
-                        let failure = routes::classify_gateway_failure(
+                        let failure = routes::classify_route_failure(
+                            &result,
                             response.status,
                             &response.body,
                             response.retry_after.clone(),
@@ -310,7 +284,158 @@ impl<H: HttpClient> Transport for ClaudeClient<H> {
                     }
                 }
             },
+            on_switch,
         )
+    }
+
+    /// Sends one bounded, tool-free summary request, reporting the route
+    /// switches of the call as they happen.
+    fn send_summary(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let has_images = has_image_input(messages);
+        routes::call_with_routes(
+            &self.routes,
+            |route| {
+                let filtered = messages_for_model(messages, &route.model);
+                let body = build_request_body_with_stream_and_thinking(
+                    &route.model,
+                    max_output_tokens,
+                    &filtered,
+                    system_prompt,
+                    &[],
+                    Some(&route.thinking),
+                    false,
+                )?;
+                let (auth_name, auth_value) = auth_header(&route.credential);
+                Ok(PreparedRequest {
+                    url: self.endpoint(),
+                    headers: vec![
+                        (auth_name.to_string(), auth_value),
+                        (
+                            "anthropic-version".to_string(),
+                            ANTHROPIC_VERSION.to_string(),
+                        ),
+                        ("content-type".to_string(), "application/json".to_string()),
+                    ],
+                    body,
+                })
+            },
+            |route, prepared, stop_on_empty_pool| {
+                let headers: Vec<(&str, &str)> = prepared
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                let call = self.http.post_json_with_attempts_and_options(
+                    &prepared.url,
+                    &headers,
+                    &prepared.body,
+                    HttpCallOptions { stop_on_empty_pool },
+                );
+                let attempts = call.attempts;
+                match call.result {
+                    Ok(response) => {
+                        let result = Self::parse_route_response(
+                            route,
+                            &response,
+                            max_output_tokens,
+                            has_images,
+                        );
+                        let failure = routes::classify_route_failure(
+                            &result,
+                            response.status,
+                            &response.body,
+                            response.retry_after.clone(),
+                        );
+                        RouteAttempt {
+                            result,
+                            attempts,
+                            failure,
+                            content_started: false,
+                        }
+                    }
+                    Err(error) => RouteAttempt {
+                        result: Err(error),
+                        attempts,
+                        failure: None,
+                        content_started: false,
+                    },
+                }
+            },
+            on_switch,
+        )
+    }
+}
+
+impl<H: HttpClient> Transport for ClaudeClient<H> {
+    fn configured_system_prompt(&self) -> Option<&str> {
+        self.config.system_prompt.as_deref()
+    }
+
+    fn has_fallback_routes(&self) -> bool {
+        self.routes.routes().len() > 1
+    }
+
+    fn send_conversation(&self, messages: &[Message]) -> Result<AssistantReply> {
+        self.send_conversation_with_attempts(messages).result
+    }
+
+    fn send_conversation_with_attempts(
+        &self,
+        messages: &[Message],
+    ) -> TransportCall<AssistantReply> {
+        self.send_conversation_with_system_prompt(messages, self.config.system_prompt.as_deref())
+    }
+
+    fn send_conversation_with_system_prompt(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+    ) -> TransportCall<AssistantReply> {
+        self.send_buffered(messages, system_prompt, &mut |_| Ok(()))
+    }
+
+    fn send_conversation_with_switches(
+        &self,
+        messages: &[Message],
+        prompt: CallPrompt<'_>,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let system_prompt = match prompt {
+            CallPrompt::Configured => self.config.system_prompt.as_deref(),
+            CallPrompt::Explicit(prompt) => prompt,
+        };
+        match on_stream_event {
+            Some(on_event) => self.send_streamed(messages, system_prompt, on_event, on_switch),
+            None => self.send_buffered(messages, system_prompt, on_switch),
+        }
+    }
+
+    fn send_conversation_streaming_with_attempts(
+        &self,
+        messages: &[Message],
+        on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        self.send_conversation_streaming_with_system_prompt(
+            messages,
+            self.config.system_prompt.as_deref(),
+            on_event,
+        )
+    }
+
+    fn send_conversation_streaming_with_system_prompt(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        self.send_streamed(messages, system_prompt, on_event, &mut |_| Ok(()))
     }
 
     fn estimate_input_bytes(
@@ -364,80 +489,17 @@ impl<H: HttpClient> Transport for ClaudeClient<H> {
         system_prompt: Option<&str>,
         max_output_tokens: u32,
     ) -> TransportCall<AssistantReply> {
-        let has_images = has_image_input(messages);
-        routes::call_with_routes(
-            &self.routes,
-            |route| {
-                let filtered = messages_for_model(messages, &route.model);
-                let body = build_request_body_with_stream_and_thinking(
-                    &route.model,
-                    max_output_tokens,
-                    &filtered,
-                    system_prompt,
-                    &[],
-                    Some(&route.thinking),
-                    false,
-                )?;
-                let (auth_name, auth_value) = auth_header(&route.credential);
-                Ok(PreparedRequest {
-                    url: self.endpoint(),
-                    headers: vec![
-                        (auth_name.to_string(), auth_value),
-                        (
-                            "anthropic-version".to_string(),
-                            ANTHROPIC_VERSION.to_string(),
-                        ),
-                        ("content-type".to_string(), "application/json".to_string()),
-                    ],
-                    body,
-                })
-            },
-            |route, prepared, stop_on_empty_pool| {
-                let headers: Vec<(&str, &str)> = prepared
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let call = self.http.post_json_with_attempts_and_options(
-                    &prepared.url,
-                    &headers,
-                    &prepared.body,
-                    HttpCallOptions { stop_on_empty_pool },
-                );
-                let attempts = call.attempts;
-                match call.result {
-                    Ok(response) => {
-                        let result = Self::parse_route_response(
-                            route,
-                            &response,
-                            max_output_tokens,
-                            has_images,
-                        );
-                        let failure = if (200..300).contains(&response.status) {
-                            None
-                        } else {
-                            routes::classify_gateway_failure(
-                                response.status,
-                                &response.body,
-                                response.retry_after.clone(),
-                            )
-                        };
-                        RouteAttempt {
-                            result,
-                            attempts,
-                            failure,
-                            content_started: false,
-                        }
-                    }
-                    Err(error) => RouteAttempt {
-                        result: Err(error),
-                        attempts,
-                        failure: None,
-                        content_started: false,
-                    },
-                }
-            },
-        )
+        self.send_summary(messages, system_prompt, max_output_tokens, &mut |_| Ok(()))
+    }
+
+    fn send_context_summary_with_switches(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        self.send_summary(messages, system_prompt, max_output_tokens, on_switch)
     }
 }
 
@@ -2705,6 +2767,110 @@ mod tests {
         );
         assert_eq!(call.trace.switches[0].from_model, "primary-model");
         assert_eq!(call.trace.switches[0].to_model, "fallback-model");
+    }
+
+    #[test]
+    fn a_route_switch_is_reported_before_the_next_route_is_tried() {
+        let http = RecordingHttp::new(vec![
+            (503, EMPTY_POOL_BODY.to_string(), Some("30".to_string())),
+            (200, SUCCESS_BODY.to_string(), None),
+        ]);
+        let requests = http.requests.clone();
+        let client = ClaudeClient::with_http(config_with_fallback(), http);
+        let mut observed: Vec<String> = Vec::new();
+
+        let call = client.send_conversation_with_switches(
+            &[Message::user("hi")],
+            crate::transport::CallPrompt::Configured,
+            None,
+            &mut |switch| {
+                observed.push(format!(
+                    "{}->{} after {} request(s)",
+                    switch.from_model,
+                    switch.to_model,
+                    requests.borrow().len()
+                ));
+                Ok(())
+            },
+        );
+
+        assert!(call.result.is_ok());
+        assert_eq!(
+            observed,
+            vec!["primary-model->fallback-model after 1 request(s)".to_string()],
+            "the switch is reported before the next route's request"
+        );
+    }
+
+    #[test]
+    fn an_image_rejection_does_not_switch_routes() {
+        // The provider answers a retryable status for a deterministic
+        // modality rejection: no other route can answer it either.
+        const ERROR_BODY: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"model does not support image input"}}"#;
+        let http = RecordingHttp::new(vec![
+            (429, ERROR_BODY.to_string(), None),
+            (200, SUCCESS_BODY.to_string(), None),
+        ]);
+        let requests = http.requests.clone();
+        let client = ClaudeClient::with_http(config_with_fallback(), http);
+        let image = ContentBlock::Image {
+            source: crate::model::ImageSource::Base64 {
+                media_type: "image/png".to_string(),
+                data: "aGVsbG8=".to_string(),
+            },
+        };
+
+        let call = client.send_conversation_with_attempts(&[Message::new(
+            Role::User,
+            vec![ContentBlock::text("describe"), image],
+        )]);
+
+        assert!(matches!(
+            call.result,
+            Err(LegError::ImageInputUnsupported { .. })
+        ));
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "the rejection is not retried on another route"
+        );
+        assert!(call.trace.switches.is_empty());
+    }
+
+    #[test]
+    fn an_image_rejection_does_not_switch_routes_while_streaming() {
+        const ERROR_BODY: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"model does not support image input"}}"#;
+        let http = RecordingHttp::new(vec![
+            (429, ERROR_BODY.to_string(), None),
+            (200, SUCCESS_BODY.to_string(), None),
+        ]);
+        let requests = http.requests.clone();
+        let client = ClaudeClient::with_http(config_with_fallback(), http);
+        let image = ContentBlock::Image {
+            source: crate::model::ImageSource::Base64 {
+                media_type: "image/png".to_string(),
+                data: "aGVsbG8=".to_string(),
+            },
+        };
+
+        let call = client.send_conversation_streaming_with_attempts(
+            &[Message::new(
+                Role::User,
+                vec![ContentBlock::text("describe"), image],
+            )],
+            &mut |_| Ok(()),
+        );
+
+        assert!(matches!(
+            call.result,
+            Err(LegError::ImageInputUnsupported { .. })
+        ));
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "the rejection is not retried on another route"
+        );
+        assert!(call.trace.switches.is_empty());
     }
 
     #[test]

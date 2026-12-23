@@ -126,7 +126,9 @@ fn execute_session_exchange(
         sink,
         session_write_error,
     } = open_session_event_sink(&session_path, create_new)?;
-    let mut sink = sink;
+    // With fallback routes the serving model is only known once the provider
+    // call has returned, so the turn's request line waits for it.
+    let mut sink = deferred_sink(sink, fallback);
     let transport = build_transport(config);
     transport.set_context_summary(resumed.summary.clone());
     transport.set_context_history_turn_indices(resumed.history_turn_indices.clone());

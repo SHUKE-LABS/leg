@@ -825,24 +825,21 @@ impl<T: Transport> ToolLoop<T> {
             &mut context_execution,
             system_prompt,
             &mut on_stream_event,
-            &mut trace,
+            &mut |switch| {
+                notify_tool_observers(
+                    &mut *observe,
+                    &mut observe_fallible,
+                    ToolEvent::RouteSwitch {
+                        from_model: &switch.from_model,
+                        to_model: &switch.to_model,
+                        reason: switch.reason,
+                        cooldown_until_ms: switch.cooldown_until_ms,
+                    },
+                )
+            },
         );
         attempts = attempts.saturating_add(call.attempts);
         trace.merge(&call.trace);
-        for switch in &call.trace.switches {
-            if let Err(error) = notify_tool_observers(
-                observe,
-                &mut observe_fallible,
-                ToolEvent::RouteSwitch {
-                    from_model: &switch.from_model,
-                    to_model: &switch.to_model,
-                    reason: switch.reason,
-                    cooldown_until_ms: switch.cooldown_until_ms,
-                },
-            ) {
-                return TransportCall::with_trace(Err(error), attempts, trace);
-            }
-        }
         if let Err(error) = interrupt::check() {
             return TransportCall::with_trace(Err(error), attempts, trace);
         }
@@ -969,24 +966,21 @@ impl<T: Transport> ToolLoop<T> {
                 &mut context_execution,
                 system_prompt,
                 &mut on_stream_event,
-                &mut trace,
+                &mut |switch| {
+                    notify_tool_observers(
+                        &mut *observe,
+                        &mut observe_fallible,
+                        ToolEvent::RouteSwitch {
+                            from_model: &switch.from_model,
+                            to_model: &switch.to_model,
+                            reason: switch.reason,
+                            cooldown_until_ms: switch.cooldown_until_ms,
+                        },
+                    )
+                },
             );
             attempts = attempts.saturating_add(call.attempts);
             trace.merge(&call.trace);
-            for switch in &call.trace.switches {
-                if let Err(error) = notify_tool_observers(
-                    observe,
-                    &mut observe_fallible,
-                    ToolEvent::RouteSwitch {
-                        from_model: &switch.from_model,
-                        to_model: &switch.to_model,
-                        reason: switch.reason,
-                        cooldown_until_ms: switch.cooldown_until_ms,
-                    },
-                ) {
-                    return TransportCall::with_trace(Err(error), attempts, trace);
-                }
-            }
             if let Err(error) = interrupt::check() {
                 return TransportCall::with_trace(Err(error), attempts, trace);
             }
@@ -1019,7 +1013,7 @@ impl<T: Transport> ToolLoop<T> {
         context: &mut ContextExecution<'_, '_>,
         system_prompt: SystemPromptMode<'_>,
         on_stream_event: &mut Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
-        trace: &mut CallTrace,
+        on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
         let streaming = on_stream_event.is_some();
         let configured_mode = matches!(system_prompt, SystemPromptMode::Configured);
@@ -1039,6 +1033,9 @@ impl<T: Transport> ToolLoop<T> {
             .is_some_and(|call| call.session_id.is_some());
         let turn_index = context.call.as_ref().map_or(0, |call| call.turn_index);
         let mut attempts = 0_u64;
+        // The switches of the internal calls of this round: they are real
+        // events, but their model does not serve the turn.
+        let mut internal = CallTrace::default();
         let mut prepared = match self.prepare_context(
             messages,
             *active_start,
@@ -1052,10 +1049,11 @@ impl<T: Transport> ToolLoop<T> {
                 turn_index,
             },
             &mut attempts,
-            trace,
+            &mut internal,
+            on_switch,
         ) {
             Ok(prepared) => prepared,
-            Err(error) => return TransportCall::completed(Err(error), attempts),
+            Err(error) => return TransportCall::with_trace(Err(error), attempts, internal),
         };
         self.apply_prepared_context(
             messages,
@@ -1065,7 +1063,7 @@ impl<T: Transport> ToolLoop<T> {
             &mut prepared,
             context.call,
         );
-        let mut call = self.send_prepared(&prepared, on_stream_event);
+        let mut call = self.send_prepared(&prepared, on_stream_event, on_switch);
         attempts = attempts.saturating_add(call.attempts);
         let mut call_trace = call.trace.clone();
 
@@ -1089,10 +1087,11 @@ impl<T: Transport> ToolLoop<T> {
                     turn_index,
                 },
                 &mut attempts,
-                trace,
+                &mut internal,
+                on_switch,
             ) {
                 Ok(prepared) => prepared,
-                Err(error) => return TransportCall::completed(Err(error), attempts),
+                Err(error) => return TransportCall::with_trace(Err(error), attempts, internal),
             };
             self.apply_prepared_context(
                 messages,
@@ -1102,7 +1101,7 @@ impl<T: Transport> ToolLoop<T> {
                 &mut prepared,
                 context.call,
             );
-            call = self.send_prepared(&prepared, on_stream_event);
+            call = self.send_prepared(&prepared, on_stream_event, on_switch);
             attempts = attempts.saturating_add(call.attempts);
             call_trace.merge(&call.trace);
             if call
@@ -1111,11 +1110,13 @@ impl<T: Transport> ToolLoop<T> {
                 .err()
                 .is_some_and(crate::error::LegError::is_context_window_rejection)
             {
-                return TransportCall::completed(
+                call_trace.merge_switches(&internal);
+                return TransportCall::with_trace(
                     Err(context_window_error(
                         "provider rejected the compacted request after one retry",
                     )),
                     attempts,
+                    call_trace,
                 );
             }
         }
@@ -1144,9 +1145,12 @@ impl<T: Transport> ToolLoop<T> {
                 context.state.calibration_factor,
             );
         }
+        // The internal calls' switches belong to this round's trace too.
+        call_trace.merge_switches(&internal);
         TransportCall::with_trace(call.result, attempts, call_trace)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_context(
         &self,
         messages: &[Message],
@@ -1155,6 +1159,7 @@ impl<T: Transport> ToolLoop<T> {
         options: ContextPreparation<'_>,
         attempts: &mut u64,
         trace: &mut CallTrace,
+        on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
     ) -> Result<PreparedContext> {
         let ContextPreparation {
             base_prompt,
@@ -1323,6 +1328,7 @@ impl<T: Transport> ToolLoop<T> {
                 &mut state.calibration_factor,
                 attempts,
                 trace,
+                on_switch,
             )?;
             let system_prompt = system_prompt_with_summary(base_prompt, Some(&new_summary));
             let kept = compacted_kept(messages, cut, split);
@@ -1405,6 +1411,7 @@ impl<T: Transport> ToolLoop<T> {
         calibration_factor: &mut f64,
         attempts: &mut u64,
         trace: &mut CallTrace,
+        on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
     ) -> Result<String> {
         let source = summary_source(None, dropped_messages);
         let chars = source.chars().collect::<Vec<_>>();
@@ -1439,10 +1446,11 @@ impl<T: Transport> ToolLoop<T> {
                 }
                 take = (take / 2).max(1);
             };
-            let call = self.transport.send_context_summary(
+            let call = self.transport.send_context_summary_with_switches(
                 &messages,
                 Some(CONTEXT_COMPACTION_INSTRUCTION),
                 max_output_tokens,
+                on_switch,
             );
             *attempts = (*attempts).saturating_add(call.attempts);
             // The compaction request is an internal call: its route switches
@@ -1526,27 +1534,26 @@ impl<T: Transport> ToolLoop<T> {
         &self,
         prepared: &PreparedContext,
         on_stream_event: &mut Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
-        let use_configured = prepared.use_configured_prompt;
-        match (use_configured, on_stream_event.as_mut()) {
-            (true, Some(on_event)) => self
-                .transport
-                .send_conversation_streaming_with_attempts(&prepared.messages, *on_event),
-            (true, None) => self
-                .transport
-                .send_conversation_with_attempts(&prepared.messages),
-            (false, Some(on_event)) => self
-                .transport
-                .send_conversation_streaming_with_system_prompt(
-                    &prepared.messages,
-                    prepared.system_prompt.as_deref(),
-                    *on_event,
-                ),
-            (false, None) => self.transport.send_conversation_with_system_prompt(
-                &prepared.messages,
-                prepared.system_prompt.as_deref(),
-            ),
-        }
+        // The prompt the call uses: the transport's own configured one, or the
+        // explicit prompt this turn's context prepared.
+        let prompt = if prepared.use_configured_prompt {
+            crate::transport::CallPrompt::Configured
+        } else {
+            crate::transport::CallPrompt::Explicit(prepared.system_prompt.as_deref())
+        };
+        let on_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>> =
+            match on_stream_event.as_mut() {
+                Some(on_event) => Some(&mut **on_event),
+                None => None,
+            };
+        self.transport.send_conversation_with_switches(
+            &prepared.messages,
+            prompt,
+            on_event,
+            on_switch,
+        )
     }
 }
 
@@ -2582,6 +2589,7 @@ pub(crate) mod tests {
                     &mut factor,
                     &mut attempts,
                     &mut trace,
+                    &mut |_| Ok(()),
                 )
                 .expect("summary succeeds"),
             "summary"
@@ -4166,6 +4174,164 @@ pub(crate) mod tests {
             self.served.set(self.served.get() + 1);
             TransportCall::with_trace(result, 1, trace)
         }
+    }
+
+    /// A provider fake that fails over mid-call: it reports the switch and
+    /// then streams the fallback route's text.
+    struct FailingOverTransport;
+
+    impl Transport for FailingOverTransport {
+        fn has_fallback_routes(&self) -> bool {
+            true
+        }
+
+        fn send_conversation(&self, _messages: &[Message]) -> Result<AssistantReply> {
+            Ok(AssistantReply::new("fallback text"))
+        }
+
+        fn send_conversation_with_switches(
+            &self,
+            _messages: &[Message],
+            _prompt: crate::transport::CallPrompt<'_>,
+            on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+            on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
+        ) -> TransportCall<AssistantReply> {
+            let switch = crate::transport::routes::RouteSwitch {
+                from_model: "primary-model".to_string(),
+                to_model: "fallback-model".to_string(),
+                reason: crate::transport::routes::RouteSwitchReason::EmptyPool,
+                cooldown_until_ms: Some(1_700_000_030_000),
+            };
+            if let Err(error) = on_switch(&switch) {
+                return TransportCall::new(Err(error), 2);
+            }
+            if let Some(on_event) = on_stream_event
+                && let Err(error) = on_event(StreamEvent::ContentBlockDelta {
+                    index: 0,
+                    delta: serde_json::json!({"type": "text_delta", "text": "fallback text"}),
+                })
+            {
+                return TransportCall::new(Err(error), 2);
+            }
+            TransportCall::new(Ok(AssistantReply::new("fallback text")), 2)
+        }
+    }
+
+    #[test]
+    fn a_route_switch_is_reported_before_the_fallback_routes_content() {
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let tool_loop = ToolLoop::new(FailingOverTransport, ToolRegistry::new(), None);
+
+        let observe_order = order.clone();
+        let stream_order = order.clone();
+        tool_loop.run_streaming_observed_with_attempts(
+            &[Message::user("go")],
+            &mut |event| {
+                if let ToolEvent::RouteSwitch {
+                    from_model,
+                    to_model,
+                    ..
+                } = event
+                {
+                    observe_order
+                        .borrow_mut()
+                        .push(format!("switch {from_model}->{to_model}"));
+                }
+            },
+            &mut |event| {
+                if let StreamEvent::ContentBlockDelta { delta, .. } = &event
+                    && let Some(text) = delta.get("text").and_then(|value| value.as_str())
+                {
+                    stream_order.borrow_mut().push(format!("text {text}"));
+                }
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            order.borrow().clone(),
+            vec![
+                "switch primary-model->fallback-model".to_string(),
+                "text fallback text".to_string()
+            ],
+            "the switch precedes the content the fallback route produces"
+        );
+    }
+
+    /// A provider fake whose internal summary call fails over to another
+    /// route and reports the switch.
+    struct SummarySwitchTransport;
+
+    impl Transport for SummarySwitchTransport {
+        fn has_fallback_routes(&self) -> bool {
+            true
+        }
+
+        fn send_conversation(&self, _messages: &[Message]) -> Result<AssistantReply> {
+            Ok(AssistantReply::new("done"))
+        }
+
+        fn send_conversation_with_attempts(
+            &self,
+            _messages: &[Message],
+        ) -> TransportCall<AssistantReply> {
+            TransportCall::new(Ok(AssistantReply::new("done")), 1)
+        }
+
+        fn send_context_summary_with_switches(
+            &self,
+            _messages: &[Message],
+            _system_prompt: Option<&str>,
+            _max_output_tokens: u32,
+            on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
+        ) -> TransportCall<AssistantReply> {
+            let switch = crate::transport::routes::RouteSwitch {
+                from_model: "primary-model".to_string(),
+                to_model: "fallback-model".to_string(),
+                reason: crate::transport::routes::RouteSwitchReason::EmptyPool,
+                cooldown_until_ms: Some(1_700_000_030_000),
+            };
+            if let Err(error) = on_switch(&switch) {
+                return TransportCall::new(Err(error), 1);
+            }
+            let mut trace = CallTrace::default();
+            trace.switches.push(switch);
+            TransportCall::with_trace(Ok(AssistantReply::new("summary")), 1, trace)
+        }
+    }
+
+    #[test]
+    fn a_summary_call_reports_its_route_switch() {
+        let tool_loop = ToolLoop::new(SummarySwitchTransport, ToolRegistry::new(), None);
+        let mut factor = 1.0;
+        let mut attempts = 0;
+        let mut trace = CallTrace::default();
+        let mut observed: Vec<(String, String)> = Vec::new();
+
+        let summary = tool_loop
+            .generate_summary(
+                None,
+                &[Message::user("known facts")],
+                200,
+                100_000,
+                &mut factor,
+                &mut attempts,
+                &mut trace,
+                &mut |switch| {
+                    observed.push((switch.from_model.clone(), switch.to_model.clone()));
+                    Ok(())
+                },
+            )
+            .expect("summary succeeds");
+
+        assert_eq!(summary, "summary");
+        assert_eq!(
+            observed,
+            vec![("primary-model".to_string(), "fallback-model".to_string())],
+            "the summary's switch is reported while the summary runs"
+        );
+        assert_eq!(trace.switches.len(), 1, "the summary's switch is carried");
+        assert_eq!(trace.switches[0].to_model, "fallback-model");
     }
 
     #[test]

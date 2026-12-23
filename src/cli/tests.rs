@@ -2399,6 +2399,93 @@ fn a_fallback_trail_rehydrates_each_round_with_the_model_that_served_it() {
     );
 }
 
+/// A fallback-enabled session writes its boundary before the sink is
+/// released: a deferred sink holds the records until the turn ends.
+#[test]
+fn a_fallback_session_writes_its_session_boundary() {
+    let transport = CapturingTransport::new(vec![AssistantReply::new("answer")]);
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut sink: Box<dyn EventSink> =
+        Box::new(DeferredSink::new(Box::new(CollectingSink(events.clone()))));
+    let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None);
+    let mut input = std::io::Cursor::new(Vec::new());
+    let mut output = Vec::new();
+
+    execute_session_with_system_prompt(
+        &tool_loop,
+        sink.as_mut(),
+        &meta(),
+        &mut input,
+        &mut output,
+        "sess-fallback".to_string(),
+        None,
+    )
+    .expect("the session ends cleanly");
+
+    let kinds: Vec<String> = events
+        .borrow()
+        .iter()
+        .map(|event| event["event"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(kinds, vec!["session_start", "session_end"]);
+}
+
+/// A session exchange names the model that served the turn: with fallback
+/// routes that may be a route other than the configured primary.
+#[test]
+fn a_session_exchange_names_the_model_that_served_the_turn() {
+    let transport = crate::tools::tests::FallbackTransport {
+        replies: std::cell::RefCell::new(std::collections::VecDeque::from(vec![
+            AssistantReply::new("answer"),
+        ])),
+        calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        fallback: true,
+        served: std::cell::Cell::new(0),
+    };
+    let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None);
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut sink: Box<dyn EventSink> = Box::new(CollectingSink(events.clone()));
+    let mut resumed = ResumedSession {
+        session_id: "sess-fallback".to_string(),
+        conversation: Conversation::new(),
+        prior_turns: 0,
+        next_turn_index: 0,
+        summary: None,
+        history_turn_indices: Vec::new(),
+    };
+    let mut output = Vec::new();
+
+    let request = crate::message::MessageEnvelope::new(
+        "m-1",
+        "c-1",
+        "external",
+        "leg",
+        crate::message::MessageKind::Request,
+        "hello",
+        1,
+    );
+    let raw = serde_json::to_string(&request).expect("the request envelope serializes");
+
+    execute_exchange_session_core(
+        &tool_loop,
+        &meta(),
+        &raw,
+        &mut output,
+        sink.as_mut(),
+        &mut resumed,
+        None,
+    )
+    .expect("the turn runs");
+
+    let response: serde_json::Value =
+        serde_json::from_str(String::from_utf8(output).unwrap().trim())
+            .expect("the envelope parses");
+    assert_eq!(
+        response["exchange"]["exchange"]["request"]["model"], "fallback-model",
+        "the nested request record names the model that served the turn"
+    );
+}
+
 /// The same trail without fallback routes rehydrates with no model at all.
 #[test]
 fn a_trail_without_fallback_routes_rehydrates_without_models() {

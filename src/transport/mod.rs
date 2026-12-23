@@ -119,6 +119,16 @@ impl<T> TransportCall<T> {
     }
 }
 
+/// The system prompt one provider call uses.
+#[derive(Debug, Clone, Copy)]
+pub enum CallPrompt<'a> {
+    /// The transport's own configured system prompt.
+    Configured,
+    /// An explicit system prompt for this call; `None` sends no system
+    /// prompt at all.
+    Explicit(Option<&'a str>),
+}
+
 /// Sends a conversation and returns a single assembled reply.
 ///
 /// Synchronous and single-call, with no tool execution: a reply's `tool_use`
@@ -224,6 +234,54 @@ pub trait Transport {
         self.send_conversation_with_system_prompt(messages, system_prompt)
     }
 
+    /// Sends `messages`, reporting every route switch in occurrence order.
+    ///
+    /// A switch is reported before the route that follows it is tried, so a
+    /// consumer sees the switch before the content that route produces. A
+    /// transport that can report a switch while the call runs overrides this
+    /// method; the default reports the switches of the returned trace once the
+    /// call has finished.
+    fn send_conversation_with_switches(
+        &self,
+        messages: &[Message],
+        prompt: CallPrompt<'_>,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let call = match (prompt, on_stream_event) {
+            (CallPrompt::Configured, None) => self.send_conversation_with_attempts(messages),
+            (CallPrompt::Configured, Some(on_event)) => {
+                self.send_conversation_streaming_with_attempts(messages, on_event)
+            }
+            (CallPrompt::Explicit(prompt), None) => {
+                self.send_conversation_with_system_prompt(messages, prompt)
+            }
+            (CallPrompt::Explicit(prompt), Some(on_event)) => {
+                self.send_conversation_streaming_with_system_prompt(messages, prompt, on_event)
+            }
+        };
+        if let Err(error) = report_switches(&call.trace, on_switch) {
+            return TransportCall::with_trace(Err(error), call.attempts, call.trace);
+        }
+        call
+    }
+
+    /// [`Transport::send_context_summary`] that also reports the route
+    /// switches of the internal call, in occurrence order.
+    fn send_context_summary_with_switches(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let call = self.send_context_summary(messages, system_prompt, max_output_tokens);
+        if let Err(error) = report_switches(&call.trace, on_switch) {
+            return TransportCall::with_trace(Err(error), call.attempts, call.trace);
+        }
+        call
+    }
+
     /// Streams provider events while assembling the assistant reply.
     ///
     /// The default preserves compatibility with buffered transports: it
@@ -274,6 +332,21 @@ pub trait Transport {
             prompt.text.as_str(),
         )))
     }
+}
+
+/// Reports the switches of a finished call to `on_switch`.
+///
+/// A transport that cannot report a switch while the call runs hands its
+/// switches over in the returned trace; this reports them once the call has
+/// finished.
+fn report_switches(
+    trace: &routes::CallTrace,
+    on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+) -> Result<()> {
+    for switch in &trace.switches {
+        on_switch(switch)?;
+    }
+    Ok(())
 }
 
 /// A shared reference to a transport is itself a transport, so a wrapper such
@@ -331,6 +404,31 @@ impl<T: Transport + ?Sized> Transport for &T {
         max_output_tokens: u32,
     ) -> TransportCall<AssistantReply> {
         (**self).send_context_summary(messages, system_prompt, max_output_tokens)
+    }
+
+    fn send_conversation_with_switches(
+        &self,
+        messages: &[Message],
+        prompt: CallPrompt<'_>,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        (**self).send_conversation_with_switches(messages, prompt, on_stream_event, on_switch)
+    }
+
+    fn send_context_summary_with_switches(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        (**self).send_context_summary_with_switches(
+            messages,
+            system_prompt,
+            max_output_tokens,
+            on_switch,
+        )
     }
 
     fn send_conversation_streaming_with_attempts(

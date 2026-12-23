@@ -903,6 +903,15 @@ pub trait EventSink {
     /// holds a turn's records until the model is known uses it to name the
     /// turn's request line.
     fn set_served_model(&mut self, _model: &str) {}
+
+    /// Writes the records the sink is holding, in occurrence order.
+    ///
+    /// A sink that writes every record as it happens has nothing to flush; a
+    /// sink that defers its records writes them here, so a session boundary
+    /// is recorded before the sink is released.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A shared handle records through the sink it wraps, so one opened trail can
@@ -911,11 +920,27 @@ impl<S: EventSink + ?Sized> EventSink for std::rc::Rc<std::cell::RefCell<S>> {
     fn record(&mut self, event: &ExchangeEvent) -> io::Result<()> {
         self.borrow_mut().record(event)
     }
+
+    fn set_served_model(&mut self, model: &str) {
+        self.borrow_mut().set_served_model(model);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.borrow_mut().flush()
+    }
 }
 
 impl<S: EventSink + ?Sized> EventSink for Box<S> {
     fn record(&mut self, event: &ExchangeEvent) -> io::Result<()> {
         (**self).record(event)
+    }
+
+    fn set_served_model(&mut self, model: &str) {
+        (**self).set_served_model(model);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (**self).flush()
     }
 }
 
@@ -947,7 +972,7 @@ impl DeferredSink {
     }
 
     /// Writes the held records, naming the served model on the request line.
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush_records(&mut self) -> io::Result<()> {
         let served_model = self.served_model.clone();
         for mut event in std::mem::take(&mut self.records) {
             if let ExchangeEvent::Request { model, .. } = &mut event
@@ -968,13 +993,17 @@ impl EventSink for DeferredSink {
             event,
             ExchangeEvent::ResponseOk { .. } | ExchangeEvent::ResponseError { .. }
         ) {
-            self.flush()?;
+            self.flush_records()?;
         }
         Ok(())
     }
 
     fn set_served_model(&mut self, model: &str) {
         self.served_model = Some(model.to_string());
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_records()
     }
 }
 

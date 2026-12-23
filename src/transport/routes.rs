@@ -193,6 +193,7 @@ pub(crate) struct RouteState {
     clock: Clock,
     last_error: RefCell<Option<LegError>>,
     last_selected_model: RefCell<Option<String>>,
+    last_selected_index: RefCell<Option<usize>>,
 }
 
 impl RouteState {
@@ -210,6 +211,7 @@ impl RouteState {
             clock,
             last_error: RefCell::new(None),
             last_selected_model: RefCell::new(None),
+            last_selected_index: RefCell::new(None),
         }
     }
 
@@ -232,6 +234,11 @@ impl RouteState {
     /// Whether a route after `index` could serve this call.
     pub fn has_eligible_after(&self, index: usize, attempted: &BTreeSet<usize>) -> bool {
         ((index + 1)..self.routes.len()).any(|candidate| self.is_eligible(candidate, attempted))
+    }
+
+    /// Whether this state has fallback routes beyond its primary one.
+    pub fn has_fallback_routes(&self) -> bool {
+        self.routes.len() > 1
     }
 
     /// Whether `index` may serve this call.
@@ -266,9 +273,12 @@ impl RouteState {
         *self.last_error.borrow_mut() = Some(error.clone());
     }
 
-    /// Takes the remembered provider error, if any.
-    pub fn take_last_error(&self) -> Option<LegError> {
-        self.last_error.borrow_mut().take()
+    /// The remembered provider error, if any.
+    ///
+    /// The error is retained: a later call whose routes are all cooling
+    /// reports the same provider failure instead of a bare message.
+    pub fn last_error(&self) -> Option<LegError> {
+        self.last_error.borrow().clone()
     }
 
     /// The model of the route selected last, across calls.
@@ -276,9 +286,19 @@ impl RouteState {
         self.last_selected_model.borrow().clone()
     }
 
+    /// The index of the route selected last, across calls.
+    ///
+    /// The route index is the route's identity: two routes may share a model
+    /// and differ only in their credential, and switching between them is
+    /// still a switch.
+    pub fn last_selected_index(&self) -> Option<usize> {
+        *self.last_selected_index.borrow()
+    }
+
     /// Records the route selected last, across calls.
-    fn set_last_selected_model(&self, model: &str) {
+    fn set_last_selected(&self, index: usize, model: &str) {
         *self.last_selected_model.borrow_mut() = Some(model.to_string());
+        *self.last_selected_index.borrow_mut() = Some(index);
     }
 }
 
@@ -371,6 +391,37 @@ pub fn classify_gateway_failure(
     None
 }
 
+/// Whether an error is a deterministic provider rejection no other route can
+/// answer.
+///
+/// A model that does not accept image input rejects every request that carries
+/// one, whichever credential or model the next route uses, so the failure
+/// carries no route-switch metadata.
+pub fn is_deterministic_rejection(error: &LegError) -> bool {
+    matches!(error, LegError::ImageInputUnsupported { .. })
+}
+
+/// The route failure a provider response carries, when it has one.
+///
+/// A deterministic rejection is answered by no other route, so it carries no
+/// failure metadata; every other failed status is classified by its body.
+pub fn classify_route_failure(
+    result: &crate::error::Result<crate::model::AssistantReply>,
+    status: u16,
+    body: &str,
+    retry_after: Option<String>,
+) -> Option<RouteFailure> {
+    if let Err(error) = result
+        && is_deterministic_rejection(error)
+    {
+        return None;
+    }
+    if (200..300).contains(&status) {
+        return None;
+    }
+    classify_gateway_failure(status, body, retry_after)
+}
+
 /// The instant a failed route becomes eligible again, in epoch milliseconds.
 ///
 /// The gateway's `Retry-After` wins when it is usable — in both its standard
@@ -390,10 +441,19 @@ pub fn cooldown_until_ms(retry_after: Option<&str>, now_ms: u64) -> u64 {
 /// the next eligible route; every other failure ends the call on the route
 /// that produced it. When no route is eligible any more, the call returns the
 /// last provider error without making another request.
+///
+/// A switchable failure only cools a route down and moves on when fallback
+/// routes are configured: with a single route the failure surfaces as it did
+/// before fallback routes existed and the route stays eligible.
+///
+/// Every switch is reported to `on_switch` before the route that follows it is
+/// tried, so a consumer sees the switch before the content that route
+/// produces.
 pub(crate) fn call_with_routes<T, Prepare, Send>(
     state: &RouteState,
     mut prepare: Prepare,
     mut send: Send,
+    on_switch: &mut dyn FnMut(&RouteSwitch) -> crate::error::Result<()>,
 ) -> crate::transport::TransportCall<T>
 where
     Prepare: FnMut(&Route) -> Result<PreparedRequest, LegError>,
@@ -407,12 +467,17 @@ where
 
     loop {
         let Some(index) = state.next_eligible(&attempted) else {
-            let error = state.take_last_error().unwrap_or_else(|| {
+            // Every route is cooling: no request is made, and the retained
+            // provider error is reported instead of a bare failure.
+            let error = state.last_error().unwrap_or_else(|| {
                 LegError::RateLimited(
                     "every configured fallback route is cooling down after a quota failure"
                         .to_string(),
                 )
             });
+            // The route this state selected last is the model the turn would
+            // have been served by.
+            trace.last_attempted_model = state.last_selected_model();
             return crate::transport::TransportCall {
                 result: Err(error),
                 attempts,
@@ -420,43 +485,55 @@ where
             };
         };
         let route = &state.routes[index];
+        let previous_index = state.last_selected_index();
         let previous_model = state.last_selected_model();
         let skipped_cooling = cooling_route_before(state, index, &attempted);
         let expired = state.cooldown_until_ms(index);
 
         trace.last_attempted_model = Some(route.model.clone());
-        if let Some((reason, cooldown)) = pending.take() {
-            let from_model = previous_model
-                .clone()
-                .unwrap_or_else(|| route.model.clone());
-            if from_model != route.model {
-                trace.switches.push(RouteSwitch {
-                    from_model,
-                    to_model: route.model.clone(),
-                    reason,
-                    cooldown_until_ms: cooldown,
-                });
-            }
-        } else if let Some((skipped_model, cooldown_until)) = skipped_cooling {
+        // The route's identity decides whether a switch happened: two routes
+        // may share a model and differ only in their credential.
+        let switch = if let Some((reason, cooldown)) = pending.take() {
+            (previous_index != Some(index)).then(|| RouteSwitch {
+                from_model: previous_model
+                    .clone()
+                    .unwrap_or_else(|| route.model.clone()),
+                to_model: route.model.clone(),
+                reason,
+                cooldown_until_ms: cooldown,
+            })
+        } else if let Some((skipped_index, skipped_model, cooldown_until)) = skipped_cooling {
             // The skipped route is the one that would have served the call.
-            trace.switches.push(RouteSwitch {
+            (skipped_index != index).then(|| RouteSwitch {
                 from_model: skipped_model,
                 to_model: route.model.clone(),
                 reason: RouteSwitchReason::CooldownActive,
                 cooldown_until_ms: cooldown_until,
-            });
-        } else if expired.is_some() {
-            let from_model = previous_model
-                .clone()
-                .unwrap_or_else(|| state.routes[0].model.clone());
-            trace.switches.push(RouteSwitch {
-                from_model,
+            })
+        } else if expired.is_some() && previous_index != Some(index) {
+            Some(RouteSwitch {
+                from_model: previous_model
+                    .clone()
+                    .unwrap_or_else(|| state.routes[0].model.clone()),
                 to_model: route.model.clone(),
                 reason: RouteSwitchReason::CooldownExpired,
                 cooldown_until_ms: None,
-            });
+            })
+        } else {
+            None
+        };
+        if let Some(switch) = switch {
+            trace.switches.push(switch.clone());
+            if let Err(error) = on_switch(&switch) {
+                state.remember_error(&error);
+                return crate::transport::TransportCall {
+                    result: Err(error),
+                    attempts,
+                    trace,
+                };
+            }
         }
-        state.set_last_selected_model(&route.model);
+        state.set_last_selected(index, &route.model);
         state.clear_cooldown(index);
 
         let prepared = match prepare(route) {
@@ -471,8 +548,8 @@ where
             }
         };
 
-        let has_alternative = state.has_eligible_after(index, &attempted);
-        let attempt = send(route, &prepared, has_alternative);
+        let another_available = state.has_eligible_after(index, &attempted);
+        let attempt = send(route, &prepared, another_available);
         attempts = attempts.saturating_add(attempt.attempts);
 
         match attempt.result {
@@ -512,6 +589,16 @@ where
                         trace,
                     };
                 }
+                if !state.has_fallback_routes() {
+                    // No fallback route is configured: the failure surfaces as
+                    // it did before fallback routes existed, and the route is
+                    // not held out.
+                    return crate::transport::TransportCall {
+                        result: Err(error),
+                        attempts,
+                        trace,
+                    };
+                }
                 let until_ms = cooldown_until_ms(retry_after.as_deref(), state.clock.now_ms());
                 state.set_cooldown(index, until_ms);
                 attempted.insert(index);
@@ -521,13 +608,13 @@ where
     }
 }
 
-/// The first cooling route before `index`, with the instant it becomes
-/// eligible again.
+/// The first cooling route before `index`, with its model and the instant it
+/// becomes eligible again.
 fn cooling_route_before(
     state: &RouteState,
     index: usize,
     attempted: &BTreeSet<usize>,
-) -> Option<(String, Option<u64>)> {
+) -> Option<(usize, String, Option<u64>)> {
     let now = state.clock().now_ms();
     (0..index).find_map(|candidate| {
         if attempted.contains(&candidate) {
@@ -535,9 +622,11 @@ fn cooling_route_before(
         }
         let until = state.cooldown_until_ms(candidate);
         match until {
-            Some(until) if until > now => {
-                Some((state.routes[candidate].model.clone(), Some(until)))
-            }
+            Some(until) if until > now => Some((
+                candidate,
+                state.routes[candidate].model.clone(),
+                Some(until),
+            )),
             _ => None,
         }
     })
@@ -594,6 +683,37 @@ mod tests {
         }
     }
 
+    /// Runs a call and collects the switches it reports.
+    fn call_observing<T, Prepare, Send>(
+        state: &RouteState,
+        prepare: Prepare,
+        send: Send,
+        switches: &mut Vec<RouteSwitch>,
+    ) -> crate::transport::TransportCall<T>
+    where
+        Prepare: FnMut(&Route) -> Result<PreparedRequest>,
+        Send: FnMut(&Route, &PreparedRequest, bool) -> RouteAttempt<T>,
+    {
+        let mut observer = |switch: &RouteSwitch| {
+            switches.push(switch.clone());
+            Ok(())
+        };
+        call_with_routes(state, prepare, send, &mut observer)
+    }
+
+    /// Runs a call without collecting its switches.
+    fn call<T, Prepare, Send>(
+        state: &RouteState,
+        prepare: Prepare,
+        send: Send,
+    ) -> crate::transport::TransportCall<T>
+    where
+        Prepare: FnMut(&Route) -> Result<PreparedRequest>,
+        Send: FnMut(&Route, &PreparedRequest, bool) -> RouteAttempt<T>,
+    {
+        call_observing(state, prepare, send, &mut Vec::new())
+    }
+
     #[test]
     fn empty_pool_moves_to_the_next_route_and_records_the_switch() {
         let state = RouteState::with_clock(
@@ -601,8 +721,11 @@ mod tests {
             Clock::fixed(1_000),
         );
         let mut served_models = Vec::new();
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, stop_on_empty_pool| {
+        let mut switches = Vec::new();
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, stop_on_empty_pool| {
                 served_models.push((route.model.clone(), stop_on_empty_pool));
                 if route.model == "primary" {
                     failed(
@@ -614,7 +737,9 @@ mod tests {
                 } else {
                     served(route, 1)
                 }
-            });
+            },
+            &mut switches,
+        );
 
         assert_eq!(call.result.expect("served"), "fallback");
         assert_eq!(call.attempts, 2);
@@ -632,14 +757,19 @@ mod tests {
         assert_eq!(switch.to_model, "fallback");
         assert_eq!(switch.reason, RouteSwitchReason::EmptyPool);
         assert_eq!(switch.cooldown_until_ms, Some(1_000 + 30_000));
+        assert_eq!(switches.len(), 1);
+        assert_eq!(switches[0], call.trace.switches[0]);
     }
 
     #[test]
     fn an_exhausted_rate_limit_moves_to_the_next_route() {
         let state =
             RouteState::with_clock(vec![route("primary"), route("fallback")], Clock::fixed(0));
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| {
+        let mut switches = Vec::new();
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, _stop| {
                 if route.model == "primary" {
                     failed(
                         RouteFailure::RateLimited {
@@ -650,7 +780,9 @@ mod tests {
                 } else {
                     served(route, 1)
                 }
-            });
+            },
+            &mut switches,
+        );
 
         assert_eq!(call.result.expect("served"), "fallback");
         assert_eq!(call.attempts, 4);
@@ -659,6 +791,7 @@ mod tests {
             RouteSwitchReason::RateLimited
         );
         assert_eq!(call.trace.switches[0].cooldown_until_ms, Some(60_000));
+        assert_eq!(switches.len(), 1);
     }
 
     #[test]
@@ -667,7 +800,7 @@ mod tests {
             RouteState::with_clock(vec![route("primary"), route("fallback")], Clock::fixed(0));
         let mut attempts = 0;
         let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |_route, _prepared, _stop| {
+            call(&state, prepared, |_route, _prepared, _stop| {
                 attempts += 1;
                 failed_plain(1)
             });
@@ -682,10 +815,13 @@ mod tests {
         let clock = ManualClock::new(1_000);
         let state =
             RouteState::with_clock(vec![route("primary"), route("fallback")], clock.clock());
+        let mut switches = Vec::new();
 
         // The first call fails over and puts the primary on cooldown.
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| {
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, _stop| {
                 if route.model == "primary" {
                     failed(
                         RouteFailure::EmptyPool {
@@ -696,12 +832,18 @@ mod tests {
                 } else {
                     served(route, 1)
                 }
-            });
+            },
+            &mut switches,
+        );
         assert_eq!(call.result.expect("served"), "fallback");
 
         // The next call skips the cooling primary and names the switch.
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| served(route, 1));
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, _stop| served(route, 1),
+            &mut switches,
+        );
         assert_eq!(call.result.expect("served"), "fallback");
         assert_eq!(
             call.trace.switches[0].reason,
@@ -713,8 +855,12 @@ mod tests {
 
         // Once the cooldown passes, the primary serves again.
         clock.advance(Duration::from_secs(60));
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| served(route, 1));
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, _stop| served(route, 1),
+            &mut switches,
+        );
         assert_eq!(call.result.expect("served"), "primary");
         assert_eq!(
             call.trace.switches[0].reason,
@@ -727,8 +873,11 @@ mod tests {
     fn a_turn_with_every_route_cooling_reports_the_last_provider_error() {
         let state =
             RouteState::with_clock(vec![route("primary"), route("fallback")], Clock::fixed(0));
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| {
+        let mut switches = Vec::new();
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, _stop| {
                 if route.model == "primary" {
                     failed(
                         RouteFailure::EmptyPool {
@@ -744,19 +893,29 @@ mod tests {
                         1,
                     )
                 }
-            });
+            },
+            &mut switches,
+        );
         assert!(call.result.is_err());
 
         // The next call has no eligible route and reports the remembered error
         // instead of making another request.
         let mut attempts = 0;
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| {
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, _stop| {
                 attempts += 1;
                 served(route, 1)
-            });
+            },
+            &mut switches,
+        );
         assert_eq!(attempts, 0);
         assert!(call.result.is_err());
+        // The retained provider error survives the call, and the trace names
+        // the route the turn would have been served by.
+        assert!(state.last_error().is_some());
+        assert_eq!(call.trace.last_attempted_model.as_deref(), Some("fallback"));
     }
 
     #[test]
@@ -767,7 +926,7 @@ mod tests {
         );
         let mut attempts = Vec::new();
         let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| {
+            call(&state, prepared, |route, _prepared, _stop| {
                 attempts.push(route.model.clone());
                 failed(
                     RouteFailure::EmptyPool {
@@ -787,8 +946,11 @@ mod tests {
         let state =
             RouteState::with_clock(vec![route("primary"), route("fallback")], Clock::fixed(0));
         let mut attempts = 0;
-        let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |_route, _prepared, _stop| {
+        let mut switches = Vec::new();
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |_route, _prepared, _stop| {
                 attempts += 1;
                 RouteAttempt {
                     result: Err(LegError::Transport("stream broke".to_string())),
@@ -796,11 +958,91 @@ mod tests {
                     failure: Some(RouteFailure::EmptyPool { retry_after: None }),
                     content_started: true,
                 }
-            });
+            },
+            &mut switches,
+        );
 
         assert_eq!(attempts, 1);
         assert!(call.result.is_err());
         assert!(call.trace.switches.is_empty());
+        assert!(switches.is_empty());
+    }
+
+    #[test]
+    fn a_single_route_keeps_the_ordinary_failure_behavior() {
+        let state = RouteState::with_clock(vec![route("primary")], Clock::fixed(0));
+        let mut switches = Vec::new();
+        let mut requests = 0;
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |_route, _prepared, stop_on_empty_pool| {
+                requests += 1;
+                // Without another route the ordinary retries still run.
+                assert!(!stop_on_empty_pool);
+                failed(
+                    RouteFailure::EmptyPool {
+                        retry_after: Some("60".to_string()),
+                    },
+                    1,
+                )
+            },
+            &mut switches,
+        );
+
+        assert!(call.result.is_err());
+        assert!(call.trace.switches.is_empty());
+        assert!(switches.is_empty());
+        // The sole route is not held out, so the next call reaches it again.
+        assert_eq!(state.cooldown_until_ms(0), None);
+        let mut requests = 0;
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |_route, _prepared, _stop| {
+                requests += 1;
+                failed_plain(1)
+            },
+            &mut switches,
+        );
+        assert_eq!(requests, 1);
+        assert!(call.result.is_err());
+        assert!(switches.is_empty());
+    }
+
+    #[test]
+    fn two_routes_with_the_same_model_record_one_switch() {
+        let mut first = route("shared-model");
+        first.credential = Credential::ApiKey("key-a".to_string());
+        let mut second = route("shared-model");
+        second.credential = Credential::ApiKey("key-b".to_string());
+        let state = RouteState::with_clock(vec![first, second], Clock::fixed(0));
+        let mut switches = Vec::new();
+        let call: crate::transport::TransportCall<String> = call_observing(
+            &state,
+            prepared,
+            |route, _prepared, _stop| {
+                if route.credential == Credential::ApiKey("key-a".to_string()) {
+                    failed(
+                        RouteFailure::EmptyPool {
+                            retry_after: Some("60".to_string()),
+                        },
+                        1,
+                    )
+                } else {
+                    served(route, 1)
+                }
+            },
+            &mut switches,
+        );
+
+        assert_eq!(call.result.expect("served"), "shared-model");
+        // The route identity changed even though the model did not.
+        assert_eq!(switches.len(), 1);
+        assert_eq!(switches[0].from_model, "shared-model");
+        assert_eq!(switches[0].to_model, "shared-model");
+        assert_eq!(switches[0].reason, RouteSwitchReason::EmptyPool);
+        assert_eq!(call.trace.switches.len(), 1);
     }
 
     #[test]
@@ -835,6 +1077,19 @@ mod tests {
             None
         );
         assert_eq!(classify_gateway_failure(500, "boom", None), None);
+    }
+
+    #[test]
+    fn a_deterministic_rejection_carries_no_route_failure() {
+        assert!(is_deterministic_rejection(
+            &LegError::ImageInputUnsupported {
+                provider: "anthropic".to_string(),
+                model: "claude-test".to_string(),
+            }
+        ));
+        assert!(!is_deterministic_rejection(&LegError::RateLimited(
+            "gateway said no".to_string()
+        )));
     }
 
     #[test]
@@ -883,27 +1138,29 @@ mod tests {
     }
 
     #[test]
-    fn the_last_selected_model_is_remembered_across_calls() {
+    fn the_last_selected_route_is_remembered_across_calls() {
         let state =
             RouteState::with_clock(vec![route("primary"), route("fallback")], Clock::fixed(0));
-        state.set_last_selected_model("fallback");
+        state.set_last_selected(1, "fallback");
         assert_eq!(state.last_selected_model().as_deref(), Some("fallback"));
+        assert_eq!(state.last_selected_index(), Some(1));
     }
 
     #[test]
-    fn the_remembered_error_is_taken_once() {
+    fn the_remembered_error_is_retained_across_calls() {
         let state = RouteState::with_clock(vec![route("primary")], Clock::fixed(0));
-        assert!(state.take_last_error().is_none());
+        assert!(state.last_error().is_none());
         state.remember_error(&LegError::RateLimited("no quota".to_string()));
-        assert!(state.take_last_error().is_some());
-        assert!(state.take_last_error().is_none());
+        assert!(state.last_error().is_some());
+        // The error is kept, so a later call can still report it.
+        assert!(state.last_error().is_some());
     }
 
     #[test]
     fn a_prepare_failure_is_reported_without_a_request() {
         let state = RouteState::with_clock(vec![route("primary")], Clock::fixed(0));
         let mut attempts = 0;
-        let call: crate::transport::TransportCall<String> = call_with_routes(
+        let call: crate::transport::TransportCall<String> = call(
             &state,
             |_route| Err(LegError::Config("bad body".to_string())),
             |_route, _prepared, _stop| {
@@ -920,7 +1177,7 @@ mod tests {
         let state =
             RouteState::with_clock(vec![route("primary"), route("fallback")], Clock::fixed(0));
         let call: crate::transport::TransportCall<String> =
-            call_with_routes(&state, prepared, |route, _prepared, _stop| {
+            call(&state, prepared, |route, _prepared, _stop| {
                 if route.model == "primary" {
                     failed(
                         RouteFailure::EmptyPool {

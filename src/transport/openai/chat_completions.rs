@@ -14,7 +14,7 @@ use crate::thinking::ThinkingRequest;
 use crate::transport::http::{HttpCallOptions, HttpClient, UreqHttpClient};
 use crate::transport::routes::{self, Clock, PreparedRequest, Route, RouteAttempt, RouteState};
 use crate::transport::sse::{SseDecoder, SseEvent};
-use crate::transport::{RetryingHttpClient, StreamEvent, Transport, TransportCall};
+use crate::transport::{CallPrompt, RetryingHttpClient, StreamEvent, Transport, TransportCall};
 
 use super::common;
 
@@ -75,6 +75,7 @@ impl<H: HttpClient> OpenAiChatCompletionsClient<H> {
         max_tokens: u32,
         tools: &[ToolSpec],
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
         let has_images = common::has_image_input(messages);
         let provider = self.config.provider;
@@ -182,15 +183,12 @@ impl<H: HttpClient> OpenAiChatCompletionsClient<H> {
                                 &route.model,
                                 has_images,
                             ));
-                        let failure = if (200..300).contains(&status) {
-                            None
-                        } else {
-                            routes::classify_gateway_failure(
-                                status,
-                                &body,
-                                response.retry_after.clone(),
-                            )
-                        };
+                        let failure = routes::classify_route_failure(
+                            &result,
+                            status,
+                            &body,
+                            response.retry_after.clone(),
+                        );
                         RouteAttempt {
                             result,
                             attempts,
@@ -200,6 +198,7 @@ impl<H: HttpClient> OpenAiChatCompletionsClient<H> {
                     }
                 }
             },
+            on_switch,
         )
     }
 }
@@ -264,6 +263,33 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
             self.config.max_tokens,
             &self.tools,
             on_event,
+            &mut |_| Ok(()),
+        )
+    }
+
+    fn send_conversation_with_switches(
+        &self,
+        messages: &[Message],
+        prompt: CallPrompt<'_>,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let system_prompt = match prompt {
+            CallPrompt::Configured => self.config.system_prompt.as_deref(),
+            CallPrompt::Explicit(prompt) => prompt,
+        };
+        let mut ignore_event = |_: StreamEvent| Ok(());
+        let on_event: &mut dyn FnMut(StreamEvent) -> Result<()> = match on_stream_event {
+            Some(on_event) => on_event,
+            None => &mut ignore_event,
+        };
+        self.send_with_options(
+            messages,
+            system_prompt,
+            self.config.max_tokens,
+            &self.tools,
+            on_event,
+            on_switch,
         )
     }
 
@@ -319,9 +345,31 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
         system_prompt: Option<&str>,
         max_output_tokens: u32,
     ) -> TransportCall<AssistantReply> {
-        self.send_with_options(messages, system_prompt, max_output_tokens, &[], &mut |_| {
-            Ok(())
-        })
+        self.send_with_options(
+            messages,
+            system_prompt,
+            max_output_tokens,
+            &[],
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        )
+    }
+
+    fn send_context_summary_with_switches(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        self.send_with_options(
+            messages,
+            system_prompt,
+            max_output_tokens,
+            &[],
+            &mut |_| Ok(()),
+            on_switch,
+        )
     }
 }
 
