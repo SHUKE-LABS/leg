@@ -5,7 +5,7 @@ use crate::transport::claude::ClaudeClient;
 use crate::transport::http::{HttpClient, UreqHttpClient};
 use crate::transport::openai::chat_completions::OpenAiChatCompletionsClient;
 use crate::transport::openai::responses::OpenAiResponsesClient;
-use crate::transport::routes::RouteSwitch;
+use crate::transport::routes::{self, RouteSwitch};
 use crate::transport::{CallPrompt, RetryingHttpClient, StreamEvent, Transport, TransportCall};
 
 type RuntimeHttp = RetryingHttpClient<UreqHttpClient>;
@@ -207,6 +207,72 @@ impl<H: HttpClient> Transport for ProviderTransport<H> {
         }
     }
 
+    fn estimate_route_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        streaming: bool,
+    ) -> Result<usize> {
+        match self {
+            Self::Anthropic(client) => {
+                client.estimate_route_input_bytes(index, messages, system_prompt, streaming)
+            }
+            Self::OpenAiChatCompletions(client) => {
+                client.estimate_route_input_bytes(index, messages, system_prompt, streaming)
+            }
+            Self::OpenAiResponses(client) => {
+                client.estimate_route_input_bytes(index, messages, system_prompt, streaming)
+            }
+        }
+    }
+
+    fn estimate_route_summary_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+    ) -> Result<usize> {
+        match self {
+            Self::Anthropic(client) => client.estimate_route_summary_input_bytes(
+                index,
+                messages,
+                system_prompt,
+                max_output_tokens,
+            ),
+            Self::OpenAiChatCompletions(client) => client.estimate_route_summary_input_bytes(
+                index,
+                messages,
+                system_prompt,
+                max_output_tokens,
+            ),
+            Self::OpenAiResponses(client) => client.estimate_route_summary_input_bytes(
+                index,
+                messages,
+                system_prompt,
+                max_output_tokens,
+            ),
+        }
+    }
+
+    fn send_transaction(
+        &self,
+        planner: &mut dyn routes::RoutePlanner,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        match self {
+            Self::Anthropic(client) => client.send_transaction(planner, on_stream_event, on_switch),
+            Self::OpenAiChatCompletions(client) => {
+                client.send_transaction(planner, on_stream_event, on_switch)
+            }
+            Self::OpenAiResponses(client) => {
+                client.send_transaction(planner, on_stream_event, on_switch)
+            }
+        }
+    }
+
     fn send_conversation_streaming_with_attempts(
         &self,
         messages: &[Message],
@@ -305,6 +371,7 @@ mod tests {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: ThinkingConfig::disabled(),
             context_budget: None,
+            context_policy: None,
             fallback_routes: vec![crate::config::FallbackRoute {
                 credential: Credential::ApiKey("fallback-key".to_string()),
                 model: "fallback-model".to_string(),

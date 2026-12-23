@@ -1362,6 +1362,7 @@ mod tests {
             (RouteSwitchReason::RateLimited, "rate_limited"),
             (RouteSwitchReason::CooldownActive, "cooldown_active"),
             (RouteSwitchReason::CooldownExpired, "cooldown_expired"),
+            (RouteSwitchReason::ContextUnfit, "context_unfit"),
         ] {
             let event = ExchangeEvent::from_tool_event(
                 1,

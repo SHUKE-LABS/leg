@@ -64,6 +64,49 @@ impl ContextBudget {
     }
 }
 
+/// The context-window policy shared by every route, kept raw so each route
+/// can derive its own budget.
+///
+/// The reserve is shared policy: it is the reply capacity every route must
+/// leave free. The keep-recent allowance is shared too when the operator
+/// configured one, and derived from the route's own window when it did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextPolicy {
+    /// The primary route's context window, in tokens.
+    pub window_tokens: u64,
+    /// The tokens reserved for the next provider reply and internal summary.
+    pub reserve_tokens: u64,
+    /// The explicitly configured keep-recent allowance, when the operator set
+    /// one. `None` derives the allowance from each route's own window.
+    pub keep_recent_tokens: Option<u64>,
+}
+
+/// Derives one route's context budget from the shared policy.
+///
+/// A route whose window cannot carry the shared reserve, or whose explicitly
+/// configured keep-recent allowance does not fit its usable budget, has no
+/// budget: the route stays loadable and is skipped before any request.
+pub(crate) fn route_context_budget(
+    policy: &ContextPolicy,
+    window_tokens: u64,
+) -> Option<ContextBudget> {
+    if policy.reserve_tokens >= window_tokens {
+        return None;
+    }
+    let usable = window_tokens - policy.reserve_tokens;
+    let keep_recent_tokens = policy
+        .keep_recent_tokens
+        .unwrap_or_else(|| (usable / 2).min(DEFAULT_CONTEXT_KEEP_RECENT_TOKENS_CAP));
+    if keep_recent_tokens == 0 || keep_recent_tokens >= usable {
+        return None;
+    }
+    Some(ContextBudget {
+        window_tokens,
+        reserve_tokens: policy.reserve_tokens,
+        keep_recent_tokens,
+    })
+}
+
 /// Default number of retries for transient provider failures.
 pub const DEFAULT_MAX_RETRIES: usize = 2;
 
@@ -174,6 +217,9 @@ pub struct LegConfig {
     /// Explicit context-window policy. `None` leaves stateless calls without
     /// budgeting; session entry points require this to be configured.
     pub context_budget: Option<ContextBudget>,
+    /// The raw context-window policy every route derives its own budget
+    /// from. `None` when no window is configured.
+    pub(crate) context_policy: Option<ContextPolicy>,
     /// Maximum retries per provider request. From `LEG_MAX_RETRIES`,
     /// defaulting to [`DEFAULT_MAX_RETRIES`]; zero disables retries.
     pub max_retries: usize,
@@ -350,13 +396,12 @@ impl LegConfig {
             "LEG_CONTEXT_KEEP_RECENT_TOKENS",
             non_empty(lookup("LEG_CONTEXT_KEEP_RECENT_TOKENS")),
         )?;
-        let context_budget = match effective_context_window(context_window_tokens, &fallback_routes)
-        {
+        let context_budget = match context_window_tokens {
             Some(window_tokens) => {
                 let reserve_tokens = configured_reserve.unwrap_or(max_tokens as u64);
                 if reserve_tokens >= window_tokens {
                     return Err(LegError::Config(format!(
-                        "LEG_CONTEXT_RESERVE_TOKENS ({reserve_tokens}) must be less than the effective context window ({window_tokens}); a LEG_FALLBACK_ROUTES route window can lower it"
+                        "LEG_CONTEXT_RESERVE_TOKENS ({reserve_tokens}) must be less than the primary route's context window ({window_tokens}); every LEG_FALLBACK_ROUTES route carries its own window"
                     )));
                 }
                 let usable = window_tokens - reserve_tokens;
@@ -380,6 +425,13 @@ impl LegConfig {
             }
             None => None,
         };
+        // The raw policy is kept so every fallback route derives its own
+        // budget from its own window instead of borrowing the primary's.
+        let context_policy = context_window_tokens.map(|window_tokens| ContextPolicy {
+            window_tokens,
+            reserve_tokens: configured_reserve.unwrap_or(max_tokens as u64),
+            keep_recent_tokens: configured_keep_recent,
+        });
 
         let max_retries = match non_empty(lookup("LEG_MAX_RETRIES")) {
             Some(raw) => raw.parse::<usize>().map_err(|_| {
@@ -432,6 +484,7 @@ impl LegConfig {
             max_tokens,
             thinking,
             context_budget,
+            context_policy,
             max_retries,
             retry_base_delay: Duration::from_millis(retry_base_delay_ms),
             max_tool_rounds,
@@ -484,24 +537,6 @@ fn parse_optional_positive_u64(name: &str, raw: Option<String>) -> Result<Option
         )));
     }
     Ok(Some(parsed))
-}
-
-/// The effective context window of a session: the smallest window of the
-/// configured window and every fallback route's window.
-///
-/// A route may be a narrower model than the primary, so the session budget
-/// uses the smallest window any route could be served with. Without a
-/// configured window there is no budget at all — session entry points still
-/// require `LEG_CONTEXT_WINDOW_TOKENS`.
-fn effective_context_window(configured: Option<u64>, routes: &[FallbackRoute]) -> Option<u64> {
-    let configured = configured?;
-    Some(
-        routes
-            .iter()
-            .map(|route| route.context_window_tokens)
-            .min()
-            .map_or(configured, |route_window| configured.min(route_window)),
-    )
 }
 
 /// Parses `LEG_FALLBACK_ROUTES` into the ordered route list.
@@ -1510,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn the_session_window_is_the_smallest_route_window() {
+    fn the_session_window_is_the_primary_route_window() {
         let routes = r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":120000}]"#;
         let config = LegConfig::from_lookup(lookup_from(&[
             ("ANTHROPIC_API_KEY", "primary-key"),
@@ -1520,7 +1555,86 @@ mod tests {
         .expect("config");
 
         let budget = config.context_budget.expect("a context budget");
-        assert_eq!(budget.window_tokens, 120_000);
+        assert_eq!(
+            budget.window_tokens, 200_000,
+            "the session budgets against the primary route's own window"
+        );
+    }
+
+    #[test]
+    fn every_route_derives_its_own_budget_from_its_own_window() {
+        let routes = r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":120000}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_CONTEXT_WINDOW_TOKENS", "200000"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        let policy = config.context_policy.expect("a context policy");
+        let primary = route_context_budget(&policy, 200_000).expect("the primary's budget");
+        let fallback =
+            route_context_budget(&policy, config.fallback_routes[0].context_window_tokens)
+                .expect("the fallback's budget");
+        assert_eq!(primary.window_tokens, 200_000);
+        assert_eq!(fallback.window_tokens, 120_000);
+        assert_eq!(
+            fallback.reserve_tokens, primary.reserve_tokens,
+            "the reserve is shared policy"
+        );
+        assert!(
+            fallback.input_tokens() < primary.input_tokens(),
+            "the smaller route carries less: {} < {}",
+            fallback.input_tokens(),
+            primary.input_tokens()
+        );
+    }
+
+    #[test]
+    fn a_fallback_route_that_cannot_carry_the_policy_stays_loadable() {
+        let routes = r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":1000}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_CONTEXT_WINDOW_TOKENS", "200000"),
+            ("LEG_CONTEXT_RESERVE_TOKENS", "32000"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        let policy = config.context_policy.expect("a context policy");
+        assert!(
+            route_context_budget(&policy, config.fallback_routes[0].context_window_tokens)
+                .is_none(),
+            "the small route has no budget: it is context-unfit, not a config error"
+        );
+        assert_eq!(
+            config
+                .context_budget
+                .expect("a context budget")
+                .window_tokens,
+            200_000,
+            "the primary route still budgets its own window"
+        );
+    }
+
+    #[test]
+    fn a_fallback_route_whose_keep_recent_does_not_fit_stays_loadable() {
+        let routes = r#"[{"credential":"fallback-key","model":"fallback-model","context_window_tokens":120000}]"#;
+        let config = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "primary-key"),
+            ("LEG_CONTEXT_WINDOW_TOKENS", "200000"),
+            ("LEG_CONTEXT_RESERVE_TOKENS", "32000"),
+            ("LEG_CONTEXT_KEEP_RECENT_TOKENS", "100000"),
+            ("LEG_FALLBACK_ROUTES", routes),
+        ]))
+        .expect("config");
+
+        let policy = config.context_policy.expect("a context policy");
+        assert!(
+            route_context_budget(&policy, config.fallback_routes[0].context_window_tokens)
+                .is_none(),
+            "the route's keep-recent allowance does not fit its usable budget"
+        );
     }
 
     #[test]

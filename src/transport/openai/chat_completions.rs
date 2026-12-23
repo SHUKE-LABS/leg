@@ -68,135 +68,228 @@ impl<H: HttpClient> OpenAiChatCompletionsClient<H> {
         config
     }
 
-    fn send_with_options(
+    /// The route at `index`, when the transport has one.
+    fn route_at(&self, index: usize) -> Result<&Route> {
+        self.routes
+            .routes()
+            .get(index)
+            .ok_or_else(|| LegError::Config(format!("unknown route index {index}")))
+    }
+
+    /// Builds the wire request of one route for one planned request.
+    fn build_route_request(
+        &self,
+        route: &Route,
+        request: &routes::RouteRequest,
+    ) -> Result<routes::RouteCall> {
+        let (messages, system_prompt, tools, max_tokens): (
+            &[Message],
+            Option<&str>,
+            &[ToolSpec],
+            u32,
+        ) = match request {
+            routes::RouteRequest::Serving {
+                messages,
+                system_prompt,
+                ..
+            } => {
+                let prompt = match system_prompt {
+                    crate::transport::ServingPrompt::Configured => {
+                        self.config.system_prompt.as_deref()
+                    }
+                    crate::transport::ServingPrompt::Explicit(prompt) => prompt.as_deref(),
+                };
+                (
+                    messages.as_ref(),
+                    prompt,
+                    self.tools.as_slice(),
+                    self.config.max_tokens,
+                )
+            }
+            routes::RouteRequest::Summary {
+                messages,
+                system_prompt,
+                max_output_tokens,
+            } => (
+                messages.as_ref(),
+                system_prompt.as_deref(),
+                &[],
+                *max_output_tokens,
+            ),
+        };
+        // A route only accepts the thinking blocks its own model wrote.
+        let filtered = messages_for_model(messages, &route.model);
+        let config = self.route_config(route);
+        let body = build_request_body_with_max_tokens(
+            &config,
+            &filtered,
+            tools,
+            system_prompt,
+            max_tokens,
+        )?;
+        let token = common::bearer_token(&route.credential)?;
+        Ok(routes::RouteCall {
+            prepared: PreparedRequest {
+                url: common::endpoint(&self.config.base_url, "chat/completions"),
+                headers: vec![
+                    ("Authorization".to_string(), format!("Bearer {token}")),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                body,
+            },
+            streaming: true,
+            max_tokens,
+            has_images: common::has_image_input(messages),
+        })
+    }
+
+    /// Sends one prepared route request and maps its response onto a reply.
+    fn send_route_request(
+        &self,
+        route: &Route,
+        call: &routes::RouteCall,
+        stop_on_empty_pool: bool,
+        on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
+    ) -> RouteAttempt<AssistantReply> {
+        let provider = self.config.provider;
+        let has_images = call.has_images;
+        let headers: Vec<(&str, &str)> = call
+            .prepared
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let mut decoder = SseDecoder::default();
+        let mut assembler = ChatAssembler {
+            max_tokens: call.max_tokens,
+            ..ChatAssembler::default()
+        };
+        let content_started = std::cell::Cell::new(false);
+        let http_call = {
+            let mut forward = |event: StreamEvent| {
+                if matches!(
+                    event,
+                    StreamEvent::ContentBlockStart { .. } | StreamEvent::ContentBlockDelta { .. }
+                ) {
+                    content_started.set(true);
+                }
+                on_event(event)
+            };
+            let mut accept_event = |event: SseEvent| assembler.accept(event, &mut forward);
+            self.http.post_json_streaming_and_options(
+                &call.prepared.url,
+                &headers,
+                &call.prepared.body,
+                HttpCallOptions { stop_on_empty_pool },
+                &mut |chunk| decoder.push(chunk, &mut accept_event),
+            )
+        };
+        let attempts = http_call.attempts;
+        match http_call.result {
+            Err(error) => RouteAttempt {
+                result: Err(error.classify_image_input_rejection(
+                    provider.as_str(),
+                    &route.model,
+                    has_images,
+                )),
+                attempts,
+                failure: None,
+                content_started: content_started.get(),
+            },
+            Ok(response) if (200..300).contains(&response.status) => {
+                let result = {
+                    let mut forward = |event: StreamEvent| on_event(event);
+                    let mut accept_event = |event: SseEvent| assembler.accept(event, &mut forward);
+                    decoder.finish(&mut accept_event)
+                };
+                let result = result.and_then(|()| assembler.finish()).map_err(|error| {
+                    error.classify_image_input_rejection(
+                        provider.as_str(),
+                        &route.model,
+                        has_images,
+                    )
+                });
+                RouteAttempt {
+                    result,
+                    attempts,
+                    failure: None,
+                    content_started: content_started.get(),
+                }
+            }
+            Ok(response) => {
+                let status = response.status;
+                let body = response.body;
+                let result = Err(common::api_error(status, &body)
+                    .classify_image_input_response(
+                        provider.as_str(),
+                        &route.model,
+                        has_images,
+                        status,
+                        &body,
+                    )
+                    .classify_image_input_rejection(provider.as_str(), &route.model, has_images));
+                let failure = routes::classify_route_failure(
+                    &result,
+                    status,
+                    &body,
+                    response.retry_after.clone(),
+                );
+                RouteAttempt {
+                    result,
+                    attempts,
+                    failure,
+                    content_started: content_started.get(),
+                }
+            }
+        }
+    }
+
+    /// Sends one serving request across the ordered routes.
+    fn send_serving(
         &self,
         messages: &[Message],
         system_prompt: Option<&str>,
-        max_tokens: u32,
-        tools: &[ToolSpec],
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
         on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
-        let has_images = common::has_image_input(messages);
-        let provider = self.config.provider;
+        let mut planner = routes::FixedRequestPlanner::new(routes::RouteRequest::Serving {
+            messages: std::sync::Arc::from(messages.to_vec()),
+            system_prompt: crate::transport::ServingPrompt::Explicit(
+                system_prompt.map(str::to_string),
+            ),
+            streaming: true,
+        });
         routes::call_with_routes(
             &self.routes,
-            |route| {
-                // A route only accepts the thinking blocks its own model wrote.
-                let filtered = messages_for_model(messages, &route.model);
-                let config = self.route_config(route);
-                let body = build_request_body_with_max_tokens(
-                    &config,
-                    &filtered,
-                    tools,
-                    system_prompt,
-                    max_tokens,
-                )?;
-                let token = common::bearer_token(&route.credential)?;
-                Ok(PreparedRequest {
-                    url: common::endpoint(&self.config.base_url, "chat/completions"),
-                    headers: vec![
-                        ("Authorization".to_string(), format!("Bearer {token}")),
-                        ("content-type".to_string(), "application/json".to_string()),
-                    ],
-                    body,
-                })
+            &mut planner,
+            |route, request| self.build_route_request(route, request),
+            |route, call, stop_on_empty_pool| {
+                self.send_route_request(route, call, stop_on_empty_pool, on_event)
             },
-            |route, prepared, stop_on_empty_pool| {
-                let headers: Vec<(&str, &str)> = prepared
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let mut decoder = SseDecoder::default();
-                let mut assembler = ChatAssembler {
-                    max_tokens,
-                    ..ChatAssembler::default()
-                };
-                let content_started = std::cell::Cell::new(false);
-                let call = {
-                    let mut forward = |event: StreamEvent| {
-                        if matches!(
-                            event,
-                            StreamEvent::ContentBlockStart { .. }
-                                | StreamEvent::ContentBlockDelta { .. }
-                        ) {
-                            content_started.set(true);
-                        }
-                        on_event(event)
-                    };
-                    let mut accept_event = |event: SseEvent| assembler.accept(event, &mut forward);
-                    self.http.post_json_streaming_and_options(
-                        &prepared.url,
-                        &headers,
-                        &prepared.body,
-                        HttpCallOptions { stop_on_empty_pool },
-                        &mut |chunk| decoder.push(chunk, &mut accept_event),
-                    )
-                };
-                let attempts = call.attempts;
-                match call.result {
-                    Err(error) => RouteAttempt {
-                        result: Err(error.classify_image_input_rejection(
-                            provider.as_str(),
-                            &route.model,
-                            has_images,
-                        )),
-                        attempts,
-                        failure: None,
-                        content_started: content_started.get(),
-                    },
-                    Ok(response) if (200..300).contains(&response.status) => {
-                        let result = {
-                            let mut forward = |event: StreamEvent| on_event(event);
-                            let mut accept_event =
-                                |event: SseEvent| assembler.accept(event, &mut forward);
-                            decoder.finish(&mut accept_event)
-                        };
-                        let result = result.and_then(|()| assembler.finish()).map_err(|error| {
-                            error.classify_image_input_rejection(
-                                provider.as_str(),
-                                &route.model,
-                                has_images,
-                            )
-                        });
-                        RouteAttempt {
-                            result,
-                            attempts,
-                            failure: None,
-                            content_started: content_started.get(),
-                        }
-                    }
-                    Ok(response) => {
-                        let status = response.status;
-                        let body = response.body;
-                        let result = Err(common::api_error(status, &body)
-                            .classify_image_input_response(
-                                provider.as_str(),
-                                &route.model,
-                                has_images,
-                                status,
-                                &body,
-                            )
-                            .classify_image_input_rejection(
-                                provider.as_str(),
-                                &route.model,
-                                has_images,
-                            ));
-                        let failure = routes::classify_route_failure(
-                            &result,
-                            status,
-                            &body,
-                            response.retry_after.clone(),
-                        );
-                        RouteAttempt {
-                            result,
-                            attempts,
-                            failure,
-                            content_started: content_started.get(),
-                        }
-                    }
-                }
+            on_switch,
+        )
+    }
+
+    /// Sends one bounded, tool-free summary request across the ordered routes.
+    fn send_summary(
+        &self,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let mut planner = routes::FixedRequestPlanner::new(routes::RouteRequest::Summary {
+            messages: std::sync::Arc::from(messages.to_vec()),
+            system_prompt: system_prompt.map(str::to_string),
+            max_output_tokens,
+        });
+        let mut ignore_event = |_: StreamEvent| Ok(());
+        routes::call_with_routes(
+            &self.routes,
+            &mut planner,
+            |route, request| self.build_route_request(route, request),
+            |route, call, stop_on_empty_pool| {
+                self.send_route_request(route, call, stop_on_empty_pool, &mut ignore_event)
             },
             on_switch,
         )
@@ -257,14 +350,7 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
         system_prompt: Option<&str>,
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
-        self.send_with_options(
-            messages,
-            system_prompt,
-            self.config.max_tokens,
-            &self.tools,
-            on_event,
-            &mut |_| Ok(()),
-        )
+        self.send_serving(messages, system_prompt, on_event, &mut |_| Ok(()))
     }
 
     fn send_conversation_with_switches(
@@ -283,14 +369,7 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
             Some(on_event) => on_event,
             None => &mut ignore_event,
         };
-        self.send_with_options(
-            messages,
-            system_prompt,
-            self.config.max_tokens,
-            &self.tools,
-            on_event,
-            on_switch,
-        )
+        self.send_serving(messages, system_prompt, on_event, on_switch)
     }
 
     fn estimate_input_bytes(
@@ -345,14 +424,7 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
         system_prompt: Option<&str>,
         max_output_tokens: u32,
     ) -> TransportCall<AssistantReply> {
-        self.send_with_options(
-            messages,
-            system_prompt,
-            max_output_tokens,
-            &[],
-            &mut |_| Ok(()),
-            &mut |_| Ok(()),
-        )
+        self.send_summary(messages, system_prompt, max_output_tokens, &mut |_| Ok(()))
     }
 
     fn send_context_summary_with_switches(
@@ -362,12 +434,67 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
         max_output_tokens: u32,
         on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
-        self.send_with_options(
-            messages,
+        self.send_summary(messages, system_prompt, max_output_tokens, on_switch)
+    }
+
+    fn estimate_route_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        _streaming: bool,
+    ) -> Result<usize> {
+        let route = self.route_at(index)?;
+        let filtered = messages_for_model(messages, &route.model);
+        let config = self.route_config(route);
+        let body = build_request_body_with_max_tokens(
+            &config,
+            &filtered,
+            &self.tools,
+            system_prompt,
+            self.config.max_tokens,
+        )?;
+        Ok(body.len())
+    }
+
+    fn estimate_route_summary_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+    ) -> Result<usize> {
+        let route = self.route_at(index)?;
+        let filtered = messages_for_model(messages, &route.model);
+        let config = self.route_config(route);
+        let body = build_request_body_with_max_tokens(
+            &config,
+            &filtered,
+            &[],
             system_prompt,
             max_output_tokens,
-            &[],
-            &mut |_| Ok(()),
+        )?;
+        Ok(body.len())
+    }
+
+    fn send_transaction(
+        &self,
+        planner: &mut dyn routes::RoutePlanner,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let mut ignore_event = |_: StreamEvent| Ok(());
+        let on_event: &mut dyn FnMut(StreamEvent) -> Result<()> = match on_stream_event {
+            Some(on_event) => on_event,
+            None => &mut ignore_event,
+        };
+        routes::call_with_routes(
+            &self.routes,
+            planner,
+            |route, request| self.build_route_request(route, request),
+            |route, call, stop_on_empty_pool| {
+                self.send_route_request(route, call, stop_on_empty_pool, on_event)
+            },
             on_switch,
         )
     }
@@ -953,6 +1080,7 @@ mod tests {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: crate::thinking::ThinkingConfig::disabled(),
             context_budget: None,
+            context_policy: None,
             fallback_routes: Vec::new(),
             max_retries: 0,
             retry_base_delay: Duration::ZERO,
