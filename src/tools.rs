@@ -1764,8 +1764,11 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
         }
         // The provider's reported usage calibrates the next projection. The
         // factor is staged: a candidate that does not serve the call leaves
-        // the session's calibration untouched.
-        let mut calibration = self.state.calibration_factor;
+        // the session's calibration untouched. A chunk that reports no usage
+        // keeps the measurement the candidate already made, so the remaining
+        // chunks and the request that serves the turn are judged against the
+        // factor the provider measured.
+        let mut calibration = self.calibration();
         if let Some(reported) = reply.reported_input_tokens()
             && assembly.baseline > 0
         {
@@ -3239,6 +3242,81 @@ pub(crate) mod tests {
             tool_loop.transport.requests.borrow().is_empty(),
             "the turn sent no request that serves it"
         );
+    }
+
+    /// The baseline the planner measures a summary request with. A chunk is
+    /// sized against the route's window with the reserve as the output bound,
+    /// so the estimate repeats that bound.
+    fn summary_baseline(summary: &CapturedSummaryRequest, reserve: u64) -> u64 {
+        baseline_tokens(BudgetTransport::input_bytes(
+            &summary.messages,
+            summary.system_prompt.as_deref(),
+            false,
+            false,
+            reserve.min(4_096) as u32,
+        ))
+    }
+
+    #[test]
+    fn a_summary_chunk_without_usage_keeps_the_staged_calibration() {
+        // The first chunk of the summary reports the provider's own token
+        // count; the next chunk reports no usage, which the API allows. The
+        // measurement belongs to the candidate, so the chunks that follow it
+        // and the request that serves the turn are judged against the factor
+        // the provider measured.
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("continued"))]);
+        transport
+            .summary_replies
+            .borrow_mut()
+            .push_back(Ok(AssistantReply::with_usage(
+                "summary of the earlier turns",
+                TokenUsage {
+                    input_tokens: Some(8_000),
+                    output_tokens: Some(100),
+                },
+            )));
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(4_500, 800, 300)));
+        let history = vec![
+            Message::user("old context ".repeat(3_000)),
+            Message::assistant("old answer"),
+            Message::user("continue the migration ".repeat(300)),
+        ];
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-staged-calibration", 0),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        let usable = 4_500 - 800;
+        let summaries = tool_loop.transport.summaries.borrow();
+        assert!(
+            summaries.len() >= 3,
+            "the summary spans several chunks: {}",
+            summaries.len()
+        );
+        let factor = 8_000.0 / summary_baseline(&summaries[0], 800) as f64;
+        assert!(
+            factor > 1.5,
+            "the provider counted more tokens than the estimate: {factor}"
+        );
+        for summary in summaries.iter().skip(1) {
+            let baseline = summary_baseline(summary, 800);
+            assert!(
+                calibrated_tokens(baseline, factor) <= usable,
+                "the chunk that follows the measurement fits the calibrated budget: \
+                 {baseline} tokens at {factor}"
+            );
+        }
+        assert!(
+            tool_loop.transport.requests.borrow().is_empty(),
+            "the request that serves the turn does not fit the calibrated budget, so none is sent"
+        );
+        let error = call.result.expect_err("the candidate is unfit");
+        assert_eq!(error.kind(), "context_window");
     }
 
     #[test]
