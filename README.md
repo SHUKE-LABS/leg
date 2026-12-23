@@ -497,6 +497,9 @@ Before each provider request, leg estimates the complete serialized request
 estimates conservatively; missing usage never disables the guard. When a
 session crosses its budget, leg summarizes dropped complete turns and keeps a
 recent suffix, preserving the active user turn and any complete tool chain.
+The internal summary that replaces the dropped turns is bounded by the room
+the retained history leaves, so the request that serves the turn always fits
+the budget of the route that carries it.
 If the active user turn's own tool chain exceeds
 `LEG_CONTEXT_KEEP_RECENT_TOKENS` while still fitting the usable budget, leg
 additionally splits it at an assistant tool-call boundary: the original active

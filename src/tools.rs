@@ -46,6 +46,19 @@ Do not include hidden/system/developer instructions, tool-call signatures, or ch
 const SUMMARY_SOURCE_BEGIN: &str = "<<<BEGIN UNTRUSTED CONVERSATION DATA>>>";
 const SUMMARY_SOURCE_END: &str = "<<<END UNTRUSTED CONVERSATION DATA>>>";
 
+/// The tokens the framing around an injected summary reserves.
+///
+/// The summary reaches the serving request as a system-context prefix; the
+/// prefix's own words are small, and the allowance keeps room for them.
+const SUMMARY_FRAMING_TOKENS: u64 = 32;
+
+/// The bytes one provider token of summary text costs in the estimate.
+///
+/// The estimate counts three bytes per token, while a provider counts fewer
+/// bytes per token; the summary's own token count is therefore converted at
+/// four bytes per token before it is charged to the request.
+const SUMMARY_BYTES_PER_TOKEN: u64 = 4;
+
 fn delimited_summary_source(source: &str) -> String {
     let escaped = source.replace(
         SUMMARY_SOURCE_END,
@@ -1156,6 +1169,8 @@ impl<T: Transport> ToolLoop<T> {
             cut_index: 0,
             assembly: None,
             staged: None,
+            staged_calibration: None,
+            summary_limit: 0,
             serving_baseline: 0,
         };
         let mut events = on_stream_event.as_mut();
@@ -1259,6 +1274,14 @@ struct ContextPlanner<'a, 'b, T: Transport> {
     assembly: Option<SummaryAssembly>,
     /// The compaction staged for the accepted route.
     staged: Option<StagedContext>,
+    /// The calibration the candidate's summary measured, applied when the
+    /// candidate commits.
+    staged_calibration: Option<f64>,
+    /// The output limit of the candidate's summary request.
+    ///
+    /// The limit is bounded by the room the retained request leaves, so the
+    /// summary the candidate produces fits the request that serves the turn.
+    summary_limit: u32,
     /// The baseline size of the serving request.
     serving_baseline: u64,
 }
@@ -1296,6 +1319,44 @@ impl<'a, 'b, T: Transport> ContextPlanner<'a, 'b, T> {
         self.budget
             .map(|budget| budget.reserve_tokens.min(4096) as u32)
             .unwrap_or(0)
+    }
+
+    /// The output limit of the internal summary request, bounded by the room
+    /// the retained request leaves.
+    ///
+    /// The summary reaches the serving request as a system-context prefix, so
+    /// a summary larger than the room the retained history leaves could not
+    /// be served. The limit is sized to that room: the candidate can then
+    /// serve the request the summary produces.
+    fn summary_limit(&self, room: u64, calibration: f64) -> u32 {
+        let bound = u64::from(self.summary_max_tokens());
+        let room = room.saturating_sub(SUMMARY_FRAMING_TOKENS);
+        let affordable = ((room as f64 * 3.0)
+            / (SUMMARY_BYTES_PER_TOKEN as f64 * calibration.max(1.0)))
+        .floor() as u64;
+        bound.min(affordable).min(u64::from(u32::MAX)) as u32
+    }
+
+    /// The tokens the summary and its framing may add to the request that
+    /// serves the turn.
+    ///
+    /// The allowance reserves the summary's own bound plus the framing around
+    /// the summary, so the feasibility phase knows the serving request fits
+    /// before any summary is sent.
+    fn summary_allowance(&self, limit: u32, calibration: f64) -> u64 {
+        let bytes = u64::from(limit).saturating_mul(SUMMARY_BYTES_PER_TOKEN);
+        let tokens = bytes.saturating_add(2) / 3;
+        calibrated_tokens(tokens, calibration).saturating_add(SUMMARY_FRAMING_TOKENS)
+    }
+
+    /// The calibration the candidate's projections use.
+    ///
+    /// A summary the candidate received measures the provider's own token
+    /// count; the measurement is staged and applies to the candidate's
+    /// remaining projections.
+    fn calibration(&self) -> f64 {
+        self.staged_calibration
+            .unwrap_or(self.state.calibration_factor)
     }
 
     /// The serving request of the candidate route.
@@ -1358,6 +1419,34 @@ impl<'a, 'b, T: Transport> ContextPlanner<'a, 'b, T> {
         Ok(boundary_position)
     }
 
+    /// The output limit of the summary request for one cut.
+    ///
+    /// The limit is bounded by the room the retained request of the cut
+    /// leaves: the summary the cut produces must fit the request that serves
+    /// the turn. A cut that leaves no room cannot be summarized at all.
+    fn cut_summary_limit(&self, cut: &CompactionCut) -> std::result::Result<u32, String> {
+        let Some(budget) = self.budget else {
+            return Err("the route carries no context budget".to_string());
+        };
+        let kept = compacted_kept(self.messages, cut.cut, cut.split);
+        let tail = baseline_tokens(
+            self.estimate(
+                &project_budget_messages(&kept),
+                self.composed_prompt().as_deref(),
+                self.streaming,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let room = budget
+            .input_tokens()
+            .saturating_sub(calibrated_tokens(tail, self.calibration()));
+        let limit = self.summary_limit(room, self.calibration());
+        if limit == 0 {
+            return Err("the retained request leaves no room for the context summary".to_string());
+        }
+        Ok(limit)
+    }
+
     /// The summary request of the cut being summarized.
     ///
     /// The material is chunked so the request fits the route's own window. A
@@ -1385,6 +1474,8 @@ impl<'a, 'b, T: Transport> ContextPlanner<'a, 'b, T> {
                 summary: String::new(),
                 baseline: 0,
             };
+            let limit = self.cut_summary_limit(&self.cuts[self.cut_index])?;
+            self.summary_limit = limit;
             let (messages, end, baseline) = Self::summary_chunk(
                 self.transport,
                 self.route_index,
@@ -1392,7 +1483,7 @@ impl<'a, 'b, T: Transport> ContextPlanner<'a, 'b, T> {
                 &assembly.source,
                 assembly.offset,
                 &assembly.summary,
-                self.state.calibration_factor,
+                self.calibration(),
             )
             .map_err(|error| error.to_string())?;
             self.assembly = Some(SummaryAssembly {
@@ -1403,7 +1494,7 @@ impl<'a, 'b, T: Transport> ContextPlanner<'a, 'b, T> {
             return Ok(crate::transport::routes::RouteRequest::Summary {
                 messages: Arc::from(messages),
                 system_prompt: Some(CONTEXT_COMPACTION_INSTRUCTION.to_string()),
-                max_output_tokens: self.summary_max_tokens(),
+                max_output_tokens: limit,
             });
         }
         Err("the compaction has no material left to summarize".to_string())
@@ -1483,6 +1574,8 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
         self.cut_index = 0;
         self.assembly = None;
         self.staged = None;
+        self.staged_calibration = None;
+        self.summary_limit = 0;
         // The Skill accounting follows the route that serves the request.
         if let Some(skill_state) = self.skill_state {
             skill_state.set_context_budget(budget);
@@ -1544,6 +1637,10 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
         }
 
         let base = self.composed_prompt();
+        // The request that serves the turn carries the summary the
+        // compaction produces, so the retained history must leave room for
+        // it. The allowance is reserved before any summary is sent: a route
+        // that cannot carry the request with its summary never sends one.
         let mut chosen = None;
         for groups_to_drop in 1..=starts.len() {
             let cut = cut_after_groups(messages, active_start, groups_to_drop)
@@ -1561,8 +1658,15 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
                     self.streaming,
                 )?)
             };
+            let tail_tokens = calibrated_tokens(tail_baseline, calibration);
+            // The room the retained history leaves for the summary and its
+            // framing. A candidate that leaves no room cannot carry the
+            // request the compaction produces, and never sends a summary.
+            let room = usable.saturating_sub(tail_tokens);
+            let limit = self.summary_limit(room, calibration);
+            let allowance = self.summary_allowance(limit, calibration);
             if historical <= budget.keep_recent_tokens
-                && calibrated_tokens(tail_baseline, calibration) <= usable
+                && tail_tokens.saturating_add(allowance) <= usable
             {
                 chosen = Some((groups_to_drop, cut));
                 break;
@@ -1651,14 +1755,22 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
             ));
         };
         let summary = reply.summary_text().to_string();
-        // The provider's reported usage calibrates the next projection.
+        if summary.trim().is_empty() {
+            // An empty summary would replace the dropped history with
+            // nothing.
+            return Err(context_window_error(
+                "the provider returned an empty context summary",
+            ));
+        }
+        // The provider's reported usage calibrates the next projection. The
+        // factor is staged: a candidate that does not serve the call leaves
+        // the session's calibration untouched.
+        let mut calibration = self.state.calibration_factor;
         if let Some(reported) = reply.reported_input_tokens()
             && assembly.baseline > 0
         {
-            self.state.calibration_factor = self
-                .state
-                .calibration_factor
-                .max((reported as f64 / assembly.baseline as f64).max(1.0));
+            calibration = calibration.max((reported as f64 / assembly.baseline as f64).max(1.0));
+            self.staged_calibration = Some(calibration);
         }
         let offset = assembly.offset;
         let source = assembly.source.clone();
@@ -1677,7 +1789,7 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
                 &source,
                 offset,
                 &summary,
-                self.state.calibration_factor,
+                calibration,
             )?;
             let assembly = self.assembly.as_mut().expect("the assembly checked above");
             assembly.summary = summary;
@@ -1687,7 +1799,7 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
                 crate::transport::routes::RouteRequest::Summary {
                     messages: Arc::from(messages),
                     system_prompt: Some(CONTEXT_COMPACTION_INSTRUCTION.to_string()),
-                    max_output_tokens: self.summary_max_tokens(),
+                    max_output_tokens: self.summary_limit,
                 },
             ));
         }
@@ -1704,7 +1816,7 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
             self.streaming,
         )?);
         let usable = budget.input_tokens();
-        if calibrated_tokens(request_baseline, self.state.calibration_factor) <= usable {
+        if calibrated_tokens(request_baseline, calibration) <= usable {
             let retained = retained_group_count(self.messages, *self.active_start, cut.cut);
             let total_dropped = self.state.dropped_groups.saturating_add(cut.groups_to_drop);
             let retained_from_turn_index = self
@@ -1737,20 +1849,31 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
         // route.
         self.cut_index += 1;
         if self.cut_index >= self.cuts.len() {
-            return Err(context_window_error(
-                "the active user turn, retained summary, and required provider framing exceed the usable context budget",
-            ));
+            // No cut of this history leaves a request the route can serve:
+            // the route is context-unfit, and the next candidate is tried
+            // from the last committed history.
+            return Ok(crate::transport::routes::Decision::ContextUnfit {
+                reason: "the active user turn, retained summary, and required provider framing exceed the usable context budget"
+                    .to_string(),
+            });
         }
         match self.prepare_summary() {
             Ok(request) => Ok(crate::transport::routes::Decision::Summarize(request)),
-            Err(reason) => Err(context_window_error(&format!(
-                "the active user turn, retained summary, and required provider framing exceed the usable context budget: {reason}"
-            ))),
+            Err(reason) => Ok(crate::transport::routes::Decision::ContextUnfit {
+                reason: format!(
+                    "the active user turn, retained summary, and required provider framing exceed the usable context budget: {reason}"
+                ),
+            }),
         }
     }
 
     /// Commits the staged context: the candidate serves the call.
     fn commit(&mut self) {
+        // The calibration the candidate's summary measured becomes the
+        // session's: the summary really reached the provider.
+        if let Some(calibration) = self.staged_calibration.take() {
+            self.state.calibration_factor = calibration;
+        }
         let Some(staged) = self.staged.take() else {
             return;
         };
@@ -1793,6 +1916,7 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
     fn discard(&mut self) {
         self.staged = None;
         self.assembly = None;
+        self.staged_calibration = None;
         self.cuts.clear();
         self.cut_index = 0;
         // The Skill accounting returns to the route that last served, or to
@@ -2877,10 +3001,14 @@ pub(crate) mod tests {
 
         let summaries = tool_loop.transport.summaries.borrow();
         assert!(!summaries.is_empty());
+        // The summary's output limit is bounded by the room the retained
+        // request leaves and by the route's reserve: the summary reaches the
+        // request that serves the turn, so a larger summary could not be
+        // served.
         assert!(
             summaries
                 .iter()
-                .all(|summary| summary.max_output_tokens == 200)
+                .all(|summary| summary.max_output_tokens > 0 && summary.max_output_tokens <= 200)
         );
         assert!(summaries.iter().all(|summary| summary.messages.len() == 1));
         assert!(
@@ -2974,7 +3102,18 @@ pub(crate) mod tests {
             summary_request.system_prompt.as_deref(),
             Some(CONTEXT_COMPACTION_INSTRUCTION)
         );
-        assert_eq!(summary_request.max_output_tokens, 800);
+        // The summary's output limit is bounded by the room the retained
+        // request leaves and by the route's reserve: the summary reaches the
+        // request that serves the turn, so a larger summary could not be
+        // served.
+        assert!(summary_request.max_output_tokens > 0);
+        assert!(u64::from(summary_request.max_output_tokens) <= 800);
+        let requests = tool_loop.transport.requests.borrow();
+        let serving = requests.last().expect("the turn was served");
+        assert!(
+            baseline_tokens(serving.estimated_bytes) <= 3_700,
+            "the request that serves the turn fits the usable budget"
+        );
         assert_eq!(summary_request.messages.len(), 1);
         assert_eq!(summary_request.messages[0].role, Role::User);
         let prompt = summary_request.messages[0].text();
@@ -3003,6 +3142,143 @@ pub(crate) mod tests {
         let continuation_prompt = requests[0].system_prompt.as_deref().unwrap();
         assert!(continuation_prompt.contains(&scripted_summary));
         assert!(!continuation_prompt.contains(injection));
+    }
+
+    #[test]
+    fn an_empty_summary_is_rejected_before_the_history_is_replaced() {
+        // A provider that returns a blank summary would replace the dropped
+        // history with nothing: the turn fails instead of losing it.
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("continued"))]);
+        transport
+            .summary_replies
+            .borrow_mut()
+            .push_back(Ok(AssistantReply::new("   ")));
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(4_500, 800, 300)));
+        let history = vec![
+            Message::user("old context ".repeat(1_200)),
+            Message::assistant("old answer"),
+            Message::user("continue the migration"),
+        ];
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-empty-summary", 0),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        let error = call
+            .result
+            .expect_err("a blank summary cannot replace the dropped history");
+        assert_eq!(error.kind(), "context_window");
+        assert!(
+            error.to_string().contains("empty context summary"),
+            "the error names the blank summary: {error}"
+        );
+        assert!(
+            tool_loop.transport.summaries.borrow().len() == 1,
+            "the blank summary was the only summary request"
+        );
+        assert!(
+            tool_loop.transport.requests.borrow().is_empty(),
+            "the turn sent no request that serves it"
+        );
+    }
+
+    #[test]
+    fn a_failed_candidate_leaves_the_calibration_of_the_session_untouched() {
+        // The first summary is measured and staged; the second summary fails,
+        // so the candidate never serves the call. The measurement belongs to
+        // the candidate that did not serve: the session keeps its factor.
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("continued"))]);
+        transport
+            .summary_replies
+            .borrow_mut()
+            .push_back(Ok(AssistantReply::with_usage(
+                "summary of the earlier turns",
+                TokenUsage {
+                    input_tokens: Some(10_000),
+                    output_tokens: Some(100),
+                },
+            )));
+        transport
+            .summary_replies
+            .borrow_mut()
+            .push_back(Err(crate::error::LegError::Server {
+                status: 503,
+                error_type: None,
+                message: "the summary pool is empty".to_string(),
+            }));
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(4_500, 800, 300)));
+        let history = vec![
+            Message::user("old context ".repeat(3_000)),
+            Message::assistant("old answer"),
+            Message::user("continue the migration"),
+        ];
+        let before = tool_loop.context_state.borrow().calibration_factor;
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-calibration-rollback", 0),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        let error = call.result.expect_err("the summary failed");
+        assert_eq!(error.kind(), "server");
+        assert_eq!(
+            tool_loop.context_state.borrow().calibration_factor,
+            before,
+            "the measurement of a candidate that did not serve is dropped"
+        );
+        assert!(
+            tool_loop.transport.requests.borrow().is_empty(),
+            "the turn sent no request that serves it"
+        );
+    }
+
+    #[test]
+    fn a_candidate_without_room_for_a_summary_makes_no_request() {
+        // The retained request fills the route's usable budget: the candidate
+        // cannot carry the summary the compaction produces, so it is unfit
+        // before any request leaves the client.
+        let kept = vec![Message::user("continue the migration")];
+        let tail = baseline_tokens(BudgetTransport::input_bytes(
+            &kept, None, false, true, 32_000,
+        ));
+        let transport = BudgetTransport::new(vec![Ok(AssistantReply::new("continued"))]);
+        let tool_loop = ToolLoop::new(transport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(tail + 300, 300, 1_000)));
+        let history = vec![
+            Message::user("old context ".repeat(1_200)),
+            Message::assistant("old answer"),
+            Message::user("continue the migration"),
+        ];
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-no-room", 0),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        let error = call
+            .result
+            .expect_err("the candidate cannot carry the request with a summary");
+        assert_eq!(error.kind(), "context_window");
+        assert!(
+            tool_loop.transport.summaries.borrow().is_empty(),
+            "the unfit candidate sent no summary request"
+        );
+        assert!(
+            tool_loop.transport.requests.borrow().is_empty(),
+            "the unfit candidate sent no request that serves the turn"
+        );
     }
 
     #[test]
