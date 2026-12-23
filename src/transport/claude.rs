@@ -3325,22 +3325,84 @@ mod tests {
         );
 
         let error = call.result.expect_err("no route can carry the turn");
-        assert_eq!(error.kind(), "context_window");
-        let message = error.to_string();
-        assert!(
-            message.contains("fallback-model"),
-            "the error names the route that could not fit: {message}"
-        );
-        assert!(
-            message.contains("40000"),
-            "the error names the route's own window: {message}"
-        );
+        // The primary was asked and failed with a provider error, so the
+        // provider error is the turn's real failure: the context error names
+        // the routes that could not fit only when every candidate was
+        // context-unfit.
+        assert_eq!(error.kind(), "server");
         assert_eq!(
             requests.borrow().len(),
             1,
             "the skipped route received no request"
         );
         assert_eq!(switches, 0, "the skipped route reported no switch");
+    }
+
+    #[test]
+    fn a_provider_failure_after_an_unfit_route_keeps_the_provider_error() {
+        let http = RecordingHttp::new(vec![(
+            503,
+            EMPTY_POOL_BODY.to_string(),
+            Some("30".to_string()),
+        )]);
+        let requests = http.requests.clone();
+        // The primary's window cannot carry the active turn; the fallback is
+        // asked and fails with a provider error.
+        let client = ClaudeClient::with_http(config_with_route_windows(40_000, 1_000_000), http);
+        let tool_loop = ToolLoop::new(client, ToolRegistry::new(), None);
+        let mut switches: Vec<(String, String, routes::RouteSwitchReason)> = Vec::new();
+        let mut requests_at_switch = 0;
+
+        // About 43k tokens: the primary's usable budget is 8k, the
+        // fallback's is 968k.
+        let history = vec![
+            Message::user("old answer"),
+            Message::user("current turn ".repeat(10_000)),
+        ];
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-mixed-routes", 0),
+            &mut |event| {
+                if let crate::tools::ToolEvent::RouteSwitch {
+                    from_model,
+                    to_model,
+                    reason,
+                    ..
+                } = event
+                {
+                    switches.push((from_model.to_string(), to_model.to_string(), reason));
+                    requests_at_switch = requests.borrow().len();
+                }
+            },
+            &mut |_| {},
+        );
+
+        let error = call.result.expect_err("the fallback failed");
+        assert_eq!(
+            error.kind(),
+            "server",
+            "the provider error survives the skipped route: {error}"
+        );
+        assert_eq!(requests.borrow().len(), 1, "only the fallback was asked");
+        assert_eq!(
+            switches,
+            vec![(
+                "primary-model".to_string(),
+                "fallback-model".to_string(),
+                routes::RouteSwitchReason::ContextUnfit
+            )],
+            "the skipped primary is named by the one switch"
+        );
+        assert_eq!(
+            requests_at_switch, 0,
+            "the switch precedes the fallback's first request"
+        );
+        assert_eq!(
+            recorded_header(&requests, 0, "x-api-key").as_deref(),
+            Some("fallback-key"),
+            "the fallback served the turn"
+        );
     }
 
     #[test]

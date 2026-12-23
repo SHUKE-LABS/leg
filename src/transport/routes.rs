@@ -675,9 +675,14 @@ where
 
     loop {
         let Some(index) = state.next_eligible(&attempted) else {
-            // Every route is cooling or unfit: no request is made. A route
-            // that could not carry the context names itself and its window.
-            let error = if unfit.is_empty() {
+            // Every route is cooling or unfit: no request is made. The
+            // aggregated context error names every route that could not
+            // carry the context, but only when no route was ever tried: a
+            // provider failure on another candidate is the turn's real
+            // failure, and the retained provider error reports it.
+            let error = if unfit.len() == state.routes.len() {
+                context_window_error(&unfit)
+            } else {
                 // The retained provider error is reported instead of a bare
                 // failure.
                 state.last_error().unwrap_or_else(|| {
@@ -686,8 +691,6 @@ where
                             .to_string(),
                     )
                 })
-            } else {
-                context_window_error(&unfit)
             };
             state.remember_error(&error);
             // The route this state selected last is the model the turn would
@@ -855,16 +858,19 @@ where
                                 continue;
                             }
                             Decision::ContextUnfit { reason } => {
-                                let error = LegError::ContextWindow(format!(
-                                    "the request does not fit the context window of the selected route: {reason}"
-                                ));
+                                // The route cannot serve the request even
+                                // with its summary: it is skipped, and the
+                                // next candidate is tried from the last
+                                // committed history.
                                 planner.discard();
-                                state.remember_error(&error);
-                                return crate::transport::TransportCall {
-                                    result: Err(error),
-                                    attempts,
-                                    trace,
-                                };
+                                attempted.insert(index);
+                                unfit.push(UnfitRoute {
+                                    index,
+                                    model: route.model.clone(),
+                                    window_tokens: route_window(route),
+                                    reason,
+                                });
+                                break;
                             }
                         }
                     }
