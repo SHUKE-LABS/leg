@@ -31,7 +31,13 @@ pub(crate) fn calibrated_tokens(baseline: u64, factor: f64) -> u64 {
 pub(crate) fn project_tool_results(messages: &[Message]) -> Vec<Message> {
     messages
         .iter()
-        .map(|message| Message::new(message.role, project_blocks(&message.content)))
+        .map(|message| {
+            Message::with_model(
+                message.role,
+                project_blocks(&message.content),
+                message.model.clone(),
+            )
+        })
         .collect()
 }
 
@@ -63,7 +69,13 @@ fn project_blocks(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
 pub(crate) fn project_budget_messages(messages: &[Message]) -> Vec<Message> {
     messages
         .iter()
-        .map(|message| Message::new(message.role, project_budget_blocks(&message.content)))
+        .map(|message| {
+            Message::with_model(
+                message.role,
+                project_budget_blocks(&message.content),
+                message.model.clone(),
+            )
+        })
         .collect()
 }
 

@@ -12,6 +12,7 @@ pub mod http;
 pub mod openai;
 pub(crate) mod provider;
 pub mod retry;
+pub mod routes;
 mod sse;
 
 use crate::error::Result;
@@ -80,18 +81,37 @@ pub enum StreamEvent {
 /// earlier tool-loop rounds. Concrete clients report zero for local request
 /// construction failures; the default counts one call for transports without
 /// lower-level attempt metadata.
+///
+/// The [`trace`](TransportCall::trace) records which model served the call
+/// and which routes it switched through, so a turn's request record can name
+/// the model that actually answered.
 #[derive(Debug)]
 pub struct TransportCall<T> {
     /// The reply or terminal error.
     pub result: Result<T>,
     /// Total provider attempts used for this call.
     pub attempts: u64,
+    /// The ordered route trace of this call.
+    pub trace: routes::CallTrace,
 }
 
 impl<T> TransportCall<T> {
     /// Creates a transport call result with its attempt count.
     pub fn new(result: Result<T>, attempts: u64) -> Self {
-        Self { result, attempts }
+        Self {
+            result,
+            attempts,
+            trace: routes::CallTrace::default(),
+        }
+    }
+
+    /// Creates a transport call result with its attempt count and route trace.
+    pub fn with_trace(result: Result<T>, attempts: u64, trace: routes::CallTrace) -> Self {
+        Self {
+            result,
+            attempts,
+            trace,
+        }
     }
 
     pub(crate) fn completed(result: Result<T>, attempts: u64) -> Self {
@@ -111,6 +131,14 @@ pub trait Transport {
     /// System prompt selected by this transport's configuration, when any.
     fn configured_system_prompt(&self) -> Option<&str> {
         None
+    }
+
+    /// Whether this transport has fallback routes beyond its primary one.
+    ///
+    /// The trail records a round's serving model only when fallback routes
+    /// exist, so a run without them keeps its event lines unchanged.
+    fn has_fallback_routes(&self) -> bool {
+        false
     }
 
     /// Sends `messages` (the full conversation history, oldest first) and
@@ -253,6 +281,10 @@ pub trait Transport {
 impl<T: Transport + ?Sized> Transport for &T {
     fn configured_system_prompt(&self) -> Option<&str> {
         (**self).configured_system_prompt()
+    }
+
+    fn has_fallback_routes(&self) -> bool {
+        (**self).has_fallback_routes()
     }
 
     fn send_conversation(&self, messages: &[Message]) -> Result<AssistantReply> {

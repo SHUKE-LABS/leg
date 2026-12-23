@@ -51,7 +51,7 @@ pub struct GuestFailure {
 }
 
 /// Top-level error type for leg.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LegError {
     /// A command-line argument was missing, unrecognised, or malformed. Carries
     /// a human-readable explanation plus the one-line usage summary.

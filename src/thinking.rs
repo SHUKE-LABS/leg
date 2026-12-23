@@ -14,6 +14,29 @@ pub(crate) const MIN_ANSWER_TOKENS: u32 = 1024;
 
 const ALLOWED_LEVELS: &str = "off, minimal, low, medium, high, xhigh, max";
 
+/// Parses a thinking level, naming the configuration variable in the error.
+///
+/// `variable` is the name of the setting the value came from (`LEG_THINKING`,
+/// or a `LEG_FALLBACK_ROUTES` route field), so a rejected value always points
+/// at the knob that has to change.
+pub(crate) fn parse_level(raw: &str, variable: &str) -> Result<ThinkingLevel> {
+    let level = match raw {
+        "off" => ThinkingLevel::Off,
+        "minimal" => ThinkingLevel::Minimal,
+        "low" => ThinkingLevel::Low,
+        "medium" => ThinkingLevel::Medium,
+        "high" => ThinkingLevel::High,
+        "xhigh" => ThinkingLevel::XHigh,
+        "max" => ThinkingLevel::Max,
+        _ => {
+            return Err(LegError::Config(format!(
+                "{variable} must be one of {ALLOWED_LEVELS}, got {raw:?}"
+            )));
+        }
+    };
+    Ok(level)
+}
+
 /// The provider-neutral thinking levels accepted by `LEG_THINKING`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ThinkingLevel {
@@ -28,21 +51,7 @@ pub(crate) enum ThinkingLevel {
 
 impl ThinkingLevel {
     pub(crate) fn parse(raw: &str) -> Result<Self> {
-        let level = match raw {
-            "off" => Self::Off,
-            "minimal" => Self::Minimal,
-            "low" => Self::Low,
-            "medium" => Self::Medium,
-            "high" => Self::High,
-            "xhigh" => Self::XHigh,
-            "max" => Self::Max,
-            _ => {
-                return Err(LegError::Config(format!(
-                    "LEG_THINKING must be one of {ALLOWED_LEVELS}, got {raw:?}"
-                )));
-            }
-        };
-        Ok(level)
+        parse_level(raw, "LEG_THINKING")
     }
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -132,6 +141,58 @@ impl ThinkingConfig {
     ) -> Result<Self> {
         let requested = ThinkingLevel::parse(raw_level.as_deref().unwrap_or("high"))?;
         let overrides = parse_map(raw_map)?;
+        Self::resolve_with(provider, model, requested, overrides)
+    }
+
+    /// Resolves a fallback route's thinking configuration.
+    ///
+    /// An explicit route level is resolved against the route's own model with
+    /// the shared `LEG_THINKING_MAP`. An omitted route level inherits the
+    /// primary route's *already resolved* request level — never a missing
+    /// level, which would silently default the route to `high`.
+    pub(crate) fn resolve_route(
+        &self,
+        provider: Provider,
+        model: &str,
+        explicit: Option<ThinkingLevel>,
+    ) -> Result<Self> {
+        let requested = match explicit {
+            Some(level) => level,
+            None => match self.resolved_level() {
+                Some(level) => level,
+                None => {
+                    return Ok(Self {
+                        requested: ThinkingLevel::Off,
+                        encoding: None,
+                        supported: Vec::new(),
+                        overrides: self.overrides.clone(),
+                    });
+                }
+            },
+        };
+        Self::resolve_with(provider, model, requested, self.overrides.clone())
+    }
+
+    /// The level this configuration actually requests, once the model's
+    /// capability table has clamped it.
+    ///
+    /// `None` when no thinking is requested at all (thinking is off, or the
+    /// model has no known thinking capability).
+    pub(crate) fn resolved_level(&self) -> Option<ThinkingLevel> {
+        self.encoding?;
+        self.supported
+            .iter()
+            .rev()
+            .copied()
+            .find(|level| *level <= self.requested)
+    }
+
+    fn resolve_with(
+        provider: Provider,
+        model: &str,
+        requested: ThinkingLevel,
+        overrides: BTreeMap<ThinkingLevel, Option<String>>,
+    ) -> Result<Self> {
         let capability = capability_for(provider, model);
         if capability.is_some_and(|capability| capability.encoding == ThinkingEncoding::Budget) {
             validate_budget_overrides(&overrides)?;

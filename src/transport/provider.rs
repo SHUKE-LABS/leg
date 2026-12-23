@@ -40,6 +40,14 @@ impl Transport for ProviderTransport {
         }
     }
 
+    fn has_fallback_routes(&self) -> bool {
+        match self {
+            Self::Anthropic(client) => client.has_fallback_routes(),
+            Self::OpenAiChatCompletions(client) => client.has_fallback_routes(),
+            Self::OpenAiResponses(client) => client.has_fallback_routes(),
+        }
+    }
+
     fn send_conversation(&self, messages: &[Message]) -> Result<AssistantReply> {
         match self {
             Self::Anthropic(client) => client.send_conversation(messages),

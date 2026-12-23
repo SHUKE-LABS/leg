@@ -10,8 +10,8 @@ use std::time::Instant;
 use crate::config::{LegConfig, system_prompt_for_turn};
 use crate::error::{LegError, Result};
 use crate::events::{
-    EventSink, Exchange, ExchangeEvent, ExchangeMeta, NoopSink, Outcome, ToolStatus, WriterSink,
-    now_ms, trail_content,
+    DeferredSink, EventSink, Exchange, ExchangeEvent, ExchangeMeta, NoopSink, Outcome, ToolStatus,
+    WriterSink, now_ms, trail_content,
 };
 use crate::guest;
 use crate::hooks::HookEvent;
@@ -178,8 +178,9 @@ pub fn run() -> Result<()> {
                     config.require_context_budget()?;
                     let base_system_prompt = config.system_prompt.clone();
                     let meta = exchange_meta(&config);
+                    let fallback = !config.fallback_routes.is_empty();
                     let client = build_transport(config);
-                    let mut sink = open_event_sink();
+                    let mut sink = deferred_sink(open_event_sink(), fallback);
                     let session_id = new_session_id();
                     execute_session_with_system_prompt(
                         &client,
@@ -196,12 +197,13 @@ pub fn run() -> Result<()> {
                     config.require_context_budget()?;
                     let base_system_prompt = config.system_prompt.clone();
                     let meta = exchange_meta(&config);
+                    let fallback = !config.fallback_routes.is_empty();
                     let client = build_transport(config);
                     // Resume: load + select the prior session *before* opening
                     // any sink, so a bad selection (missing id, empty/
                     // ambiguous trail) exits non-zero having written nothing.
-                    let resumed = load_resume(&args.file, args.session_id.as_deref())?;
-                    let mut sink = open_append_sink(&args.file);
+                    let resumed = load_resume(&args.file, args.session_id.as_deref(), fallback)?;
+                    let mut sink = deferred_sink(open_append_sink(&args.file), fallback);
                     execute_session_resumed_with_system_prompt(
                         &client,
                         sink.as_mut(),
@@ -972,11 +974,12 @@ fn execute_exchange(
     let mut config = LegConfig::from_env()?;
     config.system_prompt = system_prompt_for_turn(config.system_prompt.as_deref())?;
     let meta = exchange_meta(&config);
+    let fallback = !config.fallback_routes.is_empty();
 
     let raw = read_exchange_input(in_path)?;
 
     let output = open_output(out_path)?;
-    let mut sink = Rc::new(RefCell::new(open_event_sink()));
+    let mut sink = Rc::new(RefCell::new(deferred_sink(open_event_sink(), fallback)));
     let transport = build_transport(config).with_observer(tool_trail_observer(sink.clone()));
     let participant = LocalParticipant::new(transport, meta.clone());
     execute_exchange_core(&participant, &meta, &raw, output, &mut sink)
@@ -990,12 +993,17 @@ fn execute_exchange_session(
     session: ExchangeSession,
     session_id_out: Option<&str>,
 ) -> Result<()> {
+    // The configuration is read before the session is opened: it decides
+    // whether the resumed history keeps its per-model provenance.
+    let config = LegConfig::from_env()?;
+    config.require_context_budget()?;
+    let fallback = !config.fallback_routes.is_empty();
     let store_dir = session_store_dir()?;
     let (mut resumed, session_path, create_new) = match session {
         ExchangeSession::Existing(session_id) => {
             let path = exchange_session_path(&store_dir, &session_id)
                 .ok_or_else(|| LegError::SessionNotFound(session_id.clone()))?;
-            let resumed = load_exchange_session(&path, &session_id)?;
+            let resumed = load_exchange_session(&path, &session_id, fallback)?;
             (resumed, path, false)
         }
         ExchangeSession::New => {
@@ -1033,8 +1041,6 @@ fn execute_exchange_session(
         }
     };
 
-    let config = LegConfig::from_env()?;
-    config.require_context_budget()?;
     let base_system_prompt = config.system_prompt.clone();
     let meta = exchange_meta(&config);
     let raw = read_exchange_input(in_path)?;
@@ -1211,6 +1217,7 @@ fn execute_exchange_session_core(
             resumed.conversation.push(session_reply_message(
                 turn.reply.content.clone(),
                 turn.capped,
+                reply_model(transport, &call.trace),
             ));
             let outcome = Outcome::Ok {
                 ts_ms: outcome_ts_ms,
@@ -1388,7 +1395,8 @@ fn execute_ask_with_content(
 ) -> Result<()> {
     config.system_prompt = system_prompt_for_turn(config.system_prompt.as_deref())?;
     let meta = exchange_meta(&config);
-    let mut sink = Rc::new(RefCell::new(open_event_sink()));
+    let fallback = !config.fallback_routes.is_empty();
+    let mut sink = Rc::new(RefCell::new(deferred_sink(open_event_sink(), fallback)));
     let transport = build_transport(config).with_observer(tool_trail_observer(sink.clone()));
     let participant = LocalParticipant::new(transport, meta.clone());
     match content {
@@ -1396,6 +1404,20 @@ fn execute_ask_with_content(
             run_ask(&participant, &meta, prompt, output, &mut sink)
         }
         _ => run_ask_with_content(&participant, &meta, prompt, content, output, &mut sink),
+    }
+}
+
+/// Wraps `sink` so a turn's records wait for the model that served them.
+///
+/// Only a fallback-enabled turn needs this: the serving model is resolved by
+/// the provider call, so the request line cannot name it when it is written.
+/// Without fallback routes the records are written as they happen, keeping
+/// the pre-call request line and its torn-request behavior.
+fn deferred_sink(sink: Box<dyn EventSink>, fallback: bool) -> Box<dyn EventSink> {
+    if fallback {
+        Box::new(DeferredSink::new(sink))
+    } else {
+        sink
     }
 }
 
@@ -1425,6 +1447,9 @@ fn respond_with_trail(
     let start = Instant::now();
     let response = respond(request);
     let duration_ms = start.elapsed().as_millis() as u64;
+    // The turn's request line names the model that served it, which with
+    // fallback routes may be a route other than the configured primary.
+    sink.set_served_model(&served_model(&response, meta));
     if let Some(error) = interrupt::error() {
         let attempts = response
             .exchange
@@ -1448,6 +1473,16 @@ fn respond_with_trail(
         );
     }
     Ok(response)
+}
+
+/// The model that served a turn: the model's own record when it names one,
+/// else the configured primary.
+fn served_model(response: &MessageEnvelope, meta: &ExchangeMeta) -> String {
+    response
+        .exchange
+        .as_ref()
+        .map(|wrapped| wrapped.exchange.request.model.clone())
+        .unwrap_or_else(|| meta.model.clone())
 }
 
 /// Testable core of [`execute_ask_with_content`], parameterised over a
@@ -1798,7 +1833,11 @@ fn run_session_repl_with_warning_and_system_prompt(
                 for message in outcome.transcript {
                     conversation.push(message);
                 }
-                conversation.push(session_reply_message(outcome.reply.content, outcome.capped));
+                conversation.push(session_reply_message(
+                    outcome.reply.content,
+                    outcome.capped,
+                    reply_model(transport, &call.trace),
+                ));
             }
             Err(err @ LegError::Interrupted { .. }) | Err(err @ LegError::Io(_)) => {
                 return Err(err);
@@ -1904,6 +1943,10 @@ fn timed_session_exchange(
     let call = call(sink);
     let duration_ms = start.elapsed().as_millis() as u64;
     let attempts = call.attempts;
+    // The turn's request line names the model that served it, which with
+    // fallback routes may be a route other than the configured primary.
+    let trace = call.trace.clone();
+    sink.set_served_model(&trace.request_model(&meta.model));
     let result = match interrupt::error() {
         Some(error) => Err(error),
         None => call.result,
@@ -1937,7 +1980,7 @@ fn timed_session_exchange(
     };
     emit(sink, &event);
 
-    TransportCall::completed(result, attempts)
+    TransportCall::with_trace(result, attempts, trace)
 }
 
 /// Writes stderr warnings for a successful turn's truncation and tool-round cap.
@@ -1959,15 +2002,35 @@ fn write_turn_warnings(
     }
 }
 
+/// The model a session reply is tagged with: the model that served it, but
+/// only when the run has fallback routes — without them the history keeps the
+/// shape it had before ordered fallback routes existed.
+pub(crate) fn reply_model(
+    transport: &ToolLoop<impl Transport>,
+    trace: &crate::transport::routes::CallTrace,
+) -> Option<String> {
+    if !transport.has_fallback_routes() {
+        return None;
+    }
+    trace.serving_model.clone()
+}
+
 /// The history turn recorded for a session reply.
 ///
 /// A reply that stopped at the tool-round limit still carries `tool_use`
 /// blocks that were never answered; the provider rejects a later request whose
 /// `tool_use` has no matching `tool_result`, so those blocks are dropped while
 /// text, images, and signed thinking blocks remain in history.
-fn session_reply_message(content: Vec<ContentBlock>, capped: bool) -> Message {
+///
+/// `model` is the model that served the reply, when the turn recorded one; a
+/// later request to another model then leaves this reply's thinking blocks out.
+fn session_reply_message(
+    content: Vec<ContentBlock>,
+    capped: bool,
+    model: Option<String>,
+) -> Message {
     if !capped {
-        return Message::new(Role::Assistant, content);
+        return Message::with_model(Role::Assistant, content, model);
     }
     let preserved: Vec<ContentBlock> = content
         .into_iter()
@@ -1981,9 +2044,13 @@ fn session_reply_message(content: Vec<ContentBlock>, capped: bool) -> Message {
         })
         .collect();
     if preserved.is_empty() {
-        Message::assistant(TOOL_ROUND_LIMIT_PLACEHOLDER)
+        Message::with_model(
+            Role::Assistant,
+            vec![ContentBlock::text(TOOL_ROUND_LIMIT_PLACEHOLDER)],
+            model,
+        )
     } else {
-        Message::new(Role::Assistant, preserved)
+        Message::with_model(Role::Assistant, preserved, model)
     }
 }
 
@@ -2078,14 +2145,14 @@ struct ResumedSession {
 /// [`select_and_rehydrate`]. This runs *before* the caller opens the append
 /// sink, so a parse or selection failure exits non-zero having written
 /// nothing.
-fn load_resume(file: &str, session_id: Option<&str>) -> Result<ResumedSession> {
+fn load_resume(file: &str, session_id: Option<&str>, fallback: bool) -> Result<ResumedSession> {
     let handle = File::open(file)
         .map_err(|err| LegError::Io(format!("failed to open --resume file {file:?}: {err}")))?;
     let report = crate::log::parse_sessions(handle)?;
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
-    select_and_rehydrate(report.sessions, session_id)
+    select_and_rehydrate(report.sessions, session_id, fallback)
 }
 
 /// Selects the target session and rehydrates it — the pure core of
@@ -2106,6 +2173,7 @@ fn load_resume(file: &str, session_id: Option<&str>) -> Result<ResumedSession> {
 fn select_and_rehydrate(
     sessions: Vec<crate::log::SessionRecord>,
     session_id: Option<&str>,
+    fallback: bool,
 ) -> Result<ResumedSession> {
     let record = match session_id {
         Some(wanted) => sessions
@@ -2155,7 +2223,7 @@ fn select_and_rehydrate(
             .request
             .turn_index
             .and_then(|index| split_rounds.get(&index).copied());
-        if let Some(messages) = rehydrate_turn(turn, skipped_rounds) {
+        if let Some(messages) = rehydrate_turn(turn, skipped_rounds, fallback) {
             for message in messages {
                 conversation.push(message);
             }
@@ -2196,6 +2264,7 @@ fn select_and_rehydrate(
 fn rehydrate_turn(
     turn: &crate::log::SessionTurn,
     skipped_rounds: Option<u64>,
+    fallback: bool,
 ) -> Option<Vec<Message>> {
     let Some(Outcome::Ok {
         reply,
@@ -2217,20 +2286,43 @@ fn rehydrate_turn(
             continue;
         }
         let results = round
+            .content
             .iter()
             .filter_map(|block| match block {
                 ContentBlock::ToolUse { id, .. } => Some(rehydrate_tool_result(turn, id)),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        messages.push(Message::new(Role::Assistant, round.clone()));
+        // A round without a recorded model predates fallback routes; it was
+        // served by the turn's request model.
+        let model = if fallback {
+            round
+                .model
+                .clone()
+                .or_else(|| Some(turn.request.model.clone()))
+        } else {
+            None
+        };
+        messages.push(Message::with_model(
+            Role::Assistant,
+            round.content.clone(),
+            model,
+        ));
         messages.push(Message::new(Role::User, results));
     }
     // A reply still requesting tools stopped at the round limit; the live
     // loop kept it without its unanswered `tool_use` blocks.
     let capped = !turn.rounds.is_empty() && stop_reason.as_deref() == Some("tool_use");
     let reply = rehydrate(Role::Assistant, reply, content);
-    messages.push(session_reply_message(reply.content, capped));
+    messages.push(session_reply_message(
+        reply.content,
+        capped,
+        if fallback {
+            Some(turn.request.model.clone())
+        } else {
+            None
+        },
+    ));
     Some(messages)
 }
 
@@ -2354,7 +2446,7 @@ fn valid_new_session_id(session_id: &str) -> bool {
 }
 
 /// Loads and rehydrates one id-addressed session trail.
-fn load_exchange_session(path: &Path, session_id: &str) -> Result<ResumedSession> {
+fn load_exchange_session(path: &Path, session_id: &str, fallback: bool) -> Result<ResumedSession> {
     let handle = File::open(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             LegError::SessionNotFound(session_id.to_string())
@@ -2373,7 +2465,7 @@ fn load_exchange_session(path: &Path, session_id: &str) -> Result<ResumedSession
     {
         return Err(LegError::SessionNotFound(session_id.to_string()));
     }
-    select_and_rehydrate(report.sessions, Some(session_id))
+    select_and_rehydrate(report.sessions, Some(session_id), fallback)
 }
 
 struct SessionEventSink {

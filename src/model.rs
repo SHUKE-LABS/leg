@@ -156,12 +156,33 @@ pub struct Message {
     pub role: Role,
     /// The turn's content blocks, in order.
     pub content: Vec<ContentBlock>,
+    /// The model that served this turn, when it is known.
+    ///
+    /// This is internal provenance bookkeeping for ordered fallback routes: a
+    /// turn written by one model must not carry its signed `thinking` blocks
+    /// into a request served by a different model. `None` means the serving
+    /// model is unknown (every turn written before fallback routes existed),
+    /// and such a turn is never filtered.
+    pub model: Option<String>,
 }
 
 impl Message {
     /// Creates a turn from explicit content blocks.
     pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
-        Self { role, content }
+        Self {
+            role,
+            content,
+            model: None,
+        }
+    }
+
+    /// Creates a turn tagged with the model that served it.
+    pub fn with_model(role: Role, content: Vec<ContentBlock>, model: Option<String>) -> Self {
+        Self {
+            role,
+            content,
+            model,
+        }
     }
 
     /// Creates a user turn holding one text block.
@@ -178,6 +199,39 @@ impl Message {
     pub fn text(&self) -> String {
         blocks_text(&self.content)
     }
+}
+
+/// Copies `messages` for a request served by `model`.
+///
+/// A signed `thinking` block is only valid for the model that produced it: the
+/// provider rejects a reasoning block whose signature came from another model.
+/// So an assistant turn written by a different model keeps every non-thinking
+/// block (its text, tool calls, and images) and loses only its `thinking`
+/// blocks. A turn whose serving model is unknown is kept verbatim, and the
+/// stored history is never mutated — this returns a copy.
+pub fn messages_for_model(messages: &[Message], model: &str) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| {
+            let written_by_other_model = message
+                .model
+                .as_deref()
+                .is_some_and(|author| author != model);
+            if !written_by_other_model {
+                return message.clone();
+            }
+            Message {
+                role: message.role,
+                content: message
+                    .content
+                    .iter()
+                    .filter(|block| !matches!(block, ContentBlock::Thinking { .. }))
+                    .cloned()
+                    .collect(),
+                model: message.model.clone(),
+            }
+        })
+        .collect()
 }
 
 /// An ordered, in-memory accumulation of conversation turns.

@@ -8,9 +8,11 @@ use crate::config::LegConfig;
 use crate::error::{LegError, Result};
 use crate::model::{
     AssistantReply, ContentBlock, ImageSource, Message, Role, StopReason, TokenUsage, ToolSpec,
+    messages_for_model,
 };
 use crate::thinking::ThinkingRequest;
-use crate::transport::http::{HttpClient, UreqHttpClient};
+use crate::transport::http::{HttpCallOptions, HttpClient, UreqHttpClient};
+use crate::transport::routes::{self, Clock, PreparedRequest, Route, RouteAttempt, RouteState};
 use crate::transport::sse::{SseDecoder, SseEvent};
 use crate::transport::{RetryingHttpClient, StreamEvent, Transport, TransportCall};
 
@@ -21,6 +23,7 @@ pub struct OpenAiChatCompletionsClient<H: HttpClient> {
     config: LegConfig,
     http: H,
     tools: Vec<ToolSpec>,
+    routes: RouteState,
 }
 
 impl OpenAiChatCompletionsClient<RetryingHttpClient<UreqHttpClient>> {
@@ -34,10 +37,12 @@ impl OpenAiChatCompletionsClient<RetryingHttpClient<UreqHttpClient>> {
 impl<H: HttpClient> OpenAiChatCompletionsClient<H> {
     /// Creates a client over a caller-supplied HTTP implementation.
     pub fn with_http(config: LegConfig, http: H) -> Self {
+        let routes = RouteState::new(routes::routes_from_config(&config));
         Self {
             config,
             http,
             tools: Vec::new(),
+            routes,
         }
     }
 
@@ -45,6 +50,22 @@ impl<H: HttpClient> OpenAiChatCompletionsClient<H> {
     pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
         self.tools = tools;
         self
+    }
+
+    /// Replaces the clock the route cooldowns are measured against.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.routes = RouteState::with_clock(self.routes.routes().to_vec(), clock);
+        self
+    }
+
+    /// The configuration a route's request is built from: the shared
+    /// configuration with the route's model, credential, and thinking.
+    fn route_config(&self, route: &Route) -> LegConfig {
+        let mut config = self.config.clone();
+        config.model = route.model.clone();
+        config.credential = route.credential.clone();
+        config.thinking = route.thinking.clone();
+        config
     }
 
     fn send_with_options(
@@ -55,77 +76,141 @@ impl<H: HttpClient> OpenAiChatCompletionsClient<H> {
         tools: &[ToolSpec],
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
-        let body = match build_request_body_with_max_tokens(
-            &self.config,
-            messages,
-            tools,
-            system_prompt,
-            max_tokens,
-        ) {
-            Ok(body) => body,
-            Err(error) => return TransportCall::completed(Err(error), 0),
-        };
-        let token = match common::bearer_token(&self.config.credential) {
-            Ok(token) => token,
-            Err(error) => return TransportCall::completed(Err(error), 0),
-        };
-        let auth_value = format!("Bearer {token}");
-        let headers = [
-            ("Authorization", auth_value.as_str()),
-            ("content-type", "application/json"),
-        ];
-        let url = common::endpoint(&self.config.base_url, "chat/completions");
-
-        let mut decoder = SseDecoder::default();
-        let mut assembler = ChatAssembler {
-            max_tokens,
-            ..ChatAssembler::default()
-        };
-        let call = {
-            let mut accept_event = |event| assembler.accept(event, on_event);
-            self.http
-                .post_json_streaming(&url, &headers, &body, &mut |chunk| {
-                    decoder.push(chunk, &mut accept_event)
+        let has_images = common::has_image_input(messages);
+        let provider = self.config.provider;
+        routes::call_with_routes(
+            &self.routes,
+            |route| {
+                // A route only accepts the thinking blocks its own model wrote.
+                let filtered = messages_for_model(messages, &route.model);
+                let config = self.route_config(route);
+                let body = build_request_body_with_max_tokens(
+                    &config,
+                    &filtered,
+                    tools,
+                    system_prompt,
+                    max_tokens,
+                )?;
+                let token = common::bearer_token(&route.credential)?;
+                Ok(PreparedRequest {
+                    url: common::endpoint(&self.config.base_url, "chat/completions"),
+                    headers: vec![
+                        ("Authorization".to_string(), format!("Bearer {token}")),
+                        ("content-type".to_string(), "application/json".to_string()),
+                    ],
+                    body,
                 })
-        };
-        let attempts = call.attempts;
-        let result = match call.result {
-            Err(error) => Err(error),
-            Ok(response) if (200..300).contains(&response.status) => {
-                let result = {
-                    let mut accept_event = |event| assembler.accept(event, on_event);
-                    decoder.finish(&mut accept_event)
+            },
+            |route, prepared, stop_on_empty_pool| {
+                let headers: Vec<(&str, &str)> = prepared
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                let mut decoder = SseDecoder::default();
+                let mut assembler = ChatAssembler {
+                    max_tokens,
+                    ..ChatAssembler::default()
                 };
-                result.and_then(|()| assembler.finish())
-            }
-            Ok(response) => {
-                let status = response.status;
-                let body = response.body;
-                Err(
-                    common::api_error(status, &body).classify_image_input_response(
-                        self.config.provider.as_str(),
-                        &self.config.model,
-                        common::has_image_input(messages),
-                        status,
-                        &body,
-                    ),
-                )
-            }
-        };
-        let result = result.map_err(|error| {
-            error.classify_image_input_rejection(
-                self.config.provider.as_str(),
-                &self.config.model,
-                common::has_image_input(messages),
-            )
-        });
-        TransportCall::new(result, attempts)
+                let content_started = std::cell::Cell::new(false);
+                let call = {
+                    let mut forward = |event: StreamEvent| {
+                        if matches!(
+                            event,
+                            StreamEvent::ContentBlockStart { .. }
+                                | StreamEvent::ContentBlockDelta { .. }
+                        ) {
+                            content_started.set(true);
+                        }
+                        on_event(event)
+                    };
+                    let mut accept_event = |event: SseEvent| assembler.accept(event, &mut forward);
+                    self.http.post_json_streaming_and_options(
+                        &prepared.url,
+                        &headers,
+                        &prepared.body,
+                        HttpCallOptions { stop_on_empty_pool },
+                        &mut |chunk| decoder.push(chunk, &mut accept_event),
+                    )
+                };
+                let attempts = call.attempts;
+                match call.result {
+                    Err(error) => RouteAttempt {
+                        result: Err(error.classify_image_input_rejection(
+                            provider.as_str(),
+                            &route.model,
+                            has_images,
+                        )),
+                        attempts,
+                        failure: None,
+                        content_started: content_started.get(),
+                    },
+                    Ok(response) if (200..300).contains(&response.status) => {
+                        let result = {
+                            let mut forward = |event: StreamEvent| on_event(event);
+                            let mut accept_event =
+                                |event: SseEvent| assembler.accept(event, &mut forward);
+                            decoder.finish(&mut accept_event)
+                        };
+                        let result = result.and_then(|()| assembler.finish()).map_err(|error| {
+                            error.classify_image_input_rejection(
+                                provider.as_str(),
+                                &route.model,
+                                has_images,
+                            )
+                        });
+                        RouteAttempt {
+                            result,
+                            attempts,
+                            failure: None,
+                            content_started: content_started.get(),
+                        }
+                    }
+                    Ok(response) => {
+                        let status = response.status;
+                        let body = response.body;
+                        let result = Err(common::api_error(status, &body)
+                            .classify_image_input_response(
+                                provider.as_str(),
+                                &route.model,
+                                has_images,
+                                status,
+                                &body,
+                            )
+                            .classify_image_input_rejection(
+                                provider.as_str(),
+                                &route.model,
+                                has_images,
+                            ));
+                        let failure = if (200..300).contains(&status) {
+                            None
+                        } else {
+                            routes::classify_gateway_failure(
+                                status,
+                                &body,
+                                response.retry_after.clone(),
+                            )
+                        };
+                        RouteAttempt {
+                            result,
+                            attempts,
+                            failure,
+                            content_started: content_started.get(),
+                        }
+                    }
+                }
+            },
+        )
     }
 }
 
 impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
     fn configured_system_prompt(&self) -> Option<&str> {
         self.config.system_prompt.as_deref()
+    }
+
+    fn has_fallback_routes(&self) -> bool {
+        self.routes.routes().len() > 1
     }
 
     fn send_conversation(&self, messages: &[Message]) -> Result<AssistantReply> {
@@ -188,8 +273,22 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
         system_prompt: Option<&str>,
         _streaming: bool,
     ) -> Result<usize> {
-        build_request_body(&self.config, messages, &self.tools, system_prompt)
-            .map(|body| body.len())
+        // The guard must hold for every route the request could be served by,
+        // so the largest route-specific body decides.
+        let mut largest = 0;
+        for route in self.routes.routes() {
+            let filtered = messages_for_model(messages, &route.model);
+            let config = self.route_config(route);
+            let body = build_request_body_with_max_tokens(
+                &config,
+                &filtered,
+                &self.tools,
+                system_prompt,
+                self.config.max_tokens,
+            )?;
+            largest = largest.max(body.len());
+        }
+        Ok(largest)
     }
 
     fn estimate_summary_input_bytes(
@@ -198,14 +297,20 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
         system_prompt: Option<&str>,
         max_output_tokens: u32,
     ) -> Result<usize> {
-        build_request_body_with_max_tokens(
-            &self.config,
-            messages,
-            &[],
-            system_prompt,
-            max_output_tokens,
-        )
-        .map(|body| body.len())
+        let mut largest = 0;
+        for route in self.routes.routes() {
+            let filtered = messages_for_model(messages, &route.model);
+            let config = self.route_config(route);
+            let body = build_request_body_with_max_tokens(
+                &config,
+                &filtered,
+                &[],
+                system_prompt,
+                max_output_tokens,
+            )?;
+            largest = largest.max(body.len());
+        }
+        Ok(largest)
     }
 
     fn send_context_summary(
@@ -218,15 +323,6 @@ impl<H: HttpClient> Transport for OpenAiChatCompletionsClient<H> {
             Ok(())
         })
     }
-}
-
-fn build_request_body(
-    config: &LegConfig,
-    messages: &[Message],
-    tools: &[ToolSpec],
-    system_prompt: Option<&str>,
-) -> Result<String> {
-    build_request_body_with_max_tokens(config, messages, tools, system_prompt, config.max_tokens)
 }
 
 fn build_request_body_with_max_tokens(
@@ -809,6 +905,7 @@ mod tests {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: crate::thinking::ThinkingConfig::disabled(),
             context_budget: None,
+            fallback_routes: Vec::new(),
             max_retries: 0,
             retry_base_delay: Duration::ZERO,
             max_tool_rounds: None,

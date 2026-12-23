@@ -882,7 +882,7 @@ fn session_resume_round_trips_history_and_turn_index_through_a_real_trail() {
     }
 
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail.clone())).expect("parses");
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates");
     assert_eq!(resumed.session_id, "sess-1");
     assert_eq!(resumed.next_turn_index, 1);
     assert_eq!(
@@ -1427,11 +1427,11 @@ fn session_repl_warns_and_drops_dangling_tool_use_when_capped() {
 #[test]
 fn session_reply_message_uses_placeholder_for_a_capped_tool_only_reply() {
     assert_eq!(
-        session_reply_message(vec![tool_use_block()], true),
+        session_reply_message(vec![tool_use_block()], true, None),
         Message::assistant(TOOL_ROUND_LIMIT_PLACEHOLDER)
     );
     assert_eq!(
-        session_reply_message(vec![tool_use_block()], false),
+        session_reply_message(vec![tool_use_block()], false, None),
         Message::new(Role::Assistant, vec![tool_use_block()])
     );
 }
@@ -1502,7 +1502,7 @@ fn session_resume_rehydrates_tool_rounds_exactly_as_the_live_history() {
 
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses");
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates");
 
     // The live turn-two request is the whole prior history plus "two".
     let mut live_history = live.calls.borrow()[3].clone();
@@ -1592,7 +1592,7 @@ fn session_resume_keeps_full_tool_result_in_trail_and_caps_its_provider_projecti
             .and_then(|result| result.result.as_deref()),
         Some(full_result.as_str())
     );
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates session");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates session");
     assert!(resumed.conversation.messages().iter().any(|message| {
         message.content.iter().any(|block| {
             matches!(block, ContentBlock::ToolResult { content, .. } if content == &full_result)
@@ -1658,7 +1658,7 @@ fn session_resume_echoes_thinking_signature_on_the_next_tool_continuation() {
     );
 
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses trail");
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates session");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates session");
     assert_eq!(
         resumed.conversation.messages()[1],
         Message::new(
@@ -1727,7 +1727,7 @@ fn session_resume_strips_the_capped_replys_unanswered_tool_use() {
     append_session_run(&tool_loop, &mut trail, "sess-1", b"go\n");
 
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses");
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates");
     let messages = resumed.conversation.messages();
     assert_eq!(messages.len(), 2 + 2 * TEST_TOOL_ROUND_LIMIT);
     assert_eq!(messages.last().unwrap(), &Message::assistant("calling"));
@@ -1747,7 +1747,7 @@ fn session_resume_selects_the_named_session_among_tool_sessions() {
     append_session_run(&echo_looped(&second).0, &mut trail, "sess-2", b"zed\n");
 
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses");
-    let resumed = select_and_rehydrate(report.sessions, Some("sess-2")).expect("rehydrates");
+    let resumed = select_and_rehydrate(report.sessions, Some("sess-2"), false).expect("rehydrates");
     assert_eq!(resumed.session_id, "sess-2");
     assert_eq!(resumed.next_turn_index, 1);
     assert_eq!(
@@ -1777,7 +1777,7 @@ fn session_resume_of_a_trail_without_tool_rounds_keeps_text_turns() {
 
     let report =
         crate::log::parse_sessions(std::io::Cursor::new(legacy.into_bytes())).expect("parses");
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates");
     assert_eq!(
         resumed.conversation.messages(),
         &[
@@ -2007,7 +2007,7 @@ fn select_and_rehydrate_restores_tool_blocks_from_a_real_trail() {
     }
 
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses");
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates");
     assert_eq!(
         resumed.conversation.messages(),
         &[
@@ -2071,7 +2071,7 @@ fn select_and_rehydrate_restores_conversation_and_next_turn_index() {
         ],
     }];
 
-    let resumed = select_and_rehydrate(sessions, None).expect("rehydrates");
+    let resumed = select_and_rehydrate(sessions, None, false).expect("rehydrates");
     assert_eq!(resumed.session_id, "sess-1");
     assert_eq!(resumed.next_turn_index, 2);
     assert_eq!(resumed.conversation.len(), 2);
@@ -2122,6 +2122,7 @@ fn select_and_rehydrate_uses_latest_compaction_summary_and_retained_suffix() {
             }],
         }],
         None,
+        false,
     )
     .expect("resumes compacted session");
 
@@ -2154,7 +2155,8 @@ fn mid_turn_compaction_resume_keeps_tool_pairs_written_before_the_compaction_lin
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail))
         .expect("parses complete turns before a partial tail");
     assert_eq!(report.warnings.len(), 1);
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates active turn");
+    let resumed =
+        select_and_rehydrate(report.sessions, None, false).expect("rehydrates active turn");
 
     assert_eq!(resumed.history_turn_indices, [1]);
     assert_eq!(
@@ -2217,7 +2219,8 @@ fn split_compaction_resume_drops_the_summarized_prefix_rounds() {
     );
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses trail");
     assert!(report.warnings.is_empty());
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates split session");
+    let resumed =
+        select_and_rehydrate(report.sessions, None, false).expect("rehydrates split session");
 
     assert_eq!(resumed.summary.as_deref(), Some("prefix summarized"));
     assert_eq!(resumed.history_turn_indices, [1]);
@@ -2277,7 +2280,7 @@ fn split_compaction_resume_sums_repeat_split_boundaries() {
     );
     let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses trail");
     assert!(report.warnings.is_empty());
-    let resumed = select_and_rehydrate(report.sessions, None).expect("rehydrates");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates");
 
     assert_eq!(resumed.summary.as_deref(), Some("split"));
     assert_eq!(
@@ -2362,6 +2365,69 @@ fn session_compacts_before_a_normal_turn_without_an_extra_trail_pair_or_turn_ind
     assert!(!values.iter().any(|event| event["turn_index"] == 2));
 }
 
+/// A trail written by a run with fallback routes records the model that
+/// served each round and the model that served the turn's reply.
+#[test]
+fn a_fallback_trail_rehydrates_each_round_with_the_model_that_served_it() {
+    let trail = concat!(
+        "{\"event\":\"session_start\",\"ts_ms\":1,\"session_id\":\"sess-fb\"}
+",
+        "{\"event\":\"request\",\"ts_ms\":2,\"model\":\"fallback-model\",\"base_url\":\"u\",\"prompt\":\"go\",\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"tool_round\",\"ts_ms\":3,\"model\":\"primary-model\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}],\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"tool_call\",\"ts_ms\":4,\"tool_use_id\":\"t1\",\"tool_name\":\"read\",\"input\":{},\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"tool_result\",\"ts_ms\":5,\"tool_use_id\":\"t1\",\"tool_name\":\"read\",\"status\":\"completed\",\"result\":\"one\",\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"response_ok\",\"ts_ms\":6,\"duration_ms\":1,\"reply\":\"done\",\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+    );
+
+    let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses");
+    let resumed = select_and_rehydrate(report.sessions, None, true).expect("rehydrates");
+    let models: Vec<Option<&str>> = resumed
+        .conversation
+        .messages()
+        .iter()
+        .map(|message| message.model.as_deref())
+        .collect();
+    assert_eq!(
+        models,
+        vec![None, Some("primary-model"), None, Some("fallback-model")],
+        "the round keeps the model that served it and the reply the turn's serving model"
+    );
+}
+
+/// The same trail without fallback routes rehydrates with no model at all.
+#[test]
+fn a_trail_without_fallback_routes_rehydrates_without_models() {
+    let trail = concat!(
+        "{\"event\":\"session_start\",\"ts_ms\":1,\"session_id\":\"sess-fb\"}
+",
+        "{\"event\":\"request\",\"ts_ms\":2,\"model\":\"fallback-model\",\"base_url\":\"u\",\"prompt\":\"go\",\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"tool_round\",\"ts_ms\":3,\"model\":\"primary-model\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}],\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"tool_call\",\"ts_ms\":4,\"tool_use_id\":\"t1\",\"tool_name\":\"read\",\"input\":{},\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"tool_result\",\"ts_ms\":5,\"tool_use_id\":\"t1\",\"tool_name\":\"read\",\"status\":\"completed\",\"result\":\"one\",\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+        "{\"event\":\"response_ok\",\"ts_ms\":6,\"duration_ms\":1,\"reply\":\"done\",\"session_id\":\"sess-fb\",\"turn_index\":0}
+",
+    );
+
+    let report = crate::log::parse_sessions(std::io::Cursor::new(trail)).expect("parses");
+    let resumed = select_and_rehydrate(report.sessions, None, false).expect("rehydrates");
+    let models: Vec<Option<&str>> = resumed
+        .conversation
+        .messages()
+        .iter()
+        .map(|message| message.model.as_deref())
+        .collect();
+    assert_eq!(models, vec![None, None, None, None]);
+}
+
 #[test]
 fn select_and_rehydrate_requires_session_id_when_ambiguous() {
     let sessions = vec![
@@ -2383,7 +2449,7 @@ fn select_and_rehydrate_requires_session_id_when_ambiguous() {
         },
     ];
     assert!(matches!(
-        select_and_rehydrate(sessions, None).unwrap_err(),
+        select_and_rehydrate(sessions, None, false).unwrap_err(),
         LegError::Usage(_)
     ));
 }
@@ -2391,7 +2457,7 @@ fn select_and_rehydrate_requires_session_id_when_ambiguous() {
 #[test]
 fn select_and_rehydrate_errors_on_empty_trail() {
     assert!(matches!(
-        select_and_rehydrate(vec![], None).unwrap_err(),
+        select_and_rehydrate(vec![], None, false).unwrap_err(),
         LegError::Usage(_)
     ));
 }
@@ -2456,6 +2522,7 @@ fn execute_log_show_summarizes_tool_round_thinking_without_payloads() {
             schema: crate::events::SCHEMA,
             ts_ms: 2,
             content: round_content.clone(),
+            model: None,
             session_id: Some("sess-log-show".to_string()),
             turn_index: Some(0),
         },
@@ -2470,7 +2537,13 @@ fn execute_log_show_summarizes_tool_round_thinking_without_payloads() {
     }
 
     let report = crate::log::parse_jsonl(std::io::Cursor::new(trail)).expect("parses trail");
-    assert_eq!(report.rounds, vec![vec![round_content]]);
+    assert_eq!(
+        report.rounds,
+        vec![vec![crate::log::RoundRecord {
+            content: round_content,
+            model: None,
+        }]]
+    );
 
     let mut output = Vec::new();
     execute_log_show(&report, &mut output).expect("renders log");

@@ -46,7 +46,7 @@ pub struct ParseReport {
     pub tools: Vec<Vec<ToolPair>>,
     /// The full content of each tool-use reply in an exchange, in round order;
     /// `rounds[i]` belongs to `exchanges[i]`.
-    pub rounds: Vec<Vec<Vec<ContentBlock>>>,
+    pub rounds: Vec<Vec<RoundRecord>>,
     /// Non-fatal diagnostics, in the order they were encountered.
     pub warnings: Vec<String>,
 }
@@ -59,6 +59,20 @@ pub struct ToolPair {
     /// The matching `tool_result` line, or `None` when it never landed (a
     /// torn tail or an in-flight call).
     pub result: Option<ToolResultRecord>,
+}
+
+/// One tool round read back from the trail: the reply's content blocks plus
+/// the model that served it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundRecord {
+    /// The round's `tool_use` reply blocks.
+    pub content: Vec<ContentBlock>,
+    /// The model that served this round, when the trail recorded one.
+    ///
+    /// `None` for a trail written before fallback routes existed, or by a
+    /// transport without them; such a round is served by the turn's request
+    /// model.
+    pub model: Option<String>,
 }
 
 /// Parses a JSONL exchange trail into a [`ParseReport`] of paired [`Exchange`]
@@ -95,7 +109,7 @@ pub struct ToolPair {
 pub fn parse_jsonl<R: Read>(reader: R) -> Result<ParseReport> {
     let mut buffered = BufReader::new(reader);
     let mut report = ParseReport::default();
-    let mut pending: Option<(RequestRecord, Vec<ToolPair>, Vec<Vec<ContentBlock>>)> = None;
+    let mut pending: Option<(RequestRecord, Vec<ToolPair>, Vec<RoundRecord>)> = None;
     let mut buf: Vec<u8> = Vec::new();
     let mut line_no = 0usize;
 
@@ -134,7 +148,10 @@ pub fn parse_jsonl<R: Read>(reader: R) -> Result<ParseReport> {
             Some("tool_round") => {
                 let round: ToolRoundRecord = from_value(value, line_no, "tool_round")?;
                 match &mut pending {
-                    Some((_, _, rounds)) => rounds.push(round.content),
+                    Some((_, _, rounds)) => rounds.push(RoundRecord {
+                        content: round.content,
+                        model: round.model,
+                    }),
                     None => report.warnings.push(format!(
                         "line {line_no}: a tool_round had no matching pending request — it is not shown"
                     )),
@@ -202,7 +219,7 @@ pub struct SessionTurn {
     /// Each dispatched round's `tool_use` reply blocks (`tool_round` lines),
     /// in order; empty for a text-only turn or a trail written before
     /// `tool_round` existed.
-    pub rounds: Vec<Vec<crate::model::ContentBlock>>,
+    pub rounds: Vec<RoundRecord>,
     /// The turn's tool calls paired with their results, in call order.
     pub tools: Vec<ToolPair>,
     /// The turn's outcome, or `None` when the run was killed after the
@@ -337,9 +354,14 @@ pub fn parse_sessions<R: Read>(reader: R) -> Result<SessionParseReport> {
                 let turn = session_turn(&report.sessions, &index, &value);
                 let round: ToolRoundRecord = from_value(value, line_no, "tool_round")?;
                 match turn {
-                    Some(Some(idx)) => report.sessions[idx.0].turns[idx.1]
-                        .rounds
-                        .push(round.content),
+                    Some(Some(idx)) => {
+                        report.sessions[idx.0].turns[idx.1]
+                            .rounds
+                            .push(RoundRecord {
+                                content: round.content,
+                                model: round.model,
+                            })
+                    }
                     Some(None) => report.warnings.push(format!(
                         "line {line_no}: a tool_round had no matching session turn — it is \
                          not resumed"
@@ -514,7 +536,7 @@ pub(crate) fn format_exchange_with_rounds(
     n: usize,
     exchange: &Exchange,
     tools: &[ToolPair],
-    rounds: &[Vec<ContentBlock>],
+    rounds: &[RoundRecord],
 ) -> String {
     const MAX: usize = 120;
     let request = &exchange.request;
@@ -522,8 +544,8 @@ pub(crate) fn format_exchange_with_rounds(
     let round_content = rounds
         .iter()
         .enumerate()
-        .map(|(i, content)| {
-            format_content_blocks(&format!("tool round {}", i + 1), Some(content), MAX)
+        .map(|(i, round)| {
+            format_content_blocks(&format!("tool round {}", i + 1), Some(&round.content), MAX)
         })
         .collect::<String>();
     let request_content = format_content_blocks("request", request.content.as_deref(), MAX);
