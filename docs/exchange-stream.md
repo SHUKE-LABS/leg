@@ -30,9 +30,10 @@ The event-specific fields are:
 | `text_delta` | `round_index`, `block_index`, and the UTF-8 `text` fragment |
 | `thinking_delta` | `round_index`, `block_index`, and the UTF-8 visible reasoning `text` fragment |
 | `thinking` | `round_index` and `block_index` for one reasoning block whose text is redacted or encrypted; this record has no `text` field |
-| `tool_round` | `round_index` and the ordered `content` blocks from the provider's tool-use reply |
+| `tool_round` | `round_index` and the ordered `content` blocks from the provider's tool-use reply; optional `model` naming the model that served the round |
 | `tool_call` | `round_index`, `tool_use_id`, `tool_name`, and JSON `input` |
 | `tool_result` | `round_index`, `tool_use_id`, `tool_name`, `status`, and `output` |
+| `route_switch` | `from_model`, `to_model`, `reason`, and `cooldown_until_ms` |
 | `turn_end` | Full correlated `response` envelope, explicit boolean `capped`, and optional `session_id` and `turn_index` |
 
 `provider` is `anthropic`, `openai-chat-completions`, or `openai-responses`.
@@ -83,6 +84,32 @@ contains the complete ordered block list, including text and tool calls.
 `tool_call` is written before dispatch. Its matching `tool_result` follows
 dispatch and reports `completed`, `failed`, or `denied`, including an
 interrupted active tool as `failed`.
+
+## Fallback routes
+
+With `LEG_FALLBACK_ROUTES` configured, one turn may be served by a route other
+than the configured primary model. `turn_start.model` stays the configured
+primary: it announces the run's model, not the one that happened to answer.
+The model that served the turn appears in the nested
+`turn_end.response.exchange.request.model` record, and a round served by
+another route names it in the `tool_round` record's `model` field. Without
+fallback routes no `model` field is emitted and the records keep their
+existing shape.
+
+A switch is emitted as one `route_switch` record, after the call that failed
+and before the records of the call the new route serves. `reason` is
+`empty_pool`, `rate_limited`, `cooldown_active`, or `cooldown_expired`, and
+`cooldown_until_ms` is the epoch millisecond at which the previous route
+becomes eligible again (`null` when it is eligible immediately). A
+`route_switch` record never carries a credential, a provider status, a
+response body, or an error message.
+
+A switch happens before any reply content is delivered: once a `text_delta`
+or a `tool_round` is emitted, the turn stays on its route. A `429` that
+survives its retries and an exhausted gateway pool (`503` with
+`{"error":"all backends rate-limited"}`) move to the next route; a short
+throttle on the same backend member (`503` with
+`{"error":"backend throttled; same member"}`) does not.
 
 ## Ordering and completion
 

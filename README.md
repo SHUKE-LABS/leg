@@ -437,8 +437,8 @@ include `ANTHROPIC_BASE_URL`, `LEG_MODEL`, `LEG_TIMEOUT_SECS`,
 `LEG_CONTEXT_WINDOW_TOKENS`, `LEG_CONTEXT_RESERVE_TOKENS`,
 `LEG_CONTEXT_KEEP_RECENT_TOKENS`,
 `LEG_MAX_TOOL_ROUNDS`, `LEG_MAX_RETRIES`, `LEG_RETRY_BASE_DELAY_MS`,
-`LEG_HOOKS_CONFIG`, `LEG_PRETOOL_HOOK`, `LEG_SYSTEM_PROMPT`, and
-`LEG_EVENT_LOG`.
+`LEG_FALLBACK_ROUTES`, `LEG_HOOKS_CONFIG`, `LEG_PRETOOL_HOOK`,
+`LEG_SYSTEM_PROMPT`, and `LEG_EVENT_LOG`.
 
 `LEG_TIMEOUT_SECS` defaults to 60 and bounds DNS lookup, connection setup,
 request sending, response headers, and the total body read for non-streaming
@@ -478,7 +478,9 @@ infer model limits. A missing or invalid window fails before a provider call.
 budget is `window - reserve`, and reserve must be positive and smaller than the
 window. `LEG_CONTEXT_KEEP_RECENT_TOKENS` defaults to
 `min(8192, (window - reserve) / 2)` and must be positive and smaller than the
-usable input budget.
+usable input budget. With [fallback routes](#fallback-routes), the session's
+window is the smallest window of all routes, and the pre-send guard checks the
+largest estimated request of any route against it.
 
 Before each provider request, leg estimates the complete serialized request
 (system prompt, tool declarations, messages, and protocol framing) as
@@ -692,6 +694,60 @@ Declarative hooks run sequentially for the six documented events;
 without changing the operation result. See [docs/hooks-v1.md](docs/hooks-v1.md)
 for payloads, ordering, and session-resume behavior.
 
+### Fallback routes
+
+`LEG_FALLBACK_ROUTES` names ordered fallback routes for the same provider
+behind the same base URL. Its value is a JSON array of route objects:
+
+```json
+[
+  {
+    "credential": "sk-...",
+    "model": "claude-sonnet-4-5",
+    "context_window_tokens": 200000,
+    "thinking": "medium"
+  }
+]
+```
+
+`credential` and `model` are required, `context_window_tokens` is required and
+must be positive, and `thinking` is optional — it defaults to the primary
+route's resolved level. A route's credential is sent in the primary route's
+form (`x-api-key` for an Anthropic API key, `Authorization: Bearer` for an
+OAuth or OpenAI-compatible key). The provider, the base URL, and the wire
+protocol stay shared: a route may swap the credential and the model, never the
+provider.
+
+The routes are tried in order after the primary route, and each route is
+attempted at most once per provider call. Leg moves to the next route when the
+gateway reports that the route's pool has no quota — HTTP `503` with
+`{"error":"all backends rate-limited"}` — or when the route keeps answering
+`429` after its ordinary retries. An empty-pool response skips those retries
+when another route is available. A `503` with
+`{"error":"backend throttled; same member"}` is a short throttle on the same
+backend: the request stays on its route and retries as usual. Once reply
+content has been delivered, leg does not switch routes.
+
+A failed route waits out a cooldown before it is selected again: the gateway's
+`Retry-After` (in delay-seconds or HTTP-date form) when it sent one, five
+minutes otherwise. Every request uses the first route whose cooldown has
+passed, so a session returns to its primary route by itself.
+
+The session's context window is the smallest window of all routes, and the
+pre-send guard checks the largest estimated request of any route against it.
+When a request goes to a model other than the one that wrote a `thinking`
+block, that block is left out of the request; the stored history keeps it.
+
+Every switch appends one `route_switch` line to the trail, naming the old and
+the new model, the reason, and when the previous route becomes eligible again.
+That line never carries a credential, a provider status, a response body, or
+an error message.
+
+An invalid `LEG_FALLBACK_ROUTES` value fails configuration with an error that
+names the variable and the offending field, without echoing the raw value or
+any credential. Tool child processes do not inherit the variable. With the
+variable unset, leg behaves exactly as it did before.
+
 ### Tools
 
 - `read` — returns a UTF-8 text file's contents. Args: `path` (relative to
@@ -806,6 +862,13 @@ line with the same `tool_use_id`, a `status` of `completed`, `failed`, or
 `denied`, and the tool's `result` or `error`. All three carry `schema` and
 `ts_ms`, plus `session_id`/`turn_index` on session turns; sessionless
 `ask`/`exchange` events omit those fields.
+
+With [fallback routes](#fallback-routes), a `tool_round` line also names the
+`model` that served the round, and each switch adds a `route_switch` line
+naming the old and the new model, the `reason`, and the `cooldown_until_ms`
+at which the previous route becomes eligible again. A `route_switch` line
+never carries a credential, a provider status, a response body, or an error
+message.
 
 On a first-signal interruption, an active tool call gets a failed
 `tool_result` before the turn's `response_error` outcome; the interrupted
