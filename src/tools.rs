@@ -1036,6 +1036,8 @@ impl<T: Transport> ToolLoop<T> {
         // The switches of the internal calls of this round: they are real
         // events, but their model does not serve the turn.
         let mut internal = CallTrace::default();
+        // The internal switches already folded into the round's trace.
+        let mut internal_done = 0_usize;
         let mut prepared = match self.prepare_context(
             messages,
             *active_start,
@@ -1066,6 +1068,10 @@ impl<T: Transport> ToolLoop<T> {
         let mut call = self.send_prepared(&prepared, on_stream_event, on_switch);
         attempts = attempts.saturating_add(call.attempts);
         let mut call_trace = call.trace.clone();
+        // The preparation's internal calls happened before the serving call,
+        // so their switches lead the round's trace.
+        call_trace.prepend_switches(&internal.switches[internal_done..]);
+        internal_done = internal.switches.len();
 
         if self.context_budget.is_some()
             && call
@@ -1091,7 +1097,12 @@ impl<T: Transport> ToolLoop<T> {
                 on_switch,
             ) {
                 Ok(prepared) => prepared,
-                Err(error) => return TransportCall::with_trace(Err(error), attempts, internal),
+                Err(error) => {
+                    // The rejected call's trace is kept: the route it selected
+                    // is the model this turn would have been served by.
+                    call_trace.extend_switches(&internal.switches[internal_done..]);
+                    return TransportCall::with_trace(Err(error), attempts, call_trace);
+                }
             };
             self.apply_prepared_context(
                 messages,
@@ -1103,14 +1114,18 @@ impl<T: Transport> ToolLoop<T> {
             );
             call = self.send_prepared(&prepared, on_stream_event, on_switch);
             attempts = attempts.saturating_add(call.attempts);
-            call_trace.merge(&call.trace);
+            // The second preparation's internal calls happened before the
+            // second serving call.
+            let mut second = call.trace.clone();
+            second.prepend_switches(&internal.switches[internal_done..]);
+            internal_done = internal.switches.len();
+            call_trace.merge(&second);
             if call
                 .result
                 .as_ref()
                 .err()
                 .is_some_and(crate::error::LegError::is_context_window_rejection)
             {
-                call_trace.merge_switches(&internal);
                 return TransportCall::with_trace(
                     Err(context_window_error(
                         "provider rejected the compacted request after one retry",
@@ -1146,7 +1161,7 @@ impl<T: Transport> ToolLoop<T> {
             );
         }
         // The internal calls' switches belong to this round's trace too.
-        call_trace.merge_switches(&internal);
+        call_trace.extend_switches(&internal.switches[internal_done..]);
         TransportCall::with_trace(call.result, attempts, call_trace)
     }
 
@@ -4332,6 +4347,232 @@ pub(crate) mod tests {
         );
         assert_eq!(trace.switches.len(), 1, "the summary's switch is carried");
         assert_eq!(trace.switches[0].to_model, "fallback-model");
+    }
+
+    /// A provider fake whose internal summary call and whose serving call
+    /// each fail over to another route.
+    struct TwoSwitchTransport {
+        /// How many summary calls the fake has served.
+        summaries: Cell<usize>,
+    }
+
+    impl Transport for TwoSwitchTransport {
+        fn has_fallback_routes(&self) -> bool {
+            true
+        }
+
+        fn send_conversation(&self, _messages: &[Message]) -> Result<AssistantReply> {
+            Ok(AssistantReply::new("done"))
+        }
+
+        fn send_conversation_with_attempts(
+            &self,
+            _messages: &[Message],
+        ) -> TransportCall<AssistantReply> {
+            TransportCall::new(Ok(AssistantReply::new("done")), 1)
+        }
+
+        fn estimate_input_bytes(
+            &self,
+            messages: &[Message],
+            system_prompt: Option<&str>,
+            streaming: bool,
+        ) -> Result<usize> {
+            Ok(BudgetTransport::input_bytes(
+                messages,
+                system_prompt,
+                streaming,
+                true,
+                32_000,
+            ))
+        }
+
+        fn send_conversation_with_switches(
+            &self,
+            _messages: &[Message],
+            _prompt: crate::transport::CallPrompt<'_>,
+            _on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+            on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
+        ) -> TransportCall<AssistantReply> {
+            let switch = crate::transport::routes::RouteSwitch {
+                from_model: "primary-model".to_string(),
+                to_model: "serving-fallback".to_string(),
+                reason: crate::transport::routes::RouteSwitchReason::EmptyPool,
+                cooldown_until_ms: None,
+            };
+            if let Err(error) = on_switch(&switch) {
+                return TransportCall::new(Err(error), 1);
+            }
+            let mut trace = CallTrace::default();
+            trace.switches.push(switch);
+            trace.serving_model = Some("serving-fallback".to_string());
+            TransportCall::with_trace(Ok(AssistantReply::new("done")), 1, trace)
+        }
+
+        fn send_context_summary_with_switches(
+            &self,
+            _messages: &[Message],
+            _system_prompt: Option<&str>,
+            _max_output_tokens: u32,
+            on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
+        ) -> TransportCall<AssistantReply> {
+            // Only the first summary call fails over: the route that served
+            // it keeps serving the later ones.
+            let first = self.summaries.get() == 0;
+            self.summaries.set(self.summaries.get() + 1);
+            let mut trace = CallTrace::default();
+            if first {
+                let switch = crate::transport::routes::RouteSwitch {
+                    from_model: "primary-model".to_string(),
+                    to_model: "summary-fallback".to_string(),
+                    reason: crate::transport::routes::RouteSwitchReason::EmptyPool,
+                    cooldown_until_ms: None,
+                };
+                if let Err(error) = on_switch(&switch) {
+                    return TransportCall::new(Err(error), 1);
+                }
+                trace.switches.push(switch);
+            }
+            TransportCall::with_trace(Ok(AssistantReply::new("summary")), 1, trace)
+        }
+    }
+
+    #[test]
+    fn a_summary_and_serving_switch_keep_their_occurrence_order() {
+        let tool_loop = ToolLoop::new(
+            TwoSwitchTransport {
+                summaries: Cell::new(0),
+            },
+            ToolRegistry::new(),
+            None,
+        )
+        .with_context_budget(Some(context_budget(1_200, 200, 400)));
+        let history = vec![
+            Message::user("old context ".repeat(300)),
+            Message::assistant("old answer"),
+            Message::user("current turn"),
+        ];
+        let mut observed: Vec<String> = Vec::new();
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-switch-order", 1),
+            &mut |event| {
+                if let ToolEvent::RouteSwitch {
+                    from_model,
+                    to_model,
+                    ..
+                } = event
+                {
+                    observed.push(format!("{from_model}->{to_model}"));
+                }
+            },
+            &mut |_| {},
+        );
+
+        assert!(call.result.is_ok());
+        let recorded: Vec<String> = call
+            .trace
+            .switches
+            .iter()
+            .map(|switch| format!("{}->{}", switch.from_model, switch.to_model))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "primary-model->summary-fallback".to_string(),
+                "primary-model->serving-fallback".to_string(),
+            ],
+            "the trace keeps the switches in occurrence order"
+        );
+        assert_eq!(observed, recorded, "the observer sees the same order");
+    }
+
+    /// A provider fake whose call fails over to a fallback route and is then
+    /// rejected for its context size.
+    struct RejectedFallbackTransport;
+
+    impl Transport for RejectedFallbackTransport {
+        fn has_fallback_routes(&self) -> bool {
+            true
+        }
+
+        fn send_conversation(&self, _messages: &[Message]) -> Result<AssistantReply> {
+            Err(crate::error::LegError::Api {
+                status: 400,
+                error_type: Some("invalid_request_error".to_string()),
+                message: "maximum context length exceeded".to_string(),
+            })
+        }
+
+        fn send_conversation_with_attempts(
+            &self,
+            _messages: &[Message],
+        ) -> TransportCall<AssistantReply> {
+            TransportCall::new(self.send_conversation(_messages), 1)
+        }
+
+        fn send_conversation_with_switches(
+            &self,
+            _messages: &[Message],
+            _prompt: crate::transport::CallPrompt<'_>,
+            _on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+            on_switch: &mut dyn FnMut(&crate::transport::routes::RouteSwitch) -> Result<()>,
+        ) -> TransportCall<AssistantReply> {
+            let switch = crate::transport::routes::RouteSwitch {
+                from_model: "primary-model".to_string(),
+                to_model: "fallback-model".to_string(),
+                reason: crate::transport::routes::RouteSwitchReason::EmptyPool,
+                cooldown_until_ms: None,
+            };
+            if let Err(error) = on_switch(&switch) {
+                return TransportCall::new(Err(error), 1);
+            }
+            let mut trace = CallTrace::default();
+            trace.switches.push(switch);
+            trace.last_attempted_model = Some("fallback-model".to_string());
+            TransportCall::with_trace(
+                Err(crate::error::LegError::Api {
+                    status: 400,
+                    error_type: Some("invalid_request_error".to_string()),
+                    message: "maximum context length exceeded".to_string(),
+                }),
+                1,
+                trace,
+            )
+        }
+    }
+
+    #[test]
+    fn a_context_rejection_keeps_the_route_that_served_the_turn() {
+        let tool_loop = ToolLoop::new(RejectedFallbackTransport, ToolRegistry::new(), None)
+            .with_context_budget(Some(context_budget(10_000, 1_000, 2_000)));
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &[Message::user("current turn")],
+            None,
+            ContextTurn::new("sess-rejected-fallback", 0),
+            &mut |_| {},
+            &mut |_| {},
+        );
+
+        assert_eq!(call.result.unwrap_err().kind(), "context_window");
+        assert_eq!(
+            call.trace.last_attempted_model.as_deref(),
+            Some("fallback-model"),
+            "the rejected call's route is kept"
+        );
+        assert_eq!(
+            call.trace.switches.len(),
+            1,
+            "the rejected call's switch is kept"
+        );
+        assert_eq!(
+            call.trace.request_model("primary-model"),
+            "fallback-model",
+            "the request names the route that served the turn"
+        );
     }
 
     #[test]

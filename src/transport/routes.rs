@@ -110,6 +110,24 @@ impl CallTrace {
         self.switches.extend(other.switches.iter().cloned());
     }
 
+    /// Appends route switches to this trace.
+    pub(crate) fn extend_switches(&mut self, extra: &[RouteSwitch]) {
+        self.switches.extend(extra.iter().cloned());
+    }
+
+    /// Puts `prefix` in front of this trace's own switches.
+    ///
+    /// The switches of an internal call precede the switches of the serving
+    /// call that follows it, so the trace keeps them in occurrence order.
+    pub(crate) fn prepend_switches(&mut self, prefix: &[RouteSwitch]) {
+        if prefix.is_empty() {
+            return;
+        }
+        let mut switches = prefix.to_vec();
+        switches.append(&mut self.switches);
+        self.switches = switches;
+    }
+
     /// The model a turn's request record names.
     pub(crate) fn request_model(&self, primary_model: &str) -> String {
         self.serving_model
