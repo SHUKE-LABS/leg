@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::config::{Credential, LegConfig, Provider};
 use crate::error::{LegError, Result};
@@ -86,6 +87,14 @@ impl<H: HttpClient> ClaudeClient<H> {
         format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'))
     }
 
+    /// The route at `index`, when the transport has one.
+    fn route_at(&self, index: usize) -> Result<&routes::Route> {
+        self.routes
+            .routes()
+            .get(index)
+            .ok_or_else(|| crate::error::LegError::Config(format!("unknown route index {index}")))
+    }
+
     /// Builds the request for one route, with that route's model, credential,
     /// and thinking.
     fn prepare_request(
@@ -146,6 +155,193 @@ impl<H: HttpClient> ClaudeClient<H> {
         })
     }
 
+    /// Builds the wire request of one route for one planned request.
+    fn build_route_request(
+        &self,
+        route: &routes::Route,
+        request: &routes::RouteRequest,
+        max_tokens: u32,
+    ) -> Result<routes::RouteCall> {
+        match request {
+            routes::RouteRequest::Serving {
+                messages,
+                system_prompt,
+                streaming,
+            } => {
+                let prompt = match system_prompt {
+                    crate::transport::ServingPrompt::Configured => {
+                        self.config.system_prompt.as_deref()
+                    }
+                    crate::transport::ServingPrompt::Explicit(prompt) => prompt.as_deref(),
+                };
+                Ok(routes::RouteCall {
+                    prepared: self
+                        .prepare_request(route, messages, prompt, max_tokens, *streaming)?,
+                    streaming: *streaming,
+                    max_tokens,
+                    has_images: has_image_input(messages),
+                })
+            }
+            routes::RouteRequest::Summary {
+                messages,
+                system_prompt,
+                max_output_tokens,
+            } => {
+                // A route only accepts the thinking blocks its own model wrote.
+                let filtered = messages_for_model(messages, &route.model);
+                let body = build_request_body_with_stream_and_thinking(
+                    &route.model,
+                    *max_output_tokens,
+                    &filtered,
+                    system_prompt.as_deref(),
+                    &[],
+                    Some(&route.thinking),
+                    false,
+                )?;
+                let (auth_name, auth_value) = auth_header(&route.credential);
+                Ok(routes::RouteCall {
+                    prepared: PreparedRequest {
+                        url: self.endpoint(),
+                        headers: vec![
+                            (auth_name.to_string(), auth_value),
+                            (
+                                "anthropic-version".to_string(),
+                                ANTHROPIC_VERSION.to_string(),
+                            ),
+                            ("content-type".to_string(), "application/json".to_string()),
+                        ],
+                        body,
+                    },
+                    streaming: false,
+                    max_tokens: *max_output_tokens,
+                    has_images: has_image_input(messages),
+                })
+            }
+        }
+    }
+
+    /// Sends one prepared route request and maps its response onto a reply.
+    fn send_route_request(
+        &self,
+        route: &routes::Route,
+        call: &routes::RouteCall,
+        stop_on_empty_pool: bool,
+        on_stream_event: &mut Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+    ) -> RouteAttempt<AssistantReply> {
+        let headers: Vec<(&str, &str)> = call
+            .prepared
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        if !call.streaming {
+            let http_call = self.http.post_json_with_attempts_and_options(
+                &call.prepared.url,
+                &headers,
+                &call.prepared.body,
+                HttpCallOptions { stop_on_empty_pool },
+            );
+            let attempts = http_call.attempts;
+            return match http_call.result {
+                Ok(response) => {
+                    let result = Self::parse_route_response(
+                        route,
+                        &response,
+                        call.max_tokens,
+                        call.has_images,
+                    );
+                    let failure = routes::classify_route_failure(
+                        &result,
+                        response.status,
+                        &response.body,
+                        response.retry_after.clone(),
+                    );
+                    RouteAttempt {
+                        result,
+                        attempts,
+                        failure,
+                        content_started: false,
+                    }
+                }
+                Err(error) => RouteAttempt {
+                    result: Err(error),
+                    attempts,
+                    failure: None,
+                    content_started: false,
+                },
+            };
+        }
+
+        let mut decoder = SseDecoder::default();
+        let mut assembler = StreamAssembler {
+            max_tokens: call.max_tokens,
+            ..StreamAssembler::default()
+        };
+        let content_started = std::cell::Cell::new(false);
+        let http_call = {
+            let mut accept_event = |event: SseEvent| {
+                if matches!(
+                    event.name.as_str(),
+                    "content_block_start" | "content_block_delta"
+                ) {
+                    content_started.set(true);
+                }
+                match on_stream_event.as_mut() {
+                    Some(on_event) => assembler.accept(event, &mut **on_event),
+                    None => assembler.accept(event, &mut |_| Ok(())),
+                }
+            };
+            self.http.post_json_streaming_and_options(
+                &call.prepared.url,
+                &headers,
+                &call.prepared.body,
+                HttpCallOptions { stop_on_empty_pool },
+                &mut |chunk| decoder.push(chunk, &mut accept_event),
+            )
+        };
+        let attempts = http_call.attempts;
+        match http_call.result {
+            Err(error) => RouteAttempt {
+                result: Err(error),
+                attempts,
+                failure: None,
+                content_started: content_started.get(),
+            },
+            Ok(response) if (200..300).contains(&response.status) => {
+                let result = {
+                    let mut accept_event = |event| match on_stream_event.as_mut() {
+                        Some(on_event) => assembler.accept(event, &mut **on_event),
+                        None => assembler.accept(event, &mut |_| Ok(())),
+                    };
+                    decoder.finish(&mut accept_event)
+                };
+                let result = result.and_then(|()| assembler.finish());
+                RouteAttempt {
+                    result,
+                    attempts,
+                    failure: None,
+                    content_started: content_started.get(),
+                }
+            }
+            Ok(response) => {
+                let result =
+                    Self::parse_route_response(route, &response, call.max_tokens, call.has_images);
+                let failure = routes::classify_route_failure(
+                    &result,
+                    response.status,
+                    &response.body,
+                    response.retry_after.clone(),
+                );
+                RouteAttempt {
+                    result,
+                    attempts,
+                    failure,
+                    content_started: content_started.get(),
+                }
+            }
+        }
+    }
+
     /// Sends one buffered conversation, reporting the route switches of the
     /// call as they happen.
     fn send_buffered(
@@ -155,47 +351,20 @@ impl<H: HttpClient> ClaudeClient<H> {
         on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
         let max_tokens = self.config.max_tokens;
-        let has_images = has_image_input(messages);
+        let mut planner = routes::FixedRequestPlanner::new(routes::RouteRequest::Serving {
+            messages: Arc::from(messages.to_vec()),
+            system_prompt: crate::transport::ServingPrompt::Explicit(
+                system_prompt.map(str::to_string),
+            ),
+            streaming: false,
+        });
+        let mut on_stream_event = None;
         routes::call_with_routes(
             &self.routes,
-            |route| self.prepare_request(route, messages, system_prompt, max_tokens, false),
-            |route, prepared, stop_on_empty_pool| {
-                let headers: Vec<(&str, &str)> = prepared
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let call = self.http.post_json_with_attempts_and_options(
-                    &prepared.url,
-                    &headers,
-                    &prepared.body,
-                    HttpCallOptions { stop_on_empty_pool },
-                );
-                let attempts = call.attempts;
-                match call.result {
-                    Ok(response) => {
-                        let result =
-                            Self::parse_route_response(route, &response, max_tokens, has_images);
-                        let failure = routes::classify_route_failure(
-                            &result,
-                            response.status,
-                            &response.body,
-                            response.retry_after.clone(),
-                        );
-                        RouteAttempt {
-                            result,
-                            attempts,
-                            failure,
-                            content_started: false,
-                        }
-                    }
-                    Err(error) => RouteAttempt {
-                        result: Err(error),
-                        attempts,
-                        failure: None,
-                        content_started: false,
-                    },
-                }
+            &mut planner,
+            |route, request| self.build_route_request(route, request, max_tokens),
+            |route, call, stop_on_empty_pool| {
+                self.send_route_request(route, call, stop_on_empty_pool, &mut on_stream_event)
             },
             on_switch,
         )
@@ -211,78 +380,20 @@ impl<H: HttpClient> ClaudeClient<H> {
         on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
         let max_tokens = self.config.max_tokens;
-        let has_images = has_image_input(messages);
+        let mut planner = routes::FixedRequestPlanner::new(routes::RouteRequest::Serving {
+            messages: Arc::from(messages.to_vec()),
+            system_prompt: crate::transport::ServingPrompt::Explicit(
+                system_prompt.map(str::to_string),
+            ),
+            streaming: true,
+        });
+        let mut on_stream_event = Some(on_event);
         routes::call_with_routes(
             &self.routes,
-            |route| self.prepare_request(route, messages, system_prompt, max_tokens, true),
-            |route, prepared, stop_on_empty_pool| {
-                let headers: Vec<(&str, &str)> = prepared
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let mut decoder = SseDecoder::default();
-                let mut assembler = StreamAssembler {
-                    max_tokens,
-                    ..StreamAssembler::default()
-                };
-                let content_started = std::cell::Cell::new(false);
-                let call = {
-                    let mut accept_event = |event: SseEvent| {
-                        if matches!(
-                            event.name.as_str(),
-                            "content_block_start" | "content_block_delta"
-                        ) {
-                            content_started.set(true);
-                        }
-                        assembler.accept(event, on_event)
-                    };
-                    self.http.post_json_streaming_and_options(
-                        &prepared.url,
-                        &headers,
-                        &prepared.body,
-                        HttpCallOptions { stop_on_empty_pool },
-                        &mut |chunk| decoder.push(chunk, &mut accept_event),
-                    )
-                };
-                let attempts = call.attempts;
-                match call.result {
-                    Err(error) => RouteAttempt {
-                        result: Err(error),
-                        attempts,
-                        failure: None,
-                        content_started: content_started.get(),
-                    },
-                    Ok(response) if (200..300).contains(&response.status) => {
-                        let result = {
-                            let mut accept_event = |event| assembler.accept(event, on_event);
-                            decoder.finish(&mut accept_event)
-                        };
-                        let result = result.and_then(|()| assembler.finish());
-                        RouteAttempt {
-                            result,
-                            attempts,
-                            failure: None,
-                            content_started: content_started.get(),
-                        }
-                    }
-                    Ok(response) => {
-                        let result =
-                            Self::parse_route_response(route, &response, max_tokens, has_images);
-                        let failure = routes::classify_route_failure(
-                            &result,
-                            response.status,
-                            &response.body,
-                            response.retry_after.clone(),
-                        );
-                        RouteAttempt {
-                            result,
-                            attempts,
-                            failure,
-                            content_started: content_started.get(),
-                        }
-                    }
-                }
+            &mut planner,
+            |route, request| self.build_route_request(route, request, max_tokens),
+            |route, call, stop_on_empty_pool| {
+                self.send_route_request(route, call, stop_on_empty_pool, &mut on_stream_event)
             },
             on_switch,
         )
@@ -297,75 +408,18 @@ impl<H: HttpClient> ClaudeClient<H> {
         max_output_tokens: u32,
         on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
-        let has_images = has_image_input(messages);
+        let mut planner = routes::FixedRequestPlanner::new(routes::RouteRequest::Summary {
+            messages: Arc::from(messages.to_vec()),
+            system_prompt: system_prompt.map(str::to_string),
+            max_output_tokens,
+        });
+        let mut on_stream_event = None;
         routes::call_with_routes(
             &self.routes,
-            |route| {
-                let filtered = messages_for_model(messages, &route.model);
-                let body = build_request_body_with_stream_and_thinking(
-                    &route.model,
-                    max_output_tokens,
-                    &filtered,
-                    system_prompt,
-                    &[],
-                    Some(&route.thinking),
-                    false,
-                )?;
-                let (auth_name, auth_value) = auth_header(&route.credential);
-                Ok(PreparedRequest {
-                    url: self.endpoint(),
-                    headers: vec![
-                        (auth_name.to_string(), auth_value),
-                        (
-                            "anthropic-version".to_string(),
-                            ANTHROPIC_VERSION.to_string(),
-                        ),
-                        ("content-type".to_string(), "application/json".to_string()),
-                    ],
-                    body,
-                })
-            },
-            |route, prepared, stop_on_empty_pool| {
-                let headers: Vec<(&str, &str)> = prepared
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let call = self.http.post_json_with_attempts_and_options(
-                    &prepared.url,
-                    &headers,
-                    &prepared.body,
-                    HttpCallOptions { stop_on_empty_pool },
-                );
-                let attempts = call.attempts;
-                match call.result {
-                    Ok(response) => {
-                        let result = Self::parse_route_response(
-                            route,
-                            &response,
-                            max_output_tokens,
-                            has_images,
-                        );
-                        let failure = routes::classify_route_failure(
-                            &result,
-                            response.status,
-                            &response.body,
-                            response.retry_after.clone(),
-                        );
-                        RouteAttempt {
-                            result,
-                            attempts,
-                            failure,
-                            content_started: false,
-                        }
-                    }
-                    Err(error) => RouteAttempt {
-                        result: Err(error),
-                        attempts,
-                        failure: None,
-                        content_started: false,
-                    },
-                }
+            &mut planner,
+            |route, request| self.build_route_request(route, request, self.config.max_tokens),
+            |route, call, stop_on_empty_pool| {
+                self.send_route_request(route, call, stop_on_empty_pool, &mut on_stream_event)
             },
             on_switch,
         )
@@ -481,6 +535,64 @@ impl<H: HttpClient> Transport for ClaudeClient<H> {
             largest = largest.max(body.len());
         }
         Ok(largest)
+    }
+
+    fn estimate_route_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        streaming: bool,
+    ) -> Result<usize> {
+        let route = self.route_at(index)?;
+        let body = self.prepare_request(
+            route,
+            messages,
+            system_prompt,
+            self.config.max_tokens,
+            streaming,
+        )?;
+        Ok(body.body.len())
+    }
+
+    fn estimate_route_summary_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+    ) -> Result<usize> {
+        let route = self.route_at(index)?;
+        let filtered = messages_for_model(messages, &route.model);
+        let body = build_request_body_with_stream_and_thinking(
+            &route.model,
+            max_output_tokens,
+            &filtered,
+            system_prompt,
+            &[],
+            Some(&route.thinking),
+            false,
+        )?;
+        Ok(body.len())
+    }
+
+    fn send_transaction(
+        &self,
+        planner: &mut dyn routes::RoutePlanner,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let max_tokens = self.config.max_tokens;
+        let mut on_stream_event = on_stream_event;
+        routes::call_with_routes(
+            &self.routes,
+            planner,
+            |route, request| self.build_route_request(route, request, max_tokens),
+            |route, call, stop_on_empty_pool| {
+                self.send_route_request(route, call, stop_on_empty_pool, &mut on_stream_event)
+            },
+            on_switch,
+        )
     }
 
     fn send_context_summary(
@@ -1184,7 +1296,7 @@ mod tests {
     use crate::message::{MessageEnvelope, MessageKind};
     use crate::model::{Prompt, Role};
     use crate::participant::{LocalParticipant, Participant};
-    use crate::tools::ToolLoop;
+    use crate::tools::{ContextTurn, ToolLoop, ToolRegistry};
     use crate::transport::{RetryPolicy, RetryingHttpClient};
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
@@ -1321,6 +1433,7 @@ mod tests {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: crate::thinking::ThinkingConfig::disabled(),
             context_budget: None,
+            context_policy: None,
             fallback_routes: Vec::new(),
             max_retries: crate::config::DEFAULT_MAX_RETRIES,
             retry_base_delay: Duration::from_millis(crate::config::DEFAULT_RETRY_BASE_DELAY_MS),
@@ -3032,6 +3145,377 @@ mod tests {
         assert_eq!(
             third.trace.switches[0].reason,
             routes::RouteSwitchReason::CooldownExpired
+        );
+    }
+
+    /// A configuration whose primary route and fallback route carry their own
+    /// windows.
+    fn config_with_route_windows(primary_window: u64, fallback_window: u64) -> LegConfig {
+        let mut config = config_with("https://api.anthropic.com", "primary-model");
+        config.context_budget = Some(crate::config::ContextBudget {
+            window_tokens: primary_window,
+            reserve_tokens: 32_000,
+            keep_recent_tokens: 8_192,
+        });
+        config.context_policy = Some(crate::config::ContextPolicy {
+            window_tokens: primary_window,
+            reserve_tokens: 32_000,
+            keep_recent_tokens: None,
+        });
+        config.fallback_routes = vec![crate::config::FallbackRoute {
+            credential: Credential::ApiKey("fallback-key".to_string()),
+            model: "fallback-model".to_string(),
+            context_window_tokens: fallback_window,
+            thinking: crate::thinking::ThinkingConfig::disabled(),
+        }];
+        config
+    }
+
+    /// A history of roughly 400k tokens.
+    fn large_history() -> Vec<Message> {
+        vec![
+            Message::user(format!("OLDHISTORY {}", "history ".repeat(120_000))),
+            Message::assistant("old answer"),
+            Message::user("current turn"),
+        ]
+    }
+
+    /// The summary request of a compaction, in the recorded bodies.
+    fn is_summary_request(body: &str) -> bool {
+        body.contains("context-compaction writer")
+    }
+
+    #[test]
+    fn the_primary_window_serves_a_large_history_without_compaction() {
+        let http = RecordingHttp::new(vec![(200, SUCCESS_BODY.to_string(), None)]);
+        let requests = http.requests.clone();
+        let client = ClaudeClient::with_http(config_with_route_windows(1_000_000, 256_000), http);
+        let tool_loop = ToolLoop::new(client, ToolRegistry::new(), None);
+        let mut compactions = 0;
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &large_history(),
+            None,
+            ContextTurn::new("sess-large-history", 0),
+            &mut |_| {},
+            &mut |_| compactions += 1,
+        );
+
+        assert!(call.result.is_ok(), "the primary serves the turn");
+        assert_eq!(compactions, 0, "the primary's window carries the history");
+        assert_eq!(requests.borrow().len(), 1, "the primary served the request");
+        assert_eq!(
+            recorded_header(&requests, 0, "x-api-key").as_deref(),
+            Some("secret-key"),
+            "the primary route served the request"
+        );
+        assert!(
+            recorded_body(&requests, 0).contains("OLDHISTORY"),
+            "the primary served the whole history"
+        );
+    }
+
+    #[test]
+    fn the_fallback_compacts_to_its_own_window_before_its_first_request() {
+        let http = RecordingHttp::new(vec![
+            (503, EMPTY_POOL_BODY.to_string(), Some("30".to_string())),
+            (200, SUCCESS_BODY.to_string(), None),
+            (200, SUCCESS_BODY.to_string(), None),
+            (200, SUCCESS_BODY.to_string(), None),
+        ]);
+        let requests = http.requests.clone();
+        let client = ClaudeClient::with_http(config_with_route_windows(1_000_000, 256_000), http);
+        let tool_loop = ToolLoop::new(client, ToolRegistry::new(), None);
+        let mut compactions = 0;
+        let mut switches: Vec<(String, String)> = Vec::new();
+        let mut requests_at_switch = 0;
+
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &large_history(),
+            None,
+            ContextTurn::new("sess-fallback-compaction", 0),
+            &mut |event| {
+                if let crate::tools::ToolEvent::RouteSwitch {
+                    from_model,
+                    to_model,
+                    ..
+                } = event
+                {
+                    switches.push((from_model.to_string(), to_model.to_string()));
+                    requests_at_switch = requests.borrow().len();
+                }
+            },
+            &mut |_| compactions += 1,
+        );
+
+        assert!(call.result.is_ok(), "the fallback serves the turn");
+        assert_eq!(
+            switches,
+            vec![("primary-model".to_string(), "fallback-model".to_string())],
+            "the fallback replaced the primary exactly once"
+        );
+        assert_eq!(
+            requests_at_switch, 1,
+            "the switch precedes the fallback's first request"
+        );
+        assert_eq!(compactions, 1, "the history is compacted once");
+        let recorded = requests.borrow();
+        assert_eq!(
+            recorded.len(),
+            4,
+            "the primary failed once, the fallback summarized and served"
+        );
+        for index in 1..recorded.len() {
+            assert_eq!(
+                recorded_header(&requests, index, "x-api-key").as_deref(),
+                Some("fallback-key"),
+                "request {index} runs on the fallback route"
+            );
+            assert!(
+                recorded_body(&requests, index).contains("fallback-model"),
+                "request {index} names the fallback model"
+            );
+        }
+        assert!(
+            is_summary_request(&recorded_body(&requests, 1)),
+            "the fallback carries the internal summary"
+        );
+        assert!(
+            is_summary_request(&recorded_body(&requests, 2)),
+            "the fallback carries the rest of the summary"
+        );
+        let serving = recorded_body(&requests, recorded.len() - 1);
+        assert!(
+            !is_summary_request(&serving),
+            "the last request serves the turn"
+        );
+        assert!(
+            !serving.contains("OLDHISTORY"),
+            "the fallback served the compacted history"
+        );
+    }
+
+    #[test]
+    fn a_route_that_cannot_carry_the_turn_is_skipped_without_a_request() {
+        let http = RecordingHttp::new(vec![(
+            503,
+            EMPTY_POOL_BODY.to_string(),
+            Some("30".to_string()),
+        )]);
+        let requests = http.requests.clone();
+        // The fallback's usable budget cannot carry the active turn.
+        let client = ClaudeClient::with_http(config_with_route_windows(1_000_000, 40_000), http);
+        let tool_loop = ToolLoop::new(client, ToolRegistry::new(), None);
+        let mut switches = 0;
+
+        let history = vec![
+            Message::user("old answer"),
+            Message::user("current turn ".repeat(10_000)),
+        ];
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-unfit-fallback", 0),
+            &mut |event| {
+                if let crate::tools::ToolEvent::RouteSwitch { .. } = event {
+                    switches += 1;
+                }
+            },
+            &mut |_| {},
+        );
+
+        let error = call.result.expect_err("no route can carry the turn");
+        // The primary was asked and failed with a provider error, so the
+        // provider error is the turn's real failure: the context error names
+        // the routes that could not fit only when every candidate was
+        // context-unfit.
+        assert_eq!(error.kind(), "server");
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "the skipped route received no request"
+        );
+        assert_eq!(switches, 0, "the skipped route reported no switch");
+    }
+
+    #[test]
+    fn a_provider_failure_after_an_unfit_route_keeps_the_provider_error() {
+        let http = RecordingHttp::new(vec![(
+            503,
+            EMPTY_POOL_BODY.to_string(),
+            Some("30".to_string()),
+        )]);
+        let requests = http.requests.clone();
+        // The primary's window cannot carry the active turn; the fallback is
+        // asked and fails with a provider error.
+        let client = ClaudeClient::with_http(config_with_route_windows(40_000, 1_000_000), http);
+        let tool_loop = ToolLoop::new(client, ToolRegistry::new(), None);
+        let mut switches: Vec<(String, String, routes::RouteSwitchReason)> = Vec::new();
+        let mut requests_at_switch = 0;
+
+        // About 43k tokens: the primary's usable budget is 8k, the
+        // fallback's is 968k.
+        let history = vec![
+            Message::user("old answer"),
+            Message::user("current turn ".repeat(10_000)),
+        ];
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-mixed-routes", 0),
+            &mut |event| {
+                if let crate::tools::ToolEvent::RouteSwitch {
+                    from_model,
+                    to_model,
+                    reason,
+                    ..
+                } = event
+                {
+                    switches.push((from_model.to_string(), to_model.to_string(), reason));
+                    requests_at_switch = requests.borrow().len();
+                }
+            },
+            &mut |_| {},
+        );
+
+        let error = call.result.expect_err("the fallback failed");
+        assert_eq!(
+            error.kind(),
+            "server",
+            "the provider error survives the skipped route: {error}"
+        );
+        assert_eq!(requests.borrow().len(), 1, "only the fallback was asked");
+        assert_eq!(
+            switches,
+            vec![(
+                "primary-model".to_string(),
+                "fallback-model".to_string(),
+                routes::RouteSwitchReason::ContextUnfit
+            )],
+            "the skipped primary is named by the one switch"
+        );
+        assert_eq!(
+            requests_at_switch, 0,
+            "the switch precedes the fallback's first request"
+        );
+        assert_eq!(
+            recorded_header(&requests, 0, "x-api-key").as_deref(),
+            Some("fallback-key"),
+            "the fallback served the turn"
+        );
+    }
+
+    #[test]
+    fn a_primary_that_cannot_carry_the_turn_is_skipped_for_the_fallback() {
+        let http = RecordingHttp::new(vec![(200, SUCCESS_BODY.to_string(), None)]);
+        let requests = http.requests.clone();
+        // The primary's window cannot carry the active turn; the fallback's
+        // larger window can.
+        let client = ClaudeClient::with_http(config_with_route_windows(200_000, 1_000_000), http);
+        let tool_loop = ToolLoop::new(client, ToolRegistry::new(), None);
+        let mut switches: Vec<(String, String, routes::RouteSwitchReason)> = Vec::new();
+        let mut requests_at_switch = 0;
+
+        // About 240k tokens: the primary's usable budget is 168k, the
+        // fallback's is 968k.
+        let history = vec![
+            Message::user("old answer"),
+            Message::user("current turn ".repeat(60_000)),
+        ];
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-unfit-primary", 0),
+            &mut |event| {
+                if let crate::tools::ToolEvent::RouteSwitch {
+                    from_model,
+                    to_model,
+                    reason,
+                    ..
+                } = event
+                {
+                    switches.push((from_model.to_string(), to_model.to_string(), reason));
+                    requests_at_switch = requests.borrow().len();
+                }
+            },
+            &mut |_| {},
+        );
+
+        assert!(call.result.is_ok(), "the fallback serves the turn");
+        assert_eq!(
+            switches,
+            vec![(
+                "primary-model".to_string(),
+                "fallback-model".to_string(),
+                routes::RouteSwitchReason::ContextUnfit
+            )],
+            "the skipped primary is named by the one switch"
+        );
+        assert_eq!(
+            requests_at_switch, 0,
+            "the switch precedes the fallback's first request"
+        );
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "the skipped primary received no request"
+        );
+        assert_eq!(
+            recorded_header(&requests, 0, "x-api-key").as_deref(),
+            Some("fallback-key"),
+            "the fallback served the turn"
+        );
+    }
+
+    #[test]
+    fn the_return_to_the_primary_keeps_the_compacted_history() {
+        let clock = routes::ManualClock::new(0);
+        let http = RecordingHttp::new(vec![
+            (503, EMPTY_POOL_BODY.to_string(), Some("30".to_string())),
+            (200, SUCCESS_BODY.to_string(), None),
+            (200, SUCCESS_BODY.to_string(), None),
+            (200, SUCCESS_BODY.to_string(), None),
+            (200, SUCCESS_BODY.to_string(), None),
+        ]);
+        let requests = http.requests.clone();
+        let client = ClaudeClient::with_http(config_with_route_windows(1_000_000, 256_000), http)
+            .with_clock(clock.clock());
+        let tool_loop = ToolLoop::new(client, ToolRegistry::new(), None);
+        let mut compactions = 0;
+        let history = large_history();
+
+        let first = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-cooldown-return", 0),
+            &mut |_| {},
+            &mut |_| compactions += 1,
+        );
+        assert!(first.result.is_ok(), "the fallback serves the first turn");
+        assert_eq!(compactions, 1, "the fallback compacted the history");
+
+        // Once the primary's cooldown passes, the primary serves again.
+        clock.advance(Duration::from_secs(60));
+        let second = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            &history,
+            None,
+            ContextTurn::new("sess-cooldown-return", 1),
+            &mut |_| {},
+            &mut |_| compactions += 1,
+        );
+
+        assert!(second.result.is_ok(), "the primary serves the second turn");
+        assert_eq!(compactions, 1, "the primary did not compact again");
+        let recorded = requests.borrow();
+        let last = recorded.len() - 1;
+        assert_eq!(
+            recorded_header(&requests, last, "x-api-key").as_deref(),
+            Some("secret-key"),
+            "the primary served the second turn"
+        );
+        assert!(
+            !recorded_body(&requests, last).contains("OLDHISTORY"),
+            "the compacted history is not restored on the larger route"
         );
     }
 }

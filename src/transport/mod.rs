@@ -129,6 +129,15 @@ pub enum CallPrompt<'a> {
     Explicit(Option<&'a str>),
 }
 
+/// The system prompt one serving request uses.
+#[derive(Debug, Clone)]
+pub enum ServingPrompt {
+    /// The transport's own configured system prompt.
+    Configured,
+    /// An explicit system prompt; `None` sends no system prompt at all.
+    Explicit(Option<String>),
+}
+
 /// Sends a conversation and returns a single assembled reply.
 ///
 /// Synchronous and single-call, with no tool execution: a reply's `tool_use`
@@ -220,6 +229,157 @@ pub trait Transport {
     ) -> Result<usize> {
         let bytes = self.estimate_input_bytes(messages, system_prompt, false)?;
         Ok(bytes.saturating_add(max_output_tokens.to_string().len()))
+    }
+
+    /// The exact serialized request size of one route.
+    ///
+    /// A transport with routes answers with that route's own wire body, so
+    /// the budget of the route that serves the next request decides what
+    /// fits. The default keeps the transport-neutral estimate.
+    fn estimate_route_input_bytes(
+        &self,
+        _index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        streaming: bool,
+    ) -> Result<usize> {
+        self.estimate_input_bytes(messages, system_prompt, streaming)
+    }
+
+    /// The exact serialized size of one route's internal summary request.
+    fn estimate_route_summary_input_bytes(
+        &self,
+        _index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+    ) -> Result<usize> {
+        self.estimate_summary_input_bytes(messages, system_prompt, max_output_tokens)
+    }
+
+    /// Runs one provider call as a route transaction.
+    ///
+    /// The transport offers every candidate route to `planner`, sends the
+    /// planner's requests on the one route that serves the call — the
+    /// internal summary and the serving request alike — and commits or
+    /// discards the staged context around it. A transport without routes
+    /// answers the planner once, with an unmanaged candidate.
+    fn send_transaction(
+        &self,
+        planner: &mut dyn routes::RoutePlanner,
+        mut on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        let candidate = routes::Candidate {
+            index: 0,
+            model: "",
+            context: routes::RouteContext::Unmanaged,
+        };
+        let decision = match planner.decide(&candidate) {
+            Ok(decision) => decision,
+            Err(error) => {
+                planner.discard();
+                return TransportCall::with_trace(Err(error), 0, routes::CallTrace::default());
+            }
+        };
+        let (mut request, mut is_summary) = match decision {
+            routes::Decision::ContextUnfit { reason } => {
+                planner.discard();
+                let error = crate::error::LegError::ContextWindow(format!(
+                    "the request does not fit the configured context window: {reason}"
+                ));
+                return TransportCall::with_trace(Err(error), 0, routes::CallTrace::default());
+            }
+            routes::Decision::Serve(request) => (request, false),
+            routes::Decision::Summarize(request) => (request, true),
+        };
+        let mut attempts = 0_u64;
+        let mut trace = routes::CallTrace::default();
+        let mut committed = false;
+        loop {
+            if !is_summary && !committed {
+                planner.commit();
+                committed = true;
+            }
+            let call = match &request {
+                routes::RouteRequest::Serving {
+                    messages,
+                    system_prompt,
+                    streaming,
+                } => {
+                    let prompt = match system_prompt {
+                        ServingPrompt::Configured => CallPrompt::Configured,
+                        ServingPrompt::Explicit(prompt) => CallPrompt::Explicit(prompt.as_deref()),
+                    };
+                    let mut events = on_stream_event.as_mut();
+                    let event_sink = match (streaming, events.as_mut()) {
+                        (true, Some(on_event)) => {
+                            Some(&mut **on_event as &mut dyn FnMut(StreamEvent) -> Result<()>)
+                        }
+                        _ => None,
+                    };
+                    self.send_conversation_with_switches(messages, prompt, event_sink, on_switch)
+                }
+                routes::RouteRequest::Summary {
+                    messages,
+                    system_prompt,
+                    max_output_tokens,
+                } => self.send_context_summary_with_switches(
+                    messages,
+                    system_prompt.as_deref(),
+                    *max_output_tokens,
+                    on_switch,
+                ),
+            };
+            attempts = attempts.saturating_add(call.attempts);
+            if is_summary {
+                // The internal summary is a real call, but its model does not
+                // serve the turn: only its switches join the turn's trace.
+                trace.merge_switches(&call.trace);
+            } else {
+                trace.merge(&call.trace);
+            }
+            let value = match call.result {
+                Ok(value) => value,
+                Err(error) => {
+                    planner.discard();
+                    // A rejected internal summary is the compaction's own
+                    // failure, not the serving request's.
+                    let error = if is_summary {
+                        planner.summary_failed(error)
+                    } else {
+                        error
+                    };
+                    return TransportCall::with_trace(Err(error), attempts, trace);
+                }
+            };
+            if !is_summary {
+                return TransportCall::with_trace(Ok(value), attempts, trace);
+            }
+            let next = match planner.after_summary(&value) {
+                Ok(next) => next,
+                Err(error) => {
+                    planner.discard();
+                    return TransportCall::with_trace(Err(error), attempts, trace);
+                }
+            };
+            match next {
+                routes::Decision::Summarize(summary) => {
+                    request = summary;
+                }
+                routes::Decision::Serve(serving) => {
+                    request = serving;
+                    is_summary = false;
+                }
+                routes::Decision::ContextUnfit { reason } => {
+                    planner.discard();
+                    let error = crate::error::LegError::ContextWindow(format!(
+                        "the request does not fit the configured context window: {reason}"
+                    ));
+                    return TransportCall::with_trace(Err(error), attempts, trace);
+                }
+            }
+        }
     }
 
     /// Sends a bounded, tool-free internal context-summary request. Concrete
@@ -395,6 +555,40 @@ impl<T: Transport + ?Sized> Transport for &T {
         max_output_tokens: u32,
     ) -> Result<usize> {
         (**self).estimate_summary_input_bytes(messages, system_prompt, max_output_tokens)
+    }
+
+    fn estimate_route_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        streaming: bool,
+    ) -> Result<usize> {
+        (**self).estimate_route_input_bytes(index, messages, system_prompt, streaming)
+    }
+
+    fn estimate_route_summary_input_bytes(
+        &self,
+        index: usize,
+        messages: &[Message],
+        system_prompt: Option<&str>,
+        max_output_tokens: u32,
+    ) -> Result<usize> {
+        (**self).estimate_route_summary_input_bytes(
+            index,
+            messages,
+            system_prompt,
+            max_output_tokens,
+        )
+    }
+
+    fn send_transaction(
+        &self,
+        planner: &mut dyn routes::RoutePlanner,
+        on_stream_event: Option<&mut dyn FnMut(StreamEvent) -> Result<()>>,
+        on_switch: &mut dyn FnMut(&routes::RouteSwitch) -> Result<()>,
+    ) -> TransportCall<AssistantReply> {
+        (**self).send_transaction(planner, on_stream_event, on_switch)
     }
 
     fn send_context_summary(

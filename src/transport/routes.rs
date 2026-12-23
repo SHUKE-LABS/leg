@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Credential;
+use crate::config::{ContextBudget, Credential};
 use crate::error::LegError;
+use crate::model::Message;
 use crate::thinking::ThinkingConfig;
 
 /// The cooldown a route waits out when the gateway reported no usable
@@ -46,6 +47,8 @@ pub enum RouteSwitchReason {
     CooldownActive,
     /// A route whose cooldown had expired was selected again.
     CooldownExpired,
+    /// The previous route's own context window could not carry the request.
+    ContextUnfit,
 }
 
 /// One recorded route switch.
@@ -108,24 +111,6 @@ impl CallTrace {
     /// switches are real events but whose model does not serve the turn.
     pub(crate) fn merge_switches(&mut self, other: &CallTrace) {
         self.switches.extend(other.switches.iter().cloned());
-    }
-
-    /// Appends route switches to this trace.
-    pub(crate) fn extend_switches(&mut self, extra: &[RouteSwitch]) {
-        self.switches.extend(extra.iter().cloned());
-    }
-
-    /// Puts `prefix` in front of this trace's own switches.
-    ///
-    /// The switches of an internal call precede the switches of the serving
-    /// call that follows it, so the trace keeps them in occurrence order.
-    pub(crate) fn prepend_switches(&mut self, prefix: &[RouteSwitch]) {
-        if prefix.is_empty() {
-            return;
-        }
-        let mut switches = prefix.to_vec();
-        switches.append(&mut self.switches);
-        self.switches = switches;
     }
 
     /// The model a turn's request record names.
@@ -201,6 +186,180 @@ pub(crate) struct Route {
     pub credential: Credential,
     /// The route's resolved thinking configuration.
     pub thinking: ThinkingConfig,
+    /// The route's context policy: the budget it serves the request with.
+    pub context: RouteContext,
+}
+
+/// The context policy of one route.
+///
+/// Every route carries its own window: the primary route's is the configured
+/// `LEG_CONTEXT_WINDOW_TOKENS`, and every fallback route has the window its
+/// own configuration names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteContext {
+    /// The route has no context policy: the request it serves is not
+    /// budgeted against a window.
+    Unmanaged,
+    /// The route serves the request within this budget.
+    Managed(ContextBudget),
+    /// The route's own window cannot carry the shared context policy. The
+    /// route stays loadable and is skipped before any request.
+    Unfit {
+        /// The route's own context window, in tokens.
+        window_tokens: u64,
+    },
+}
+
+/// One route offered to a caller's route planner.
+#[derive(Debug, Clone, Copy)]
+pub struct Candidate<'a> {
+    /// The route's position in the transport's route list.
+    pub index: usize,
+    /// The model this route requests.
+    pub model: &'a str,
+    /// The route's context policy.
+    pub context: RouteContext,
+}
+
+/// One request a route serves, before the wire body is built.
+#[derive(Debug, Clone)]
+pub enum RouteRequest {
+    /// The serving request of the call.
+    Serving {
+        /// The conversation to send.
+        messages: Arc<[Message]>,
+        /// The system prompt the request uses.
+        system_prompt: crate::transport::ServingPrompt,
+        /// Whether the request is streamed.
+        streaming: bool,
+    },
+    /// The bounded, tool-free internal summary request.
+    Summary {
+        /// The conversation to summarize.
+        messages: Arc<[Message]>,
+        /// The instruction that asks for the summary.
+        system_prompt: Option<String>,
+        /// The output limit of the summary.
+        max_output_tokens: u32,
+    },
+}
+
+/// One route's prepared wire request.
+pub(crate) struct RouteCall {
+    /// The serialized request, its headers, and its URL.
+    pub prepared: PreparedRequest,
+    /// Whether the request is streamed.
+    pub streaming: bool,
+    /// The output limit the request asks for.
+    pub max_tokens: u32,
+    /// Whether the request carries an image input.
+    pub has_images: bool,
+}
+
+/// A planner that serves one fixed request on whichever route is selected.
+///
+/// The transports' plain send paths do not budget their context, so they
+/// offer the same request to every candidate route.
+pub(crate) struct FixedRequestPlanner {
+    request: RouteRequest,
+}
+
+impl FixedRequestPlanner {
+    /// Offers `request` to every candidate route.
+    pub(crate) fn new(request: RouteRequest) -> Self {
+        Self { request }
+    }
+}
+
+impl RoutePlanner for FixedRequestPlanner {
+    fn decide(&mut self, _candidate: &Candidate<'_>) -> Result<Decision, LegError> {
+        Ok(Decision::Serve(self.request.clone()))
+    }
+
+    fn after_summary(&mut self, _reply: &dyn ReplyText) -> Result<Decision, LegError> {
+        Err(LegError::Config(
+            "an internal summary needs a context planner".to_string(),
+        ))
+    }
+
+    fn commit(&mut self) {}
+
+    fn discard(&mut self) {}
+}
+
+/// What the planner decides for one candidate route.
+#[derive(Debug)]
+pub enum Decision {
+    /// The route cannot carry the context: skip it without any request.
+    ///
+    /// The reason names what did not fit, so a turn that no route can serve
+    /// reports it.
+    ContextUnfit {
+        /// Why the route cannot carry the request.
+        reason: String,
+    },
+    /// Serve this request on the route.
+    Serve(RouteRequest),
+    /// Send this summary request on the route first, then serve the
+    /// follow-up request the planner builds from its reply.
+    Summarize(RouteRequest),
+}
+
+/// The context work one candidate route needs before it can serve a call.
+///
+/// The transport owns the route transaction: it offers every candidate route
+/// to the planner, sends the planner's requests on that one route, and
+/// commits or discards the staged context around it.
+pub trait RoutePlanner {
+    /// Decides what the candidate route does, without making any request.
+    ///
+    /// A route that cannot carry the context answers
+    /// [`Decision::ContextUnfit`]: the transaction skips it without a
+    /// request, a switch, or any context side effect.
+    fn decide(&mut self, candidate: &Candidate<'_>) -> Result<Decision, LegError>;
+
+    /// Builds the next request after the summary the route returned.
+    ///
+    /// The answer is another summary request while the summary is still
+    /// being assembled, and the serving request once it is complete.
+    fn after_summary(&mut self, reply: &dyn ReplyText) -> Result<Decision, LegError>;
+
+    /// Commits the staged context: the candidate serves the call.
+    fn commit(&mut self);
+
+    /// Discards the staged context: the candidate does not serve the call.
+    fn discard(&mut self);
+
+    /// Maps the failure of an internal summary request into the error the
+    /// turn reports.
+    ///
+    /// The planner owns the compaction policy, so it decides whether a failed
+    /// summary is a context-window failure of the turn. The default reports
+    /// the provider's own error.
+    fn summary_failed(&mut self, error: LegError) -> LegError {
+        error
+    }
+}
+
+/// A provider reply whose text an internal summary consumes.
+pub trait ReplyText {
+    /// The reply's text.
+    fn summary_text(&self) -> &str;
+
+    /// The input tokens the provider reported, when it reported any.
+    fn reported_input_tokens(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl ReplyText for crate::model::AssistantReply {
+    fn summary_text(&self) -> &str {
+        &self.text
+    }
+
+    fn reported_input_tokens(&self) -> Option<u64> {
+        self.usage.input_tokens
+    }
 }
 
 /// The ordered route list plus the cooldown state shared by every provider
@@ -331,13 +490,33 @@ pub(crate) fn routes_from_config(config: &crate::config::LegConfig) -> Vec<Route
         model: config.model.clone(),
         credential: config.credential.clone(),
         thinking: config.thinking.clone(),
+        context: match config.context_budget {
+            Some(budget) => RouteContext::Managed(budget),
+            None => RouteContext::Unmanaged,
+        },
     });
     routes.extend(config.fallback_routes.iter().map(|fallback| Route {
         model: fallback.model.clone(),
         credential: fallback.credential.clone(),
         thinking: fallback.thinking.clone(),
+        context: fallback_context(config, fallback.context_window_tokens),
     }));
     routes
+}
+
+/// The context policy of one fallback route.
+///
+/// The route keeps its own window: a route whose window cannot carry the
+/// shared reserve or keep-recent allowance is context-unfit, and is skipped
+/// per call instead of failing the whole configuration.
+fn fallback_context(config: &crate::config::LegConfig, window_tokens: u64) -> RouteContext {
+    let Some(policy) = config.context_policy.as_ref() else {
+        return RouteContext::Unmanaged;
+    };
+    match crate::config::route_context_budget(policy, window_tokens) {
+        Some(budget) => RouteContext::Managed(budget),
+        None => RouteContext::Unfit { window_tokens },
+    }
 }
 
 /// A provider request prepared for one route.
@@ -454,8 +633,14 @@ pub fn cooldown_until_ms(retry_after: Option<&str>, now_ms: u64) -> u64 {
 
 /// Runs one provider call across the ordered routes.
 ///
-/// Each route is attempted at most once per call. An empty-pool response (or
-/// an exhausted `429`) holds the failed route out for its cooldown and moves to
+/// The call is one route transaction: the planner prepares the context for
+/// each candidate route, and the route that serves the call carries the
+/// planner's internal summary as well as its serving request.
+///
+/// Each route is attempted at most once per call. A route whose own context
+/// window cannot carry the request is skipped before any request, without a
+/// switch and without a context side effect. An empty-pool response (or an
+/// exhausted `429`) holds the failed route out for its cooldown and moves to
 /// the next eligible route; every other failure ends the call on the route
 /// that produced it. When no route is eligible any more, the call returns the
 /// last provider error without making another request.
@@ -467,32 +652,47 @@ pub fn cooldown_until_ms(retry_after: Option<&str>, now_ms: u64) -> u64 {
 /// Every switch is reported to `on_switch` before the route that follows it is
 /// tried, so a consumer sees the switch before the content that route
 /// produces.
-pub(crate) fn call_with_routes<T, Prepare, Send>(
+pub(crate) fn call_with_routes<T, Build, Send>(
     state: &RouteState,
-    mut prepare: Prepare,
+    planner: &mut dyn RoutePlanner,
+    mut build: Build,
     mut send: Send,
     on_switch: &mut dyn FnMut(&RouteSwitch) -> crate::error::Result<()>,
 ) -> crate::transport::TransportCall<T>
 where
-    Prepare: FnMut(&Route) -> Result<PreparedRequest, LegError>,
-    Send: FnMut(&Route, &PreparedRequest, bool) -> RouteAttempt<T>,
+    T: ReplyText,
+    Build: FnMut(&Route, &RouteRequest) -> Result<RouteCall, LegError>,
+    Send: FnMut(&Route, &RouteCall, bool) -> RouteAttempt<T>,
 {
     let mut attempted: BTreeSet<usize> = BTreeSet::new();
     let mut attempts = 0_u64;
     let mut trace = CallTrace::default();
     // The failure that sent us looking for another route, if any.
     let mut pending: Option<(RouteSwitchReason, Option<u64>)> = None;
+    // The routes skipped because their own window could not carry the
+    // request, with the model, the window, and the reason that failed.
+    let mut unfit: Vec<UnfitRoute> = Vec::new();
 
     loop {
         let Some(index) = state.next_eligible(&attempted) else {
-            // Every route is cooling: no request is made, and the retained
-            // provider error is reported instead of a bare failure.
-            let error = state.last_error().unwrap_or_else(|| {
-                LegError::RateLimited(
-                    "every configured fallback route is cooling down after a quota failure"
-                        .to_string(),
-                )
-            });
+            // Every route is cooling or unfit: no request is made. The
+            // aggregated context error names every route that could not
+            // carry the context, but only when no route was ever tried: a
+            // provider failure on another candidate is the turn's real
+            // failure, and the retained provider error reports it.
+            let error = if unfit.len() == state.routes.len() {
+                context_window_error(&unfit)
+            } else {
+                // The retained provider error is reported instead of a bare
+                // failure.
+                state.last_error().unwrap_or_else(|| {
+                    LegError::RateLimited(
+                        "every configured fallback route is cooling down after a quota failure"
+                            .to_string(),
+                    )
+                })
+            };
+            state.remember_error(&error);
             // The route this state selected last is the model the turn would
             // have been served by.
             trace.last_attempted_model = state.last_selected_model();
@@ -508,7 +708,41 @@ where
         let skipped_cooling = cooling_route_before(state, index, &attempted);
         let expired = state.cooldown_until_ms(index);
 
-        trace.last_attempted_model = Some(route.model.clone());
+        // The preflight runs before any request and before any state change:
+        // a route that cannot carry the context leaves no switch, no trace
+        // entry, and no context side effect behind.
+        let decision = match planner.decide(&Candidate {
+            index,
+            model: &route.model,
+            context: route.context,
+        }) {
+            Ok(decision) => decision,
+            Err(error) => {
+                planner.discard();
+                state.remember_error(&error);
+                return crate::transport::TransportCall {
+                    result: Err(error),
+                    attempts,
+                    trace,
+                };
+            }
+        };
+        let (mut request, mut is_summary) = match decision {
+            Decision::ContextUnfit { reason } => {
+                planner.discard();
+                attempted.insert(index);
+                unfit.push(UnfitRoute {
+                    index,
+                    model: route.model.clone(),
+                    window_tokens: route_window(route),
+                    reason,
+                });
+                continue;
+            }
+            Decision::Serve(request) => (request, false),
+            Decision::Summarize(request) => (request, true),
+        };
+
         // The route's identity decides whether a switch happened: two routes
         // may share a model and differ only in their credential.
         let switch = if let Some((reason, cooldown)) = pending.take() {
@@ -528,6 +762,18 @@ where
                 reason: RouteSwitchReason::CooldownActive,
                 cooldown_until_ms: cooldown_until,
             })
+        } else if let Some(unfit_route) = unfit_route_before(&unfit, index) {
+            // The skipped route could not carry the context: the switch names
+            // the route the turn would have been served by. A route that
+            // already serves the turn stays put, so no switch is emitted.
+            (unfit_route.index != index && previous_index != Some(index)).then(|| RouteSwitch {
+                from_model: previous_model
+                    .clone()
+                    .unwrap_or_else(|| unfit_route.model.clone()),
+                to_model: route.model.clone(),
+                reason: RouteSwitchReason::ContextUnfit,
+                cooldown_until_ms: None,
+            })
         } else if expired.is_some() && previous_index != Some(index) {
             Some(RouteSwitch {
                 from_model: previous_model
@@ -543,6 +789,7 @@ where
         if let Some(switch) = switch {
             trace.switches.push(switch.clone());
             if let Err(error) = on_switch(&switch) {
+                planner.discard();
                 state.remember_error(&error);
                 return crate::transport::TransportCall {
                     result: Err(error),
@@ -553,77 +800,196 @@ where
         }
         state.set_last_selected(index, &route.model);
         state.clear_cooldown(index);
-
-        let prepared = match prepare(route) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                state.remember_error(&error);
-                return crate::transport::TransportCall {
-                    result: Err(error),
-                    attempts,
-                    trace,
-                };
-            }
-        };
+        trace.last_attempted_model = Some(route.model.clone());
 
         let another_available = state.has_eligible_after(index, &attempted);
-        let attempt = send(route, &prepared, another_available);
-        attempts = attempts.saturating_add(attempt.attempts);
-
-        match attempt.result {
-            Ok(value) => {
-                trace.serving_model = Some(route.model.clone());
-                trace.last_successful_model = Some(route.model.clone());
-                return crate::transport::TransportCall {
-                    result: Ok(value),
-                    attempts,
-                    trace,
-                };
+        let mut committed = false;
+        loop {
+            let prepared = match build(route, &request) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    // The request could not be built: the candidate never
+                    // reaches the provider, so its staged context is dropped
+                    // and the next candidate sees the last committed history.
+                    planner.discard();
+                    state.remember_error(&error);
+                    return crate::transport::TransportCall {
+                        result: Err(error),
+                        attempts,
+                        trace,
+                    };
+                }
+            };
+            if !is_summary && !committed {
+                // The candidate is accepted and its serving request is about
+                // to be sent: the staged context becomes the committed one.
+                planner.commit();
+                committed = true;
             }
-            Err(error) => {
-                state.remember_error(&error);
-                let reason = match attempt.failure {
-                    Some(RouteFailure::EmptyPool { retry_after }) => {
-                        Some((RouteSwitchReason::EmptyPool, retry_after))
+            let attempt = send(route, &prepared, another_available);
+            attempts = attempts.saturating_add(attempt.attempts);
+
+            match attempt.result {
+                Ok(value) => {
+                    if is_summary {
+                        // The summary reply is not the serving reply: the
+                        // planner turns it into the request that serves the
+                        // route.
+                        let next = match planner.after_summary(&value) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                planner.discard();
+                                state.remember_error(&error);
+                                return crate::transport::TransportCall {
+                                    result: Err(error),
+                                    attempts,
+                                    trace,
+                                };
+                            }
+                        };
+                        match next {
+                            Decision::Summarize(summary) => {
+                                request = summary;
+                                continue;
+                            }
+                            Decision::Serve(serving) => {
+                                request = serving;
+                                is_summary = false;
+                                continue;
+                            }
+                            Decision::ContextUnfit { reason } => {
+                                // The route cannot serve the request even
+                                // with its summary: it is skipped, and the
+                                // next candidate is tried from the last
+                                // committed history.
+                                planner.discard();
+                                attempted.insert(index);
+                                unfit.push(UnfitRoute {
+                                    index,
+                                    model: route.model.clone(),
+                                    window_tokens: route_window(route),
+                                    reason,
+                                });
+                                break;
+                            }
+                        }
                     }
-                    Some(RouteFailure::RateLimited { retry_after }) => {
-                        Some((RouteSwitchReason::RateLimited, retry_after))
-                    }
-                    None => None,
-                };
-                let Some((reason, retry_after)) = reason else {
+                    trace.serving_model = Some(route.model.clone());
+                    trace.last_successful_model = Some(route.model.clone());
                     return crate::transport::TransportCall {
-                        result: Err(error),
-                        attempts,
-                        trace,
-                    };
-                };
-                if attempt.content_started {
-                    // Reply content was already delivered: the turn cannot be
-                    // answered by another route.
-                    return crate::transport::TransportCall {
-                        result: Err(error),
+                        result: Ok(value),
                         attempts,
                         trace,
                     };
                 }
-                if !state.has_fallback_routes() {
-                    // No fallback route is configured: the failure surfaces as
-                    // it did before fallback routes existed, and the route is
-                    // not held out.
-                    return crate::transport::TransportCall {
-                        result: Err(error),
-                        attempts,
-                        trace,
+                Err(error) => {
+                    planner.discard();
+                    // A rejected internal summary is the compaction's own
+                    // failure, not the serving request's: the planner maps it
+                    // into the error the turn reports.
+                    let error = if is_summary {
+                        planner.summary_failed(error)
+                    } else {
+                        error
                     };
+                    state.remember_error(&error);
+                    let reason = match attempt.failure {
+                        Some(RouteFailure::EmptyPool { retry_after }) => {
+                            Some((RouteSwitchReason::EmptyPool, retry_after))
+                        }
+                        Some(RouteFailure::RateLimited { retry_after }) => {
+                            Some((RouteSwitchReason::RateLimited, retry_after))
+                        }
+                        None => None,
+                    };
+                    let Some((reason, retry_after)) = reason else {
+                        return crate::transport::TransportCall {
+                            result: Err(error),
+                            attempts,
+                            trace,
+                        };
+                    };
+                    if attempt.content_started {
+                        // Reply content was already delivered: the turn cannot
+                        // be answered by another route.
+                        return crate::transport::TransportCall {
+                            result: Err(error),
+                            attempts,
+                            trace,
+                        };
+                    }
+                    if !state.has_fallback_routes() {
+                        // No fallback route is configured: the failure surfaces
+                        // as it did before fallback routes existed, and the
+                        // route is not held out.
+                        return crate::transport::TransportCall {
+                            result: Err(error),
+                            attempts,
+                            trace,
+                        };
+                    }
+                    let until_ms = cooldown_until_ms(retry_after.as_deref(), state.clock.now_ms());
+                    state.set_cooldown(index, until_ms);
+                    attempted.insert(index);
+                    pending = Some((reason, Some(until_ms)));
+                    break;
                 }
-                let until_ms = cooldown_until_ms(retry_after.as_deref(), state.clock.now_ms());
-                state.set_cooldown(index, until_ms);
-                attempted.insert(index);
-                pending = Some((reason, Some(until_ms)));
             }
         }
     }
+}
+
+/// A route that could not carry the request within its own window.
+struct UnfitRoute {
+    /// The route's position in the route list.
+    index: usize,
+    /// The model the route requests.
+    model: String,
+    /// The route's own context window, in tokens.
+    window_tokens: u64,
+    /// Why the route could not carry the request.
+    reason: String,
+}
+
+/// The window of one route, whether or not it carries a budget.
+fn route_window(route: &Route) -> u64 {
+    match route.context {
+        RouteContext::Managed(budget) => budget.window_tokens,
+        RouteContext::Unfit { window_tokens } => window_tokens,
+        RouteContext::Unmanaged => 0,
+    }
+}
+
+/// The first context-unfit route before `index`.
+fn unfit_route_before(unfit: &[UnfitRoute], index: usize) -> Option<&UnfitRoute> {
+    unfit.iter().find(|route| route.index < index)
+}
+
+/// The failure a turn reports when no route can carry its context.
+///
+/// The message names every route that could not fit, with its model and its
+/// own window.
+fn context_window_error(unfit: &[UnfitRoute]) -> LegError {
+    let routes = unfit
+        .iter()
+        .map(|route| {
+            let window = if route.window_tokens == 0 {
+                "an unmanaged window".to_string()
+            } else {
+                format!("{} tokens", route.window_tokens)
+            };
+            format!("{} ({window}): {}", route.model, route.reason)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if routes.is_empty() {
+        return LegError::ContextWindow(
+            "the request does not fit the context window of the selected route".to_string(),
+        );
+    }
+    LegError::ContextWindow(format!(
+        "no configured route can carry the request within its own context window: {routes}"
+    ))
 }
 
 /// The first cooling route before `index`, with its model and the instant it
@@ -655,11 +1021,26 @@ mod tests {
     use super::*;
     use crate::error::{LegError, Result};
 
+    impl ReplyText for String {
+        fn summary_text(&self) -> &str {
+            self
+        }
+    }
+
     fn route(model: &str) -> Route {
         Route {
             model: model.to_string(),
             credential: Credential::ApiKey(format!("key-{model}")),
             thinking: ThinkingConfig::disabled(),
+            context: RouteContext::Unmanaged,
+        }
+    }
+
+    /// A route whose own window carries a budget.
+    fn budgeted_route(model: &str, budget: ContextBudget) -> Route {
+        Route {
+            context: RouteContext::Managed(budget),
+            ..route(model)
         }
     }
 
@@ -709,14 +1090,35 @@ mod tests {
         switches: &mut Vec<RouteSwitch>,
     ) -> crate::transport::TransportCall<T>
     where
+        T: ReplyText,
         Prepare: FnMut(&Route) -> Result<PreparedRequest>,
         Send: FnMut(&Route, &PreparedRequest, bool) -> RouteAttempt<T>,
     {
+        let mut prepare = prepare;
+        let mut send = send;
         let mut observer = |switch: &RouteSwitch| {
             switches.push(switch.clone());
             Ok(())
         };
-        call_with_routes(state, prepare, send, &mut observer)
+        let mut planner = FixedRequestPlanner::new(RouteRequest::Serving {
+            messages: Arc::from(Vec::new()),
+            system_prompt: crate::transport::ServingPrompt::Configured,
+            streaming: false,
+        });
+        call_with_routes(
+            state,
+            &mut planner,
+            |route, _request| {
+                prepare(route).map(|prepared| RouteCall {
+                    prepared,
+                    streaming: false,
+                    max_tokens: 0,
+                    has_images: false,
+                })
+            },
+            |route, call, stop_on_empty_pool| send(route, &call.prepared, stop_on_empty_pool),
+            &mut observer,
+        )
     }
 
     /// Runs a call without collecting its switches.
@@ -726,6 +1128,7 @@ mod tests {
         send: Send,
     ) -> crate::transport::TransportCall<T>
     where
+        T: ReplyText,
         Prepare: FnMut(&Route) -> Result<PreparedRequest>,
         Send: FnMut(&Route, &PreparedRequest, bool) -> RouteAttempt<T>,
     {
@@ -1210,5 +1613,184 @@ mod tests {
         assert_eq!(call.result.expect("served"), "fallback");
         assert_eq!(state.cooldown_until_ms(0), Some(60_000));
         assert_eq!(state.cooldown_until_ms(1), None);
+    }
+
+    /// A route whose own window cannot carry the shared context policy.
+    fn unfit_route(model: &str, window_tokens: u64) -> Route {
+        Route {
+            context: RouteContext::Unfit { window_tokens },
+            ..route(model)
+        }
+    }
+
+    /// A budget a route serves the request with.
+    fn budget(window_tokens: u64) -> ContextBudget {
+        ContextBudget {
+            window_tokens,
+            reserve_tokens: 32_000,
+            keep_recent_tokens: 8_192,
+        }
+    }
+
+    /// A planner that reports a route with an unfit window as unfit and
+    /// serves every other route with the same request.
+    struct WindowPlanner;
+
+    impl RoutePlanner for WindowPlanner {
+        fn decide(&mut self, candidate: &Candidate<'_>) -> Result<Decision> {
+            match candidate.context {
+                RouteContext::Unfit { window_tokens } => Ok(Decision::ContextUnfit {
+                    reason: format!(
+                        "its own context window of {window_tokens} tokens cannot carry the shared context policy"
+                    ),
+                }),
+                _ => Ok(Decision::Serve(RouteRequest::Serving {
+                    messages: Arc::from(Vec::new()),
+                    system_prompt: crate::transport::ServingPrompt::Configured,
+                    streaming: false,
+                })),
+            }
+        }
+
+        fn after_summary(&mut self, _reply: &dyn ReplyText) -> Result<Decision> {
+            Err(LegError::Config(
+                "this planner sends no internal summary".to_string(),
+            ))
+        }
+
+        fn commit(&mut self) {}
+
+        fn discard(&mut self) {}
+    }
+
+    /// Runs a call whose planner reports a route with an unfit window as
+    /// unfit, collecting the switches it reports.
+    fn call_windowed<T, Prepare, Send>(
+        state: &RouteState,
+        prepare: Prepare,
+        send: Send,
+        switches: &mut Vec<RouteSwitch>,
+    ) -> crate::transport::TransportCall<T>
+    where
+        T: ReplyText,
+        Prepare: FnMut(&Route) -> Result<PreparedRequest>,
+        Send: FnMut(&Route, &PreparedRequest, bool) -> RouteAttempt<T>,
+    {
+        let mut prepare = prepare;
+        let mut send = send;
+        let mut observer = |switch: &RouteSwitch| {
+            switches.push(switch.clone());
+            Ok(())
+        };
+        let mut planner = WindowPlanner;
+        call_with_routes(
+            state,
+            &mut planner,
+            |route, _request| {
+                prepare(route).map(|prepared| RouteCall {
+                    prepared,
+                    streaming: false,
+                    max_tokens: 0,
+                    has_images: false,
+                })
+            },
+            |route, call, stop_on_empty_pool| send(route, &call.prepared, stop_on_empty_pool),
+            &mut observer,
+        )
+    }
+
+    #[test]
+    fn an_unfit_route_is_skipped_without_a_request() {
+        let state = RouteState::with_clock(
+            vec![
+                unfit_route("primary", 1_000_000),
+                budgeted_route("fallback", budget(256_000)),
+            ],
+            Clock::fixed(0),
+        );
+        let mut served_models = Vec::new();
+        let mut switches = Vec::new();
+        let call: crate::transport::TransportCall<String> = call_windowed(
+            &state,
+            prepared,
+            |route, _prepared, _stop| {
+                served_models.push(route.model.clone());
+                served(route, 1)
+            },
+            &mut switches,
+        );
+
+        assert_eq!(call.result.expect("served"), "fallback");
+        // The skipped route never reached the provider.
+        assert_eq!(served_models, vec!["fallback".to_string()]);
+        assert_eq!(call.attempts, 1);
+        // The skipped route is not the selected route and leaves no cooldown
+        // behind.
+        assert_eq!(state.last_selected_index(), Some(1));
+        assert_eq!(state.cooldown_until_ms(0), None);
+        // One switch names the skipped route and precedes its request.
+        assert_eq!(call.trace.switches.len(), 1);
+        let switch = &call.trace.switches[0];
+        assert_eq!(switch.from_model, "primary");
+        assert_eq!(switch.to_model, "fallback");
+        assert_eq!(switch.reason, RouteSwitchReason::ContextUnfit);
+        assert_eq!(switches.len(), 1);
+    }
+
+    #[test]
+    fn a_route_that_already_serves_the_turn_emits_no_switch() {
+        let state = RouteState::with_clock(
+            vec![
+                unfit_route("primary", 1_000_000),
+                budgeted_route("fallback", budget(256_000)),
+            ],
+            Clock::fixed(0),
+        );
+        // The fallback served the previous call.
+        state.set_last_selected(1, "fallback");
+        let mut switches = Vec::new();
+        let call: crate::transport::TransportCall<String> = call_windowed(
+            &state,
+            prepared,
+            |route, _prepared, _stop| served(route, 1),
+            &mut switches,
+        );
+
+        assert_eq!(call.result.expect("served"), "fallback");
+        // The serving route did not change, so no switch is reported.
+        assert!(switches.is_empty());
+        assert!(call.trace.switches.is_empty());
+    }
+
+    #[test]
+    fn no_route_that_fits_names_every_window() {
+        let state = RouteState::with_clock(
+            vec![
+                unfit_route("primary", 1_000_000),
+                unfit_route("fallback", 256_000),
+            ],
+            Clock::fixed(0),
+        );
+        let mut requests = 0;
+        let call: crate::transport::TransportCall<String> = call_windowed(
+            &state,
+            prepared,
+            |_route, _prepared, _stop| {
+                requests += 1;
+                unreachable!("no route can carry the request")
+            },
+            &mut Vec::new(),
+        );
+
+        assert_eq!(requests, 0);
+        let error = call.result.expect_err("no route fits");
+        assert!(matches!(error, LegError::ContextWindow(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("primary"), "{message}");
+        assert!(message.contains("1000000 tokens"), "{message}");
+        assert!(message.contains("fallback"), "{message}");
+        assert!(message.contains("256000 tokens"), "{message}");
+        // No route served, so no switch was reported.
+        assert!(call.trace.switches.is_empty());
     }
 }

@@ -109,6 +109,10 @@ struct SkillTurn {
     active: BTreeMap<String, ActiveSkill>,
     context_budget: Option<ContextBudget>,
     remaining_context_tokens: Option<u64>,
+    /// The input and response tokens the last provider call consumed.
+    consumed_context_tokens: u64,
+    /// The context the activated Skills reserved since that call.
+    reserved_context_tokens: u64,
     #[cfg(test)]
     next_test_catalog: Option<SkillCatalog>,
 }
@@ -150,7 +154,39 @@ impl SkillTurnState {
         let mut turn = self.0.borrow_mut();
         turn.catalog = Some(catalog);
         turn.active.clear();
+        turn.consumed_context_tokens = 0;
+        turn.reserved_context_tokens = 0;
         turn.remaining_context_tokens = turn.context_budget.map(ContextBudget::input_tokens);
+    }
+
+    /// The budget of the route that serves the next request.
+    pub(crate) fn context_budget(&self) -> Option<ContextBudget> {
+        self.0.borrow().context_budget
+    }
+
+    /// The context the turn may still spend.
+    #[cfg(test)]
+    pub(crate) fn remaining_context_tokens(&self) -> Option<u64> {
+        self.0.borrow().remaining_context_tokens
+    }
+
+    /// Installs the budget of the route that serves the next request.
+    ///
+    /// The remaining context is recomputed against the new window: the input
+    /// and response tokens of the last provider call and the context the
+    /// activated Skills reserved are kept, so a smaller route starts from the
+    /// accounting the turn really consumed.
+    pub(crate) fn set_context_budget(&self, budget: Option<ContextBudget>) {
+        let mut turn = self.0.borrow_mut();
+        turn.context_budget = budget;
+        turn.remaining_context_tokens = turn
+            .context_budget
+            .map(|budget| budget.input_tokens())
+            .map(|usable| {
+                usable
+                    .saturating_sub(turn.consumed_context_tokens)
+                    .saturating_sub(turn.reserved_context_tokens)
+            });
     }
 
     /// Composes the current catalog and activated content after higher
@@ -189,11 +225,14 @@ impl SkillTurnState {
         calibration_factor: f64,
     ) {
         let mut turn = self.0.borrow_mut();
+        turn.consumed_context_tokens =
+            calibrated_tokens(input_tokens, calibration_factor).saturating_add(response_tokens);
+        turn.reserved_context_tokens = 0;
         turn.remaining_context_tokens = turn.context_budget.map(|budget| {
             budget
                 .input_tokens()
-                .saturating_sub(calibrated_tokens(input_tokens, calibration_factor))
-                .saturating_sub(response_tokens)
+                .saturating_sub(turn.consumed_context_tokens)
+                .saturating_sub(turn.reserved_context_tokens)
         });
     }
 
@@ -325,6 +364,7 @@ fn reserve_tool_context(
     if required > remaining {
         return Err("Skill content exceeds the remaining context budget.".to_string());
     }
+    turn.reserved_context_tokens = turn.reserved_context_tokens.saturating_add(required);
     turn.remaining_context_tokens = Some(remaining.saturating_sub(required));
     Ok(())
 }

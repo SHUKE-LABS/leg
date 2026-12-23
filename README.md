@@ -471,16 +471,25 @@ loading.
 
 ### Context-window budgeting
 
-`LEG_CONTEXT_WINDOW_TOKENS` is the model's context window, in tokens. Set it
-explicitly for `leg session` and session-backed `leg exchange`; leg does not
-infer model limits. A missing or invalid window fails before a provider call.
-`LEG_CONTEXT_RESERVE_TOKENS` defaults to `LEG_MAX_TOKENS`. The usable input
-budget is `window - reserve`, and reserve must be positive and smaller than the
-window. `LEG_CONTEXT_KEEP_RECENT_TOKENS` defaults to
+`LEG_CONTEXT_WINDOW_TOKENS` is the primary route's context window, in tokens.
+Set it explicitly for `leg session` and session-backed `leg exchange`; leg does
+not infer model limits. A missing or invalid window fails before a provider
+call. `LEG_CONTEXT_RESERVE_TOKENS` defaults to `LEG_MAX_TOKENS`. The usable
+input budget is `window - reserve`, and reserve must be positive and smaller
+than the window. `LEG_CONTEXT_KEEP_RECENT_TOKENS` defaults to
 `min(8192, (window - reserve) / 2)` and must be positive and smaller than the
-usable input budget. With [fallback routes](#fallback-routes), the session's
-window is the smallest window of all routes, and the pre-send guard checks the
-largest estimated request of any route against it.
+usable input budget.
+
+Every [fallback route](#fallback-routes) carries its own window, and context
+budgeting follows the route that serves the next request: the primary route is
+budgeted against `LEG_CONTEXT_WINDOW_TOKENS`, and a fallback route against its
+own `context_window_tokens`. A route whose own window cannot carry the shared
+reserve or keep-recent policy stays loadable and is skipped before any request
+is sent to it. When the route that serves the request has a smaller window than
+the history needs, leg compacts the history to that route's budget before the
+request is sent. A compaction that has been committed is not undone when a
+later request returns to a route with a larger window: the compacted history
+stays compacted.
 
 Before each provider request, leg estimates the complete serialized request
 (system prompt, tool declarations, messages, and protocol framing) as
@@ -488,6 +497,9 @@ Before each provider request, leg estimates the complete serialized request
 estimates conservatively; missing usage never disables the guard. When a
 session crosses its budget, leg summarizes dropped complete turns and keeps a
 recent suffix, preserving the active user turn and any complete tool chain.
+The internal summary that replaces the dropped turns is bounded by the room
+the retained history leaves, so the request that serves the turn always fits
+the budget of the route that carries it.
 If the active user turn's own tool chain exceeds
 `LEG_CONTEXT_KEEP_RECENT_TOKENS` while still fitting the usable budget, leg
 additionally splits it at an assistant tool-call boundary: the original active
@@ -733,10 +745,16 @@ A failed route waits out a cooldown before it is selected again: the gateway's
 minutes otherwise. Every request uses the first route whose cooldown has
 passed, so a session returns to its primary route by itself.
 
-The session's context window is the smallest window of all routes, and the
-pre-send guard checks the largest estimated request of any route against it.
-When a request goes to a model other than the one that wrote a `thinking`
-block, that block is left out of the request; the stored history keeps it.
+Each route budgets the request against its own context window: the primary
+route's is `LEG_CONTEXT_WINDOW_TOKENS`, and every fallback route's is its own
+`context_window_tokens`. A route whose own window cannot carry the request is
+skipped before any request is sent to it, and the next route is tried from the
+last committed history. When the route that serves the request has a smaller
+window than the history needs, leg compacts the history to that route's budget
+before the request is sent; the compaction stays committed when a later request
+returns to a route with a larger window. When a request goes to a model other
+than the one that wrote a `thinking` block, that block is left out of the
+request; the stored history keeps it.
 
 Every switch appends one `route_switch` line to the trail, naming the old and
 the new model, the reason, and when the previous route becomes eligible again.
