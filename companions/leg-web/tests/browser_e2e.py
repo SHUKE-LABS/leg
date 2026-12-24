@@ -3376,6 +3376,37 @@ async def run_session_navigation(
             stop_process(provider, graceful=False)
 
 
+def write_switch_spoiling_supervisor(path: Path, supervisor_bin: Path, flag: Path) -> None:
+    """Write a supervisor that spoils leg's route switch while `flag` exists.
+
+    It also holds back the end of that turn until the flag is removed, so the
+    page can be checked while the turn is live. Otherwise it is the real one.
+    """
+    path.write_text(
+        f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+
+SUPERVISOR, FLAG = {str(supervisor_bin)!r}, {str(flag)!r}
+command = [SUPERVISOR, *sys.argv[1:]]
+if not os.path.exists(FLAG):
+    os.execv(SUPERVISOR, command)
+child = subprocess.Popen(command, stdout=subprocess.PIPE)
+for line in child.stdout:
+    record = json.loads(line)
+    if record.get("event") == "route_switch":
+        record["to_model"] = None
+        line = json.dumps(record).encode() + b"\\n"
+    while record.get("event") == "turn_end" and os.path.exists(FLAG):
+        time.sleep(0.05)
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+sys.exit(child.wait())
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
 async def run_fallback_routes(
     web_bin: Path, leg_bin: Path, supervisor_bin: Path, browser_name: str
 ) -> None:
@@ -3385,6 +3416,9 @@ async def run_fallback_routes(
         root = Path(root_string)
         workspace = root / "workspace"
         workspace.mkdir()
+        unusable_switch = root / "unusable-switch"
+        supervisor_wrapper = root / "supervisor-wrapper"
+        write_switch_spoiling_supervisor(supervisor_wrapper, supervisor_bin, unusable_switch)
         provider, provider_lines = start_process(
             [sys.executable, str(FAKE_PROVIDER), "--scenario", "fallback-routes"]
         )
@@ -3422,7 +3456,7 @@ async def run_fallback_routes(
                     "--leg-bin",
                     str(leg_bin),
                     "--supervisor-bin",
-                    str(supervisor_bin),
+                    str(supervisor_wrapper),
                 ],
                 cwd=workspace,
                 env=host_env,
@@ -3482,6 +3516,24 @@ async def run_fallback_routes(
                 await assert_serving_model(2)
                 assert fallback_key not in await page.content()
                 assert fallback_key not in json.dumps(snapshot)
+
+                # A switch record without a usable model changes nothing live;
+                # the final record still names the model that answered.
+                unusable_switch.touch()
+                await page.locator("#prompt").fill("TRIAL-FALLBACK")
+                await send_with_keyboard(page)
+                live_reply = page.locator("#messages .message-assistant").nth(2)
+                await live_reply.get_by_text("The fallback route answered.", exact=True).wait_for()
+                primary = "anthropic · trial-fixture"
+                assert await page.locator("#provider-model").inner_text() == primary
+                assert await live_reply.locator(".message-engine").inner_text() == primary
+                assert await live_reply.locator(".route-switch-notice").count() == 0
+                unusable_switch.unlink()
+                await wait_status(page, "Succeeded")
+                assert (
+                    await page.locator("#provider-model").inner_text()
+                    == "anthropic · trial-fallback"
+                )
                 assert not page_errors, page_errors
                 status = fixture_status(urlsplit(provider_url).netloc)
                 assert status["input_checks"]["fallback_credential_received"] is True, status

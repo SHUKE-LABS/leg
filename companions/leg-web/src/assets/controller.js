@@ -748,6 +748,9 @@ export function startController(view) {
   function applyStreamEvent(event) {
     if (!state.active) return;
     if (state.active.status !== "stopping") state.active.status = "running";
+    // An event the host could not interpret carries only its raw `record`,
+    // even when its name is a known one.
+    if (event.record) return;
     if (event.event === "turn_start") {
       state.active.provider = event.provider || null;
       state.active.model = event.model || null;

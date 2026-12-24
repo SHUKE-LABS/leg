@@ -2012,6 +2012,8 @@ def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
                 args, env, workspace
             )
 
+            # The TUI rejects Enter while a turn is active, so each turn must end
+            # before the next prompt is sent.
             # The first live-provider turn is a bracketed CJK/multiline paste.
             chinese_prompt = (
                 "TRIAL-CHINESE\n"
@@ -2022,6 +2024,7 @@ def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
             os.write(master_fd, b"\x1b[200~" + chinese_prompt.encode() + b"\x1b[201~")
             os.write(master_fd, b"\r")
             read_until(master_fd, child, output, "Three lines received, including the Chinese second line.")
+            read_until(master_fd, child, output, "status: Succeeded")
             chinese_status = request_status(status_url)
             assert chinese_status["input_checks"].get("chinese_multiline_prompt") is True, chinese_status
 
@@ -2047,6 +2050,7 @@ def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
                 output,
                 "Continuation response: the earlier fixture answer is still in this session.",
             )
+            read_until(master_fd, child, output, "status: Succeeded")
 
             os.write(master_fd, b"TRIAL-AUTH: verify the fixture auth failure\r")
             read_until(master_fd, child, output, "Failed")
@@ -2055,12 +2059,14 @@ def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
 
             os.write(master_fd, b"TRIAL-DENIED: exercise the pretool hook\r")
             read_until(master_fd, child, output, "The tool was denied and its error result was returned.")
+            read_until(master_fd, child, output, "status: Succeeded")
             denied_status = request_status(status_url)
             assert denied_status["input_checks"].get("denied_tool_error_returned") is True, denied_status
             assert not (workspace / "denied-marker.txt").exists()
 
             os.write(master_fd, b"TRIAL-FAILED: exercise an invalid tool call\r")
             read_until(master_fd, child, output, "The tool failed and its error result was returned.")
+            read_until(master_fd, child, output, "status: Succeeded")
             final_status = request_status(status_url)
             assert final_status["input_checks"].get("failed_tool_error_returned") is True, final_status
             assert not (workspace / "failed-marker.txt").exists()
