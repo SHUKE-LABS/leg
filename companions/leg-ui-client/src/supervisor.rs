@@ -7,7 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,11 @@ const MAX_STREAM_RECORD: usize = 16 * 1024 * 1024;
 const MAX_CHILD_STDERR: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How long the supervisor waits for the native to show a sign of life
+/// before it announces readiness.
+const STARTUP_GRACE: Duration = Duration::from_millis(250);
+/// How often the startup grace checks the native's exit status.
+const STARTUP_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Deserialize)]
 struct StartRequest {
@@ -212,8 +218,15 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
     let child_stderr = child.stderr.take().expect("leg stderr is piped");
 
     let (message_tx, message_rx) = mpsc::channel();
-    spawn_output_reader(child_stdout, message_tx.clone());
-    let stderr_thread = thread::spawn(move || drain_capped(child_stderr, MAX_CHILD_STDERR));
+    let native_output_seen = Arc::new(AtomicBool::new(false));
+    spawn_output_reader(
+        child_stdout,
+        message_tx.clone(),
+        Arc::clone(&native_output_seen),
+    );
+    let mut stderr_thread = Some(thread::spawn(move || {
+        drain_capped(child_stderr, MAX_CHILD_STDERR)
+    }));
     spawn_control_reader(input, message_tx);
 
     let mut child_stdin = child_stdin;
@@ -223,6 +236,23 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
         let _ = child.kill();
         let _ = child.wait();
         return Err(format!("could not send the prompt to leg stdin: {error}"));
+    }
+    // A native that dies at startup must surface a bounded startup
+    // diagnostic, not a turn that starts and then fails. The identity
+    // capture only catches that exit when the native is already a zombie by
+    // the time it runs, so the detection depends on how fast the host
+    // enumerates its processes. Give the native a short grace to prove it is
+    // up: its first output ends the grace, an early exit ends it as a
+    // startup failure.
+    let grace_deadline = Instant::now() + STARTUP_GRACE;
+    while !native_output_seen.load(Ordering::SeqCst) {
+        if let Ok(Some(status)) = child.try_wait() {
+            return startup_failure(&mut stderr_thread, status);
+        }
+        if Instant::now() >= grace_deadline {
+            break;
+        }
+        thread::sleep(STARTUP_POLL);
     }
     write_control(&json!({"_supervisor":"ready"})).map_err(|error| error.to_string())?;
 
@@ -459,7 +489,10 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
     // `try_wait` reaps on success, but calling wait again is harmless and makes
     // the guard's lifetime visibly extend through process completion.
     let child_code = status.as_ref().and_then(exit_code).unwrap_or(1);
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stderr = stderr_thread
+        .take()
+        .map(|thread| thread.join().unwrap_or_default())
+        .unwrap_or_default();
     let stderr = redact_credentials(&String::from_utf8_lossy(&stderr));
     if !stderr.is_empty() {
         let _ = io::stderr().write_all(stderr.as_bytes());
@@ -658,13 +691,18 @@ fn native_session_id(id: &str) -> bool {
         })
 }
 
-fn spawn_output_reader(stdout: ChildStdout, tx: mpsc::Sender<Message>) {
+fn spawn_output_reader(
+    stdout: ChildStdout,
+    tx: mpsc::Sender<Message>,
+    output_seen: Arc<AtomicBool>,
+) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         loop {
             match read_bounded_line(&mut reader, &mut line, MAX_STREAM_RECORD) {
                 Ok(true) => {
+                    output_seen.store(true, Ordering::SeqCst);
                     if tx.send(Message::Output(Ok(line.clone()))).is_err() {
                         return;
                     }
@@ -1050,6 +1088,24 @@ fn startup_exit_diagnostic(child: &mut Child, status: std::process::ExitStatus) 
     let status = Some(status);
     let message = crate::client::supervisor_startup_failure_message(&status, stderr.as_bytes());
     (child_code, message)
+}
+
+/// Reports a native that exited before it produced any output as a startup
+/// failure, with the bounded diagnostic the client turns into a start error.
+fn startup_failure(
+    stderr_thread: &mut Option<thread::JoinHandle<Vec<u8>>>,
+    status: std::process::ExitStatus,
+) -> Result<i32, String> {
+    let stderr = stderr_thread
+        .take()
+        .map(|thread| thread.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = redact_credentials(&String::from_utf8_lossy(&stderr));
+    let message =
+        crate::client::supervisor_startup_failure_message(&Some(status), stderr.as_bytes());
+    write_control(&json!({"_supervisor":"error","message":message}))
+        .map_err(|error| error.to_string())?;
+    Ok(exit_code(&status).unwrap_or(1))
 }
 
 fn identity_capture_failure(child: &mut Child) -> (i32, String) {
