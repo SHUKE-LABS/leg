@@ -19,6 +19,13 @@
 //! `ask`, `exchange`, or `session` process is killed mid-write: that is
 //! tolerated and reported as a warning, so an unclean shutdown never bricks
 //! the whole trail.
+//!
+//! The write path repairs that torn final line before it appends to it: a
+//! whole record that lost only its newline gets the newline back, and a
+//! fragment is truncated away with one warning, so the next record starts on
+//! its own line. The repair is an append-time boundary fix only — corruption
+//! in the middle of a trail keeps today's line-numbered error, and one trail
+//! still has one writer.
 
 use std::io::{BufRead, BufReader, Read};
 

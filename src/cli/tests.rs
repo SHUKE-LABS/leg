@@ -588,6 +588,364 @@ fn open_append_sink_on_an_unopenable_path_falls_back_to_noop_without_erroring() 
     sink.record(&event).expect("NoopSink fallback never fails");
 }
 
+/// A temporary directory for one trail-repair test.
+fn temp_trail_dir(name: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!(
+        "leg-trail-repair-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("creates the temporary directory");
+    directory
+}
+
+/// Captures the repair diagnostics of the production open path.
+fn capture_repair_warnings() -> (
+    std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    crate::events::RepairReporter,
+) {
+    let warnings = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let reporter = {
+        let warnings = std::rc::Rc::clone(&warnings);
+        std::rc::Rc::new(move |message: &str| warnings.borrow_mut().push(message.to_string()))
+            as crate::events::RepairReporter
+    };
+    (warnings, reporter)
+}
+
+/// A trail whose last line was cut short takes two more turns, and stays
+/// readable: the fragment is repaired before the first new record, so the new
+/// records cannot merge with it.
+#[test]
+fn a_trail_ending_in_a_fragment_takes_two_more_turns_and_stays_readable() {
+    let directory = temp_trail_dir("fragment");
+    let path = directory.join("trail.jsonl");
+    let earlier = [
+        ExchangeEvent::request(1, &meta(), "earlier prompt"),
+        ExchangeEvent::response_ok(2, 1, "earlier reply", None, None, None),
+    ];
+    let mut prefix = String::new();
+    for event in &earlier {
+        prefix.push_str(&serde_json::to_string(event).expect("serializes"));
+        prefix.push('\n');
+    }
+    // The last record was cut short by a killed process.
+    prefix.push_str("{\"event\":\"request\",\"schema\":\"baton.exchange/v1\",\"ts_ms\":3,\"mo");
+    std::fs::write(&path, &prefix).expect("writes the trail");
+
+    let (warnings, reporter) = capture_repair_warnings();
+    let mut sink = open_append_sink_reporting(path.to_str().expect("utf8 path"), reporter);
+
+    let transport = CapturingTransport::new(vec![
+        AssistantReply::new("first reply"),
+        AssistantReply::new("second reply"),
+    ]);
+    let participant = LocalParticipant::new(looped(&transport), meta());
+    let mut output = Vec::new();
+    run_ask(
+        &participant,
+        &meta(),
+        "first prompt",
+        &mut output,
+        &mut sink,
+    )
+    .expect("the first turn succeeds");
+    run_ask(
+        &participant,
+        &meta(),
+        "second prompt",
+        &mut output,
+        &mut sink,
+    )
+    .expect("the second turn succeeds");
+
+    assert_eq!(
+        warnings.borrow().len(),
+        1,
+        "exactly one fragment-repair warning: {:?}",
+        warnings.borrow()
+    );
+    assert!(warnings.borrow()[0].contains("truncated trailing record"));
+
+    let report = read_log(Some(path.to_str().expect("utf8 path"))).expect("the trail reads");
+    assert_eq!(
+        report.exchanges.len(),
+        3,
+        "the earlier exchange and both new ones"
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "no invalid line: {:?}",
+        report.warnings
+    );
+    let mut rendered = Vec::new();
+    execute_log_show(&report, &mut rendered).expect("renders the trail");
+    let text = String::from_utf8(rendered).expect("utf8");
+    for expected in [
+        "earlier prompt",
+        "earlier reply",
+        "first prompt",
+        "first reply",
+        "second prompt",
+        "second reply",
+    ] {
+        assert!(
+            text.contains(expected),
+            "the trail shows {expected:?}: {text}"
+        );
+    }
+
+    std::fs::remove_dir_all(directory).expect("cleans up");
+}
+
+/// A resumed session trail that ends in a torn fragment keeps its earlier
+/// records, drops the fragment, and starts the new session event on its own
+/// line.
+#[test]
+fn an_existing_session_trail_ending_in_a_fragment_keeps_its_earlier_records() {
+    let directory = temp_trail_dir("session-fragment");
+    let path = directory.join("sess-12-34.jsonl");
+    let earlier = serde_json::to_string(&ExchangeEvent::session_request(
+        1,
+        &meta(),
+        "earlier prompt",
+        "sess-12-34",
+        0,
+    ))
+    .expect("serializes");
+    // The last record was cut short by a killed process.
+    let mut trail = format!("{earlier}\n");
+    trail.push_str(
+        "{\"event\":\"session_request\",\"schema\":\"baton.exchange/v1\",\"ts_ms\":2,\"mo",
+    );
+    std::fs::write(&path, &trail).expect("writes the trail");
+
+    let (warnings, reporter) = capture_repair_warnings();
+    let mut sink =
+        open_session_event_sink_with(&path, false, reporter, None).expect("opens the trail");
+    sink.sink
+        .record(&ExchangeEvent::session_start(3, "sess-12-34"))
+        .expect("records the session start");
+
+    assert_eq!(
+        warnings.borrow().len(),
+        1,
+        "exactly one fragment-repair warning: {:?}",
+        warnings.borrow()
+    );
+    assert!(warnings.borrow()[0].contains("truncated trailing record"));
+
+    let text = std::fs::read_to_string(&path).expect("reads the trail");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "the earlier record and the new one: {text}");
+    assert_eq!(lines[0], earlier, "the earlier record is preserved");
+    for line in &lines {
+        serde_json::from_str::<serde_json::Value>(line).expect("every line is a whole record");
+    }
+
+    std::fs::remove_dir_all(directory).expect("cleans up");
+}
+
+/// A resumed session trail that ends in a whole record missing only its
+/// newline keeps that record, and the new session event starts on its own
+/// line.
+#[test]
+fn an_existing_session_trail_is_repaired_before_the_first_new_event() {
+    let directory = temp_trail_dir("session");
+    let path = directory.join("sess-12-34.jsonl");
+    let record = serde_json::to_string(&ExchangeEvent::session_request(
+        1,
+        &meta(),
+        "earlier prompt",
+        "sess-12-34",
+        0,
+    ))
+    .expect("serializes");
+    // A whole record whose newline never landed.
+    std::fs::write(&path, &record).expect("writes the trail");
+
+    let mut sink = open_session_event_sink(&path, false).expect("opens the trail");
+    sink.sink
+        .record(&ExchangeEvent::session_start(2, "sess-12-34"))
+        .expect("records the session start");
+
+    let text = std::fs::read_to_string(&path).expect("reads the trail");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "the earlier record and the new one: {text}");
+    assert_eq!(lines[0], record);
+    for line in &lines {
+        serde_json::from_str::<serde_json::Value>(line).expect("every line is a whole record");
+    }
+
+    std::fs::remove_dir_all(directory).expect("cleans up");
+}
+
+/// A regular file that can be opened for append but not for a separate
+/// read/repair stays usable through the write-only sink, and the missing
+/// repair is reported once.
+#[cfg(unix)]
+#[test]
+fn a_write_only_trail_still_records_and_reports_the_unavailable_repair() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temp_trail_dir("write-only");
+    let path = directory.join("trail.jsonl");
+    std::fs::write(&path, "{\"event\":\"request\"}\n").expect("writes the trail");
+    // Write-only: the append open succeeds, the read/write repair open does not.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200))
+        .expect("makes the trail write-only");
+
+    let (warnings, reporter) = capture_repair_warnings();
+    let mut sink = open_append_sink_reporting(path.to_str().expect("utf8 path"), reporter);
+    sink.record(&ExchangeEvent::request(1, &meta(), "hello"))
+        .expect("the append handle still writes");
+
+    assert_eq!(
+        warnings.borrow().len(),
+        1,
+        "one repair-unavailable warning: {:?}",
+        warnings.borrow()
+    );
+    assert!(warnings.borrow()[0].contains("repair unavailable"));
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restores the trail permissions");
+    let text = std::fs::read_to_string(&path).expect("reads the trail");
+    assert!(text.contains("\"event\":\"request\""), "{text}");
+
+    std::fs::remove_dir_all(directory).expect("cleans up");
+}
+
+/// A file-backed writer that stops accepting bytes once its budget is spent,
+/// so a record can be torn the way a full disk tears it.
+#[cfg(unix)]
+struct TornWriter {
+    file: File,
+    state: std::rc::Rc<TornState>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct TornState {
+    /// Bytes still allowed to land; `None` means the writer is healthy.
+    budget: std::cell::Cell<Option<usize>>,
+    /// Bytes that landed so far.
+    landed: std::cell::Cell<usize>,
+}
+
+#[cfg(unix)]
+impl Write for TornWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let landed = self.state.landed.get();
+        let allowed = match self.state.budget.get() {
+            Some(budget) if landed >= budget => {
+                return Err(std::io::Error::other("no space left on device"));
+            }
+            Some(budget) => budget - landed,
+            None => buf.len(),
+        };
+        let count = allowed.min(buf.len());
+        self.file.write_all(&buf[..count])?;
+        self.state.landed.set(landed + count);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// A write-only trail whose repair cannot run: once a write tears the tail,
+/// the next record must fail closed instead of merging with the fragment.
+#[cfg(unix)]
+#[test]
+fn a_write_only_trail_does_not_append_the_next_record_while_the_repair_is_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temp_trail_dir("write-only-dirty");
+    let path = directory.join("trail.jsonl");
+    std::fs::write(&path, "{\"event\":\"request\"}\n").expect("writes the trail");
+    // Write-only: the append open succeeds, the read/write repair open does not.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200))
+        .expect("makes the trail write-only");
+
+    let file = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("opens the trail for appending");
+    let regular = file.metadata().map(|meta| meta.is_file()).unwrap_or(false);
+    let state = std::rc::Rc::new(TornState::default());
+    state.budget.set(Some(10));
+    let (warnings, reporter) = capture_repair_warnings();
+    let mut sink = append_sink(
+        &path,
+        reporter,
+        regular,
+        Box::new(TornWriter {
+            file,
+            state: std::rc::Rc::clone(&state),
+        }),
+    );
+
+    assert!(
+        sink.record(&ExchangeEvent::request(1, &meta(), "hello"))
+            .is_err(),
+        "the write runs out of room"
+    );
+
+    // The repair cannot open the write-only trail, so the next record fails
+    // closed rather than merging with the fragment the failed write left.
+    state.budget.set(None);
+    let landed = state.landed.get();
+    assert!(
+        sink.record(&ExchangeEvent::response_ok(2, 1, "hi", None, None, None))
+            .is_err(),
+        "the record fails while the repair is unavailable"
+    );
+    assert_eq!(
+        state.landed.get(),
+        landed,
+        "the failed record was not appended"
+    );
+    assert_eq!(
+        warnings.borrow().len(),
+        1,
+        "one repair-unavailable warning: {:?}",
+        warnings.borrow()
+    );
+    assert!(warnings.borrow()[0].contains("repair unavailable"));
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restores the trail permissions");
+    let text = std::fs::read_to_string(&path).expect("reads the trail");
+    assert!(
+        !text.contains("response_ok"),
+        "the failed record was not appended: {text}"
+    );
+
+    std::fs::remove_dir_all(directory).expect("cleans up");
+}
+
+/// A non-regular target — a stream, not a file — is written as before: no
+/// read, no truncate, no repair attempt.
+#[cfg(unix)]
+#[test]
+fn a_non_regular_event_log_target_is_written_without_a_repair_attempt() {
+    let (warnings, reporter) = capture_repair_warnings();
+    let mut sink = open_append_sink_reporting("/dev/stderr", reporter);
+    sink.record(&ExchangeEvent::request(1, &meta(), "hello"))
+        .expect("the device accepts the write");
+
+    assert!(
+        warnings.borrow().is_empty(),
+        "a stream is never repaired: {:?}",
+        warnings.borrow()
+    );
+}
+
 /// A network-free [`crate::transport::http::HttpClient`] fake that
 /// captures the JSON body of the last request it served, via a shared
 /// handle a test retains after the fake is moved into a [`ClaudeClient`].

@@ -16,7 +16,10 @@
 //! defining its own deserialize mirrors, since these types are already
 //! `Deserialize`.
 
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -1016,27 +1019,266 @@ impl EventSink for NoopSink {
     }
 }
 
+/// Reports one append-repair diagnostic — a torn tail that was dropped, or a
+/// repair that could not run. The caller chooses where the diagnostic goes:
+/// stderr in production, a capture buffer in tests.
+pub(crate) type RepairReporter = Rc<dyn Fn(&str)>;
+
+/// Opens a trail for a boundary repair.
+pub(crate) type RepairOpener = Box<dyn Fn(&Path) -> io::Result<File>>;
+
+/// The outcome of one boundary repair.
+enum RepairStatus {
+    /// The boundary is intact — nothing to repair, or the repair landed.
+    Intact,
+    /// The trail cannot be opened for repair.
+    Unavailable(io::Error),
+    /// The trail was opened, but the repair itself did not complete.
+    Failed(io::Error),
+}
+
+/// Restores the trailing boundary of a path-backed JSONL trail.
+///
+/// A trail is only ever appended to, so a write that dies half-way leaves a
+/// torn final line. Appending after it would merge the fragment with the
+/// next record into one invalid line, and the trail would stay broken for
+/// every later turn. The repairer restores the boundary first:
+///
+/// - a newline-terminated tail is left byte-for-byte untouched;
+/// - a complete JSON record that lost only its newline gets one newline;
+/// - a torn fragment is truncated back to the last newline (or to byte zero)
+///   and one warning is reported.
+///
+/// Only a regular file is repaired. A FIFO, `/dev/stderr`, or any other
+/// non-regular target is written as before — no read, no truncate.
+pub(crate) struct AppendRepairer {
+    /// The trail being repaired.
+    path: PathBuf,
+    /// Whether the last write may have torn the trail's tail.
+    dirty: bool,
+    /// Where the repair diagnostics go.
+    reporter: RepairReporter,
+    /// How the trail is opened for repair.
+    open: RepairOpener,
+}
+
+impl AppendRepairer {
+    /// Creates a repairer for the trail at `path`.
+    pub(crate) fn new(path: PathBuf, report: RepairReporter) -> Self {
+        Self::with_opener(path, report, Box::new(open_for_repair))
+    }
+
+    /// Creates a repairer that opens the trail through `open`.
+    ///
+    /// The seam a test uses to make the repair unavailable, or to let it fail
+    /// after the trail was opened.
+    pub(crate) fn with_opener(path: PathBuf, report: RepairReporter, open: RepairOpener) -> Self {
+        Self {
+            path,
+            dirty: false,
+            reporter: report,
+            open,
+        }
+    }
+
+    /// Marks the trail as possibly torn. Called before every write; cleared
+    /// only once the write and its flush have both landed whole.
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Clears the torn flag after a write that landed whole.
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Reports one diagnostic through the repairer's reporter.
+    fn report(&self, message: &str) {
+        (self.reporter)(message);
+    }
+
+    /// Restores the trail's trailing boundary, once, before the first record.
+    ///
+    /// A repair that could not run — the trail cannot be opened — is reported
+    /// and leaves the trail as it is: a clean write may still follow. A
+    /// repair that ran and failed leaves the trail damaged, so the repairer
+    /// is marked dirty: the next record fails closed, and the repair is
+    /// retried with it.
+    pub(crate) fn inspect(&mut self) {
+        match self.repair_boundary() {
+            RepairStatus::Intact => {}
+            RepairStatus::Unavailable(err) => self.report(&format!(
+                "append-boundary repair unavailable for {:?}: {err}",
+                self.path
+            )),
+            RepairStatus::Failed(err) => {
+                self.mark_dirty();
+                self.report(&format!(
+                    "append-boundary repair failed for {:?}: {err}",
+                    self.path
+                ));
+            }
+        }
+    }
+
+    /// Repairs the trail's trailing boundary now.
+    fn repair_boundary(&self) -> RepairStatus {
+        repair_boundary(&self.path, &*self.open, &|message| (self.reporter)(message))
+    }
+
+    /// Repairs the boundary when the last write may have torn it.
+    ///
+    /// A failure is returned to the caller: the next record must not be
+    /// appended to a trail whose boundary is unknown, or it would merge with
+    /// the fragment the failed write left behind. The trail stays dirty, so
+    /// the next record retries the repair.
+    pub(crate) fn repair_if_dirty(&mut self) -> io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        match self.repair_boundary() {
+            RepairStatus::Intact => {
+                self.dirty = false;
+                Ok(())
+            }
+            RepairStatus::Unavailable(err) | RepairStatus::Failed(err) => Err(err),
+        }
+    }
+}
+
+/// Opens a trail for a boundary repair.
+fn open_for_repair(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
+}
+
+/// Repairs the trailing boundary of the JSONL trail at `path`.
+///
+/// A newline-terminated trail is left byte-for-byte untouched. A complete
+/// JSON record that lost only its newline gets the newline back. A torn
+/// fragment is truncated away, and one warning is reported.
+fn repair_boundary(
+    path: &Path,
+    open: &dyn Fn(&Path) -> io::Result<File>,
+    report: &dyn Fn(&str),
+) -> RepairStatus {
+    let mut file = match open(path) {
+        Ok(file) => file,
+        Err(err) => return RepairStatus::Unavailable(err),
+    };
+    match repair_opened(&mut file, path, report) {
+        Ok(()) => RepairStatus::Intact,
+        Err(err) => RepairStatus::Failed(err),
+    }
+}
+
+/// Repairs the trailing boundary of an opened trail.
+fn repair_opened(file: &mut File, path: &Path, report: &dyn Fn(&str)) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let (start, fragment) = trailing_fragment(file, len)?;
+    if fragment.is_empty() {
+        return Ok(());
+    }
+    // Strict bytes, not a lossy decode: invalid UTF-8 in the fragment must
+    // not turn into a replacement character that reads as valid JSON.
+    if serde_json::from_slice::<serde_json::Value>(&fragment).is_ok() {
+        // A whole record that only lost its newline: give the newline back,
+        // so the next record starts on its own line.
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        return Ok(());
+    }
+    // A torn fragment: drop it, so the next record cannot merge with it.
+    file.set_len(start)?;
+    file.flush()?;
+    report(&format!(
+        "repaired a truncated trailing record in {path:?} ({} bytes dropped)",
+        fragment.len()
+    ));
+    Ok(())
+}
+
+/// Returns the bytes after the trail's last newline and the offset they
+/// start at. An empty fragment means the trail ends cleanly.
+fn trailing_fragment(file: &mut File, len: u64) -> io::Result<(u64, Vec<u8>)> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut end = len;
+    // The whole file is the fragment until a newline is found.
+    let mut start = 0;
+    while end > 0 {
+        let chunk_len = CHUNK.min(end);
+        let chunk_start = end - chunk_len;
+        let mut chunk = vec![0u8; chunk_len as usize];
+        file.seek(SeekFrom::Start(chunk_start))?;
+        file.read_exact(&mut chunk)?;
+        if let Some(offset) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            start = chunk_start + offset as u64 + 1;
+            break;
+        }
+        end = chunk_start;
+    }
+    let mut fragment = vec![0u8; (len - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut fragment)?;
+    Ok((start, fragment))
+}
+
 /// An [`EventSink`] that writes one JSON object per line to a [`Write`].
 ///
 /// Each event is flushed immediately so a consumer tailing the sink sees the
-/// request line before the (possibly slow) response line.
+/// request line before the (possibly slow) response line. The record and its
+/// newline go out in one write, so a failed write can only tear the trail's
+/// tail — which the attached [`AppendRepairer`] restores before the next
+/// record.
 pub struct WriterSink<W: Write> {
     writer: W,
+    /// Restores the trail's trailing boundary after a failed write; absent
+    /// for a sink over a generic writer.
+    repairer: Option<AppendRepairer>,
 }
 
 impl<W: Write> WriterSink<W> {
     /// Creates a sink that writes JSONL to `writer`.
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            repairer: None,
+        }
+    }
+
+    /// Creates a sink that writes JSONL to `writer` and restores the
+    /// trail's trailing boundary after a failed write.
+    pub(crate) fn with_repairer(writer: W, repairer: AppendRepairer) -> Self {
+        Self {
+            writer,
+            repairer: Some(repairer),
+        }
     }
 }
 
 impl<W: Write> EventSink for WriterSink<W> {
     fn record(&mut self, event: &ExchangeEvent) -> io::Result<()> {
-        let line = serde_json::to_string(event).map_err(io::Error::other)?;
+        let mut line = serde_json::to_string(event).map_err(io::Error::other)?;
+        line.push('\n');
+        if let Some(repairer) = self.repairer.as_mut() {
+            // A previous write may have torn the tail: restore the boundary
+            // before this record, so it cannot merge with the fragment.
+            repairer.repair_if_dirty()?;
+        }
+        if let Some(repairer) = self.repairer.as_mut() {
+            // Assume the tail is torn until the write and its flush have
+            // both landed; a failure leaves it dirty for the next record.
+            repairer.mark_dirty();
+        }
         self.writer.write_all(line.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()
+        self.writer.flush()?;
+        if let Some(repairer) = self.repairer.as_mut() {
+            repairer.clear_dirty();
+        }
+        Ok(())
     }
 }
 
@@ -1044,11 +1286,72 @@ impl<W: Write> EventSink for WriterSink<W> {
 mod tests {
     use super::*;
     use serde_json::Value;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     fn meta() -> ExchangeMeta {
         ExchangeMeta {
             model: "claude-test-model".to_string(),
             base_url: "https://api.anthropic.com".to_string(),
+        }
+    }
+
+    /// A trail path for one repair test.
+    fn temp_trail(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "leg-events-repair-{name}-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    /// Captures the repair diagnostics into a shared buffer.
+    fn capture_reporter() -> (Rc<RefCell<Vec<String>>>, RepairReporter) {
+        let warnings = Rc::new(RefCell::new(Vec::new()));
+        let reporter = {
+            let warnings = Rc::clone(&warnings);
+            Rc::new(move |message: &str| warnings.borrow_mut().push(message.to_string()))
+                as RepairReporter
+        };
+        (warnings, reporter)
+    }
+
+    /// A file-backed [`Write`] that stops accepting bytes once its budget is
+    /// spent, so a record can be torn the way a full disk tears it.
+    struct TornWriter {
+        file: File,
+        state: Rc<TornState>,
+    }
+
+    #[derive(Default)]
+    struct TornState {
+        /// Bytes still allowed to land; `None` means the writer is healthy.
+        budget: Cell<Option<usize>>,
+        /// Bytes that landed so far.
+        landed: Cell<usize>,
+    }
+
+    impl Write for TornWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let landed = self.state.landed.get();
+            let allowed = match self.state.budget.get() {
+                Some(budget) if landed >= budget => {
+                    return Err(io::Error::other("no space left on device"));
+                }
+                Some(budget) => budget - landed,
+                None => buf.len(),
+            };
+            let count = allowed.min(buf.len());
+            self.file.write_all(&buf[..count])?;
+            self.state.landed.set(landed + count);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
         }
     }
 
@@ -1378,5 +1681,227 @@ mod tests {
             assert_eq!(value["reason"], expected);
             assert!(value.get("cooldown_until_ms").is_none());
         }
+    }
+
+    #[test]
+    fn a_newline_terminated_trail_is_left_byte_for_byte_unchanged() {
+        let path = temp_trail("clean");
+        let prefix = b"{\"event\":\"request\",\"prompt\":\"hi\"}\n{\"event\":\"response_ok\"}\n";
+        std::fs::write(&path, prefix).expect("writes the trail");
+        let (warnings, reporter) = capture_reporter();
+
+        AppendRepairer::new(path.clone(), reporter).inspect();
+
+        assert_eq!(std::fs::read(&path).expect("reads"), prefix);
+        assert!(
+            warnings.borrow().is_empty(),
+            "a clean tail is not damage: {:?}",
+            warnings.borrow()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_whole_record_missing_only_its_newline_keeps_its_bytes() {
+        let path = temp_trail("no-newline");
+        let record = "{\"event\":\"request\",\"prompt\":\"hi\"}";
+        std::fs::write(&path, record).expect("writes the trail");
+        let (warnings, reporter) = capture_reporter();
+
+        AppendRepairer::new(path.clone(), reporter).inspect();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reads"),
+            format!("{record}\n")
+        );
+        assert!(
+            warnings.borrow().is_empty(),
+            "a whole record is not damage: {:?}",
+            warnings.borrow()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_tail_with_invalid_utf8_is_dropped_rather_than_terminated() {
+        let path = temp_trail("invalid-utf8");
+        let earlier = serde_json::to_string(&ExchangeEvent::request(1, &meta(), "earlier"))
+            .expect("serializes");
+        let mut trail = format!("{earlier}\n").into_bytes();
+        // A whole record whose text is not valid UTF-8. A lossy decode would
+        // turn the bad byte into a replacement character, read as valid JSON,
+        // and terminate the record — turning a tolerated partial line into a
+        // hard corruption.
+        trail.extend_from_slice(b"{\"event\":\"request\",\"prompt\":\"\xff\"}");
+        std::fs::write(&path, &trail).expect("writes the trail");
+        let (warnings, reporter) = capture_reporter();
+
+        AppendRepairer::new(path.clone(), reporter).inspect();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reads"),
+            format!("{earlier}\n"),
+            "the invalid tail is dropped, not terminated"
+        );
+        assert_eq!(
+            warnings.borrow().len(),
+            1,
+            "exactly one repair warning: {:?}",
+            warnings.borrow()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_torn_write_is_repaired_before_the_next_record() {
+        let path = temp_trail("torn");
+        let earlier = serde_json::to_string(&ExchangeEvent::request(1, &meta(), "earlier"))
+            .expect("serializes");
+        std::fs::write(&path, format!("{earlier}\n")).expect("writes the trail");
+        let state = Rc::new(TornState::default());
+        state.budget.set(Some(10));
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens the trail");
+        let (warnings, reporter) = capture_reporter();
+        let mut sink = WriterSink::with_repairer(
+            TornWriter {
+                file,
+                state: Rc::clone(&state),
+            },
+            AppendRepairer::new(path.clone(), reporter),
+        );
+
+        assert!(
+            sink.record(&ExchangeEvent::request(2, &meta(), "torn"))
+                .is_err(),
+            "the write runs out of room"
+        );
+
+        // The writer recovers; the next record must start on its own line.
+        state.budget.set(None);
+        sink.record(&ExchangeEvent::response_ok(3, 1, "hi", None, None, None))
+            .expect("the next record lands");
+
+        let text = std::fs::read_to_string(&path).expect("reads the trail");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "the torn fragment is gone: {text}");
+        assert_eq!(lines[0], earlier);
+        for line in &lines {
+            serde_json::from_str::<Value>(line).expect("every line is a whole record");
+        }
+        assert_eq!(
+            warnings.borrow().len(),
+            1,
+            "exactly one repair warning: {:?}",
+            warnings.borrow()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_trail_whose_repair_cannot_open_fails_the_record_instead_of_appending_it() {
+        let path = temp_trail("unavailable");
+        let earlier = serde_json::to_string(&ExchangeEvent::request(1, &meta(), "earlier"))
+            .expect("serializes");
+        std::fs::write(&path, format!("{earlier}\n")).expect("writes the trail");
+        let state = Rc::new(TornState::default());
+        state.budget.set(Some(10));
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens the trail");
+        let (warnings, reporter) = capture_reporter();
+        // The repair handle cannot be opened — a trail that can only be
+        // written, not read.
+        let opener: RepairOpener = Box::new(|_path: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "repair handle denied",
+            ))
+        });
+        let mut sink = WriterSink::with_repairer(
+            TornWriter {
+                file,
+                state: Rc::clone(&state),
+            },
+            AppendRepairer::with_opener(path.clone(), reporter, opener),
+        );
+
+        assert!(
+            sink.record(&ExchangeEvent::request(2, &meta(), "torn"))
+                .is_err(),
+            "the write runs out of room"
+        );
+
+        // The trail cannot be repaired, so the next record must fail rather
+        // than merge with the fragment the failed write left.
+        state.budget.set(None);
+        let landed = state.landed.get();
+        assert!(
+            sink.record(&ExchangeEvent::response_ok(3, 1, "hi", None, None, None))
+                .is_err(),
+            "the record fails while the trail cannot be repaired"
+        );
+        assert_eq!(
+            state.landed.get(),
+            landed,
+            "the failed record was not appended"
+        );
+        assert!(
+            warnings.borrow().is_empty(),
+            "the failure travels with the record error: {:?}",
+            warnings.borrow()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_repair_that_fails_after_the_open_leaves_the_next_record_failing_closed() {
+        let path = temp_trail("failed-repair");
+        let earlier = serde_json::to_string(&ExchangeEvent::request(1, &meta(), "earlier"))
+            .expect("serializes");
+        let mut trail = format!("{earlier}\n").into_bytes();
+        trail.extend_from_slice(b"{\"event\":\"request\"");
+        std::fs::write(&path, &trail).expect("writes the trail");
+        let (warnings, reporter) = capture_reporter();
+        // The trail can be inspected, but not repaired: the handle is
+        // read-only, so the truncation fails.
+        let opener: RepairOpener = Box::new(|path: &Path| File::open(path));
+        let mut repairer = AppendRepairer::with_opener(path.clone(), reporter, opener);
+
+        repairer.inspect();
+
+        assert_eq!(
+            warnings.borrow().len(),
+            1,
+            "one repair-failure warning: {:?}",
+            warnings.borrow()
+        );
+        assert!(
+            warnings.borrow()[0].contains("repair failed"),
+            "the diagnostic says the repair ran and failed: {:?}",
+            warnings.borrow()
+        );
+
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens the trail");
+        let mut sink = WriterSink::with_repairer(file, repairer);
+        assert!(
+            sink.record(&ExchangeEvent::response_ok(3, 1, "hi", None, None, None))
+                .is_err(),
+            "the record fails while the boundary is unknown"
+        );
+
+        let text = std::fs::read_to_string(&path).expect("reads the trail");
+        assert_eq!(
+            text,
+            format!("{earlier}\n{{\"event\":\"request\""),
+            "the failed record was not appended"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
