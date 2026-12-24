@@ -95,7 +95,9 @@ jobs:
             target: aarch64-unknown-linux-musl
             archive: tar.gz
             cross: true
-          - runner: macos-15-intel
+          # The organization's own Mac builds the x86_64 slice natively and
+          # runs it through Rosetta for the version check.
+          - runner: [self-hosted, macOS, ARM64]
             target: x86_64-apple-darwin
             archive: tar.gz
             cross: false
