@@ -55,6 +55,13 @@ make_git_fixture() {
         git -C "${repo}" commit -q -m "${subject}"
 }
 
+make_release_remote() {
+    local remote="${1}"
+
+    git init -q --bare "${remote}"
+    git -C "${remote}" symbolic-ref HEAD refs/heads/main
+}
+
 changelog_commit() {
     local repo="${1}" date="${2}" subject="${3}"
 
@@ -689,6 +696,158 @@ test_patch_release_updates_manifest_and_lockfile() (
         "patch lockfile matches tag"
 )
 
+test_release_workflow_pushes_the_branch_and_the_tag_atomically() (
+    set -euo pipefail
+    local push_line
+    push_line="$(grep -F 'git push' "${ROOT}/.github/workflows/release.yml")"
+
+    case "${push_line}" in
+        *"--atomic"*) ;;
+        *) fail "the release push is atomic" ;;
+    esac
+    case "${push_line}" in
+        *'HEAD:'*'refs/tags/'*) ;;
+        *) fail "the release push carries the branch and the tag" ;;
+    esac
+)
+
+test_atomic_push_leaves_neither_the_commit_nor_the_tag() (
+    set -euo pipefail
+    local remote control work clone status moved_commit release_commit
+    remote="$(mktemp -d)"
+    control="$(mktemp -d)"
+    work="$(mktemp -d)"
+    clone="$(mktemp -d)"
+    trap 'rm -rf "${remote}" "${control}" "${work}" "${clone}"' EXIT
+
+    make_release_remote "${remote}"
+    make_release_remote "${control}"
+    git init -q "${work}"
+    git -C "${work}" symbolic-ref HEAD refs/heads/main
+    git -C "${work}" config user.email "release-test@leg.local"
+    git -C "${work}" config user.name "leg release test"
+    git -C "${work}" remote add origin "${remote}"
+    git -C "${work}" remote add control "${control}"
+    printf 'seed\n' >"${work}/seed.txt"
+    git -C "${work}" add seed.txt
+    git -C "${work}" commit -q -m "chore: seed the release remote"
+    git -C "${work}" push -q origin main
+    git -C "${work}" push -q control main
+
+    # main moves forward on both remotes after this checkout was made.
+    git clone -q "${remote}" "${clone}"
+    git -C "${clone}" config user.email "release-test@leg.local"
+    git -C "${clone}" config user.name "leg release test"
+    git -C "${clone}" remote add control "${control}"
+    printf 'moved\n' >"${clone}/moved.txt"
+    git -C "${clone}" add moved.txt
+    git -C "${clone}" commit -q -m "chore: move main forward"
+    git -C "${clone}" push -q origin main
+    git -C "${clone}" push -q control main
+    moved_commit="$(git -C "${clone}" rev-parse HEAD)"
+
+    printf 'release\n' >"${work}/release.txt"
+    git -C "${work}" add release.txt
+    git -C "${work}" commit -q -m "chore(release): v0.1.0 [skip ci]"
+    git -C "${work}" tag v0.1.0
+    release_commit="$(git -C "${work}" rev-parse HEAD)"
+
+    # The plain push is what left the orphan tag behind: the branch is
+    # rejected, the tag is still created.
+    status=0
+    git -C "${work}" push control HEAD:main refs/tags/v0.1.0 >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+    assert_eq "v0.1.0" "$(git -C "${control}" tag --list 'v0.1.0')" \
+        "a plain push leaves the tag behind when the branch is rejected"
+
+    status=0
+    git -C "${work}" push --atomic origin HEAD:main refs/tags/v0.1.0 >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+    assert_eq "" "$(git -C "${remote}" tag --list 'v0.1.0')" \
+        "an atomic push leaves no tag behind"
+    assert_eq "${moved_commit}" "$(git -C "${remote}" rev-parse main)" \
+        "an atomic push leaves the remote branch where it was"
+    assert_eq "" \
+        "$(git -C "${remote}" for-each-ref --format='%(refname)' --points-at "${release_commit}")" \
+        "an atomic push leaves the remote without a reference to the release commit"
+)
+
+test_release_skips_a_tag_that_exists_outside_head_history() (
+    set -euo pipefail
+    local repo tag version orphan_commit
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    make_git_fixture "${repo}" "fix: prepare a release"
+    git -C "${repo}" tag v0.1.0
+    printf 'fix\n' >"${repo}/fix.txt"
+    git -C "${repo}" add fix.txt
+    git -C "${repo}" commit -q -m "fix: repair the release flow"
+
+    # A tag left behind by a rejected push points at a commit that is not in
+    # HEAD's history.
+    git -C "${repo}" commit -q --allow-empty -m "chore(release): v0.1.1 [skip ci]"
+    orphan_commit="$(git -C "${repo}" rev-parse HEAD)"
+    git -C "${repo}" tag v0.1.1
+    git -C "${repo}" reset -q --hard HEAD^
+
+    tag="$(cd "${repo}" && release_create_tag 2>"${repo}/stderr.txt")"
+    version="${tag#v}"
+
+    assert_eq "v0.1.2" "${tag}" "the tag that exists away from HEAD is skipped"
+    grep -F "v0.1.1" "${repo}/stderr.txt" >/dev/null \
+        || fail "the skipped tag is named on stderr"
+    assert_eq "${version}" "$(cd "${repo}" && release_manifest_version)" \
+        "the manifest matches the chosen tag"
+    assert_eq "${version}" "$(cd "${repo}" && release_lockfile_version)" \
+        "the lockfile matches the chosen tag"
+    assert_eq "$(git -C "${repo}" rev-parse HEAD)" \
+        "$(git -C "${repo}" rev-parse "${tag}^{commit}")" \
+        "the chosen tag points at the release commit"
+    assert_eq "${orphan_commit}" "$(git -C "${repo}" rev-parse "refs/tags/v0.1.1^{commit}")" \
+        "the skipped tag is left where it was"
+)
+
+test_release_notes_cover_every_commit_since_the_last_merged_tag() (
+    set -euo pipefail
+    local repo tag notes changelog
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    make_git_fixture "${repo}" "chore: release baseline"
+    git -C "${repo}" tag v0.1.0
+    printf 'docs\n' >"${repo}/docs.txt"
+    git -C "${repo}" add docs.txt
+    git -C "${repo}" commit -q -m "docs: describe the first change"
+    printf 'feat\n' >"${repo}/feat.txt"
+    git -C "${repo}" add feat.txt
+    git -C "${repo}" commit -q -m "feat: add the first feature"
+
+    # A change that never reached main, tagged by a release run whose branch
+    # push was rejected. The feature commit asks for v0.2.0, so the orphan
+    # tag takes that name.
+    git -C "${repo}" commit -q --allow-empty -m "fix: a change that never reached main"
+    git -C "${repo}" tag v0.2.0
+    git -C "${repo}" reset -q --hard HEAD^
+
+    tag="$(cd "${repo}" && release_create_tag 2>/dev/null)"
+    notes="$(cd "${repo}" && release_generate_release_notes "${tag}")"
+    changelog="$(cd "${repo}" && release_generate_changelog -)"
+
+    assert_eq "v0.2.1" "${tag}" "the tag that exists away from HEAD is skipped"
+    assert_eq "## v0.2.1 ($(git -C "${repo}" log -1 --format=%cs "${tag}^{commit}"))" \
+        "$(printf '%s\n' "${notes}" | grep '^## ')" \
+        "the release notes name the new tag"
+    assert_eq "- feat: add the first feature
+- docs: describe the first change" \
+        "$(printf '%s\n' "${notes}" | grep '^- ')" \
+        "the release notes cover every commit since the last tag"
+    assert_eq "" "$(printf '%s\n' "${notes}" | grep -F 'a change that never reached main' || true)" \
+        "the release notes leave the orphaned change out"
+    assert_eq "" "$(printf '%s\n' "${changelog}" | grep -F 'a change that never reached main' || true)" \
+        "the changelog leaves the orphaned change out"
+    grep -F "feat: add the first feature" <<<"${changelog}" >/dev/null \
+        || fail "the changelog covers the commits since the last tag"
+)
+
 test_changelog_groups_tags_and_filters_skip_ci_commits() (
     set -euo pipefail
     local repo generated group
@@ -1264,6 +1423,10 @@ tests=(
     test_first_release_commits_generated_changelog_after_tag
     test_feature_release_updates_manifest_and_lockfile
     test_patch_release_updates_manifest_and_lockfile
+    test_release_workflow_pushes_the_branch_and_the_tag_atomically
+    test_atomic_push_leaves_neither_the_commit_nor_the_tag
+    test_release_skips_a_tag_that_exists_outside_head_history
+    test_release_notes_cover_every_commit_since_the_last_merged_tag
     test_changelog_groups_tags_and_filters_skip_ci_commits
     test_release_notes_cover_only_requested_tag
     test_changelog_writes_idempotently_and_preserves_existing_file_on_error

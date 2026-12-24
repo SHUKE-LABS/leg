@@ -10,8 +10,8 @@ use std::time::Instant;
 use crate::config::{LegConfig, system_prompt_for_turn};
 use crate::error::{LegError, Result};
 use crate::events::{
-    DeferredSink, EventSink, Exchange, ExchangeEvent, ExchangeMeta, NoopSink, Outcome, ToolStatus,
-    WriterSink, now_ms, trail_content,
+    AppendRepairer, DeferredSink, EventSink, Exchange, ExchangeEvent, ExchangeMeta, NoopSink,
+    Outcome, RepairReporter, ToolStatus, WriterSink, now_ms, trail_content,
 };
 use crate::guest;
 use crate::hooks::HookEvent;
@@ -2387,14 +2387,79 @@ fn open_event_sink() -> Box<dyn EventSink> {
 /// read and this open — falls back to [`NoopSink`] with a stderr warning:
 /// the session still runs, it just stops accumulating a trail, which is
 /// preferable to refusing an otherwise-healthy interactive session.
+///
+/// An existing trail may end in a torn record — a write that died half-way.
+/// Appending straight after it would merge the fragment with the next record
+/// into one invalid line, so the boundary is restored first (see
+/// [`append_repairer`]).
 fn open_append_sink(path: &str) -> Box<dyn EventSink> {
+    open_append_sink_reporting(path, stderr_reporter())
+}
+
+/// [`open_append_sink`] with an injectable warning reporter, so a test can
+/// capture the repair diagnostics the production path prints.
+fn open_append_sink_reporting(path: &str, report: RepairReporter) -> Box<dyn EventSink> {
     match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => Box::new(WriterSink::new(file)),
+        Ok(file) => {
+            let regular = file.metadata().map(|meta| meta.is_file()).unwrap_or(false);
+            append_sink(Path::new(path), report, regular, Box::new(file))
+        }
         Err(err) => {
             eprintln!("warning: failed to open {path:?} for recording: {err}");
             Box::new(NoopSink)
         }
     }
+}
+
+/// Builds the append sink over an opened trail.
+///
+/// The repairer is attached only for a regular file, whose trailing boundary
+/// can be restored; a stream is written as before.
+fn append_sink(
+    path: &Path,
+    report: RepairReporter,
+    regular: bool,
+    writer: Box<dyn Write>,
+) -> Box<dyn EventSink> {
+    match trail_repairer(path, regular, report, true) {
+        Some(repairer) => Box::new(WriterSink::with_repairer(writer, repairer)),
+        None => Box::new(WriterSink::new(writer)),
+    }
+}
+
+/// The reporter the production paths print their repair diagnostics to.
+fn stderr_reporter() -> RepairReporter {
+    Rc::new(|message: &str| eprintln!("warning: {message}"))
+}
+
+/// Builds the append-boundary repairer for a trail.
+///
+/// `regular` says whether the target is a regular file. Only a regular file
+/// can have its trailing boundary restored, so a stream — a FIFO,
+/// `/dev/stderr` — is written as before: no read, no truncate, no repair. A
+/// regular file gets its trailing boundary restored once, before the first
+/// record.
+///
+/// When the repair cannot run — the separate read/write handle cannot be
+/// opened — the diagnostic goes to the reporter and the write-only sink is
+/// kept: the repairer stays attached, so a later torn write is retried, and
+/// the record that follows fails closed until the trail can be repaired. When
+/// the repair runs but fails, the trail's tail is unknown, so the repairer is
+/// marked dirty and the next record fails closed as well.
+fn trail_repairer(
+    path: &Path,
+    regular: bool,
+    report: RepairReporter,
+    inspect: bool,
+) -> Option<AppendRepairer> {
+    if !regular {
+        return None;
+    }
+    let mut repairer = AppendRepairer::new(path.to_path_buf(), report);
+    if inspect {
+        repairer.inspect();
+    }
+    Some(repairer)
 }
 
 /// Resolves the named-session directory using the documented environment
@@ -2481,7 +2546,30 @@ struct SessionEventSink {
 }
 
 /// Opens the required session trail and the optional `LEG_EVENT_LOG` sink.
+///
+/// A resumed session appends to the trail it read from, which may end in a
+/// torn record; the boundary is restored before the first new event. A
+/// freshly created trail has no tail to restore, but the repairer is still
+/// attached, so a failed write is recovered before the next record.
 fn open_session_event_sink(path: &Path, create_new: bool) -> Result<SessionEventSink> {
+    let event_log = std::env::var(EVENT_LOG_ENV)
+        .ok()
+        .filter(|path| !path.trim().is_empty());
+    open_session_event_sink_with(path, create_new, stderr_reporter(), event_log.as_deref())
+}
+
+/// [`open_session_event_sink`] with an injectable warning reporter and an
+/// explicit event-log path, so a test can capture the repair diagnostics the
+/// production path prints.
+///
+/// `event_log` is `None` when no legacy event log is wanted; the production
+/// wrapper resolves [`EVENT_LOG_ENV`] once and passes it on.
+fn open_session_event_sink_with(
+    path: &Path,
+    create_new: bool,
+    report: RepairReporter,
+    event_log: Option<&str>,
+) -> Result<SessionEventSink> {
     let mut options = OpenOptions::new();
     options.write(true).append(true);
     if create_new {
@@ -2493,11 +2581,16 @@ fn open_session_event_sink(path: &Path, create_new: bool) -> Result<SessionEvent
             path
         ))
     })?;
-    let event_log = open_event_sink_excluding(path);
+    let event_log = open_event_sink_excluding(path, event_log, report.clone());
     let session_write_error = Rc::new(RefCell::new(None));
+    let regular = file.metadata().map(|meta| meta.is_file()).unwrap_or(false);
+    let session: Box<dyn EventSink> = match trail_repairer(path, regular, report, !create_new) {
+        Some(repairer) => Box::new(WriterSink::with_repairer(file, repairer)),
+        None => Box::new(WriterSink::new(file)),
+    };
     Ok(SessionEventSink {
         sink: Box::new(CompositeEventSink {
-            session: Box::new(WriterSink::new(file)),
+            session,
             event_log,
             session_write_error: Rc::clone(&session_write_error),
         }),
@@ -2505,15 +2598,20 @@ fn open_session_event_sink(path: &Path, create_new: bool) -> Result<SessionEvent
     })
 }
 
-/// Opens `LEG_EVENT_LOG` unless it points at the session store file itself.
-fn open_event_sink_excluding(session_path: &Path) -> Box<dyn EventSink> {
-    match std::env::var(EVENT_LOG_ENV) {
-        Ok(path) if !path.trim().is_empty() => {
-            let event_path = Path::new(&path);
+/// Opens the optional legacy event log unless it points at the session store
+/// file itself.
+fn open_event_sink_excluding(
+    session_path: &Path,
+    event_log: Option<&str>,
+    report: RepairReporter,
+) -> Box<dyn EventSink> {
+    match event_log {
+        Some(path) if !path.trim().is_empty() => {
+            let event_path = Path::new(path);
             if same_file_path(event_path, session_path) {
                 Box::new(NoopSink)
             } else {
-                open_append_sink(&path)
+                open_append_sink_reporting(path, report)
             }
         }
         _ => Box::new(NoopSink),

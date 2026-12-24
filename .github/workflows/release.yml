@@ -77,7 +77,9 @@ jobs:
           if-no-files-found: error
 
       - name: Push release commit and tag
-        run: git push origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/${{ steps.release.outputs.tag }}"
+        # --atomic keeps the branch and the tag together: a rejected branch
+        # push must not leave an orphan tag behind.
+        run: git push --atomic origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/${{ steps.release.outputs.tag }}"
 
   build:
     needs: tag
