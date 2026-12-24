@@ -275,3 +275,6 @@ when called through a pty master, the master lock. The LegHost host-resize
 caller uses the unlocked helper, so a guest that reaps a child while its
 terminal is resized cannot take `tty->lock` and `pids_lock` in the opposite
 order.
+
+`app/Terminal.m` calls `tty_set_winsize` without taking `tty->lock`; the helper
+owns that lock and delivers `SIGWINCH` after releasing it.

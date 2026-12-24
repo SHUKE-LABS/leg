@@ -48,12 +48,15 @@ final class LegHostUITests: XCTestCase {
         Data(shortcutBridgeScript.utf8).base64EncodedString()
 
     /// The shell waits for the test to start it, then repeatedly starts and
-    /// reaps short-lived children while a SIGWINCH trap records host resizes.
+    /// reaps short-lived children while a SIGWINCH trap counts host resizes.
+    /// Its exit status reports whether a resize reached the foreground group,
+    /// because the host hides the terminal after the guest exits.
     private static let resizeExitScript = [
-        #"trap "printf '%s\n' IOS_RESIZE_SIGWINCH" WINCH;"#,
         #"printf '%s\n' IOS_RESIZE_READY; read start;"#,
+        #"n=0; trap 'n=$((n+1))' WINCH;"#,
         #"i=0; while [ "$i" -lt 2000 ]; do /bin/true; i=$((i + 1)); done;"#,
-        #"printf '%s\n' IOS_RESIZE_DONE"#,
+        #"printf '%s\n' IOS_RESIZE_DONE;"#,
+        #"[ "$n" -gt 0 ]"#,
     ].joined(separator: " ")
 
     private static let resizeExitScriptBase64 =
@@ -142,24 +145,25 @@ final class LegHostUITests: XCTestCase {
 
         XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
                       "the guest terminal is missing")
+        // Opening the keyboard resizes the terminal. Do it before the shell's
+        // barrier so that resize cannot interrupt the barrier read.
+        GuestKeyboard.focus(app)
         XCTAssertTrue(waitForTerminalText("IOS_RESIZE_READY", timeout: 60),
                       "the shell did not reach the resize barrier")
         XCTAssertTrue(app.staticTexts["guest-terminal-size"].waitForExistence(timeout: 60),
                       "the guest terminal size is missing")
 
-        GuestKeyboard.focus(app)
         app.typeText("go\n")
         for index in 0..<20 {
             XCUIDevice.shared.orientation = index.isMultiple(of: 2) ? .landscapeLeft : .portrait
             usleep(300_000)
         }
 
-        XCTAssertTrue(waitForTerminalText("IOS_RESIZE_SIGWINCH", timeout: 60),
-                      "the resize did not reach the foreground process group")
-        XCTAssertTrue(waitForTerminalText("IOS_RESIZE_DONE", timeout: 60),
-                      "the shell did not reap its short-lived commands")
         XCTAssertTrue(app.staticTexts["guest-exited"].waitForExistence(timeout: 60),
                       "the guest shell did not exit after the resize loop")
+        XCTAssertEqual(app.staticTexts["guest-status-detail"].label,
+                       "The guest program exited.",
+                       "the resize/reap script did not observe SIGWINCH")
     }
 
     /// An interrupt reaches the guest program and ends it.
