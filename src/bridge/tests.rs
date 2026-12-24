@@ -1356,8 +1356,9 @@ fn a_host_socket_that_is_not_there_is_unreachable() {
 
 #[cfg(unix)]
 #[test]
-fn a_host_socket_reply_is_read_from_a_real_connection() {
+fn a_host_reply_survives_a_close_before_the_first_receive() {
     use std::io::{BufRead, BufReader, Write};
+    use std::net::Shutdown;
     use std::os::unix::net::UnixListener;
     use std::thread;
 
@@ -1385,21 +1386,41 @@ fn a_host_socket_reply_is_read_from_a_real_connection() {
         });
         let mut stream = reader.into_inner();
         writeln!(stream, "{reply}").expect("write the host reply");
+        stream
+            .shutdown(Shutdown::Both)
+            .expect("close the host connection");
     });
 
-    let mut adapter = adapter::SocketHostAdapter::new(path);
-    let exchange = adapter.dispatch(&host_request(), Instant::now() + Duration::from_secs(5));
+    let mut connection = adapter::connect_over_a_socket(&path).expect("connect the bridge");
+    let request = host_request();
+    let frame = serde_json::to_string(&request).expect("serialize the bridge request");
+    connection
+        .send(&frame, Instant::now() + Duration::from_secs(5))
+        .expect("send the bridge request");
+
+    // The old Darwin path set SO_RCVTIMEO after this point. Joining the host
+    // makes the peer-close-before-receive ordering deterministic, so Darwin's
+    // EINVAL is exercised instead of being hidden by a scheduler race.
     host.join().expect("the host finished");
 
+    let received = connection
+        .receive(Duration::from_secs(5))
+        .expect("read the host reply")
+        .expect("the host sent a reply");
+    let expected = json!({
+        "version": 1,
+        "nonce": request.nonce,
+        "request_id": request.request_id,
+        "status": "unavailable",
+        "result": null,
+        "error": {
+            "reason": "fixture_unavailable",
+            "message": "the fixture host is unavailable",
+        },
+    });
     assert_eq!(
-        exchange,
-        HostExchange {
-            outcome: HostOutcome::Unavailable {
-                reason: "fixture_unavailable".to_string(),
-                message: "the fixture host is unavailable".to_string(),
-            },
-            reached: true,
-        }
+        received,
+        serde_json::to_vec(&expected).expect("serialize the expected reply")
     );
 }
 
