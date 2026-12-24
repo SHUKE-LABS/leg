@@ -198,9 +198,13 @@ and missing binaries or setup are reported with local recovery steps.
 
 The transcript shows provisional streamed text and tool activity. The
 effective provider and model appear from leg's `turn_start` metadata; the UI
-does not invent a default. A terminal turn reply replaces its provisional
-text. Stop interrupts the host-owned run. If the browser reloads or the host
-connection drops, the page reconnects to a snapshot and event cursor without
+does not invent a default. When a [fallback route](../README.md#fallback-routes)
+serves the turn, the header, the reply label, and the saved session metadata
+name the model that answered. The reply also shows one notice per switch, for
+example `Route switched from claude-opus-4-1 to claude-sonnet-4-5
+(empty_pool).`, and it stays after a page reload. A terminal turn reply
+replaces its provisional text. Stop interrupts the host-owned run. If the
+browser reloads or the host connection drops, the page reconnects to a snapshot and event cursor without
 resubmitting the prompt. A send whose HTTP response is lost is reconciled with
 its saved request ID and prompt hash. If the host proves it did not accept the
 send, **Retry same send** reuses that ID and exact text; it never creates a new

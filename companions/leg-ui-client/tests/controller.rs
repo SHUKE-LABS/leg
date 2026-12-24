@@ -2916,6 +2916,49 @@ fn companion_controller_contract_and_cleanup() {
     assert!(!format!("{events:?}").contains(sentinel));
     assert_eq!(provider.finish().len(), 1);
 
+    // A fallback key only appears inside the LEG_FALLBACK_ROUTES value, and an
+    // error body that repeats it is redacted in the same way.
+    let fallback_key = "fallback-route-key-344";
+    environment.set(
+        "LEG_FALLBACK_ROUTES",
+        json!([{"credential": fallback_key, "model": "fallback-model", "context_window_tokens": 200_000}])
+            .to_string(),
+    );
+    let provider = MockProvider::start(vec![
+        MockReply::error(503, json!({"error": "all backends rate-limited"}).to_string()),
+        MockReply::error(
+            401,
+            json!({"error":{"type":"authentication_error","message":format!("invalid key {fallback_key}")}}).to_string(),
+        ),
+    ]);
+    environment.set("ANTHROPIC_BASE_URL", &provider.base_url);
+    let mut turn = client(
+        Some(leg.clone()),
+        &supervisor,
+        &scratch.path().join("fallback-error-store"),
+    )
+    .start(TurnRequest::new("failing fallback", &cwd, LegSession::New))
+    .expect("fallback failure is a running turn");
+    let events = collect_events(&mut turn);
+    environment.remove("LEG_FALLBACK_ROUTES");
+    let switches = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::RouteSwitch { switch, .. } => Some(switch),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(switches.len(), 1, "{events:?}");
+    assert_eq!(switches[0].to_model, "fallback-model");
+    assert_eq!(switches[0].reason, "empty_pool");
+    assert_eq!(
+        events.last().and_then(StreamEvent::serving_model),
+        Some("fallback-model")
+    );
+    assert!(!format!("{events:?}").contains(fallback_key));
+    assert!(format!("{events:?}").contains("invalid key [REDACTED]"));
+    assert_eq!(provider.finish().len(), 2);
+
     // The supervisor lock blocks another process before it makes a provider
     // request, while a first new-session request is still in flight.
     let reply_gate = ReplyGate::new();

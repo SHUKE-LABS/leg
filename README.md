@@ -759,7 +759,9 @@ request; the stored history keeps it.
 Every switch appends one `route_switch` line to the trail, naming the old and
 the new model, the reason, and when the previous route becomes eligible again.
 That line never carries a credential, a provider status, a response body, or
-an error message.
+an error message. `leg-web` and `leg-tui` show each switch as a notice with
+both models and the reason, and name the model that served the turn. They
+replace every fallback credential with `[REDACTED]` in text they display.
 
 An invalid `LEG_FALLBACK_ROUTES` value fails configuration with an error that
 names the variable and the offending field, without echoing the raw value or

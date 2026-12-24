@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::content::ContentBlock;
-use crate::protocol::{StreamDecoder, StreamEvent, StreamFailure};
+use crate::protocol::{RouteSwitch, StreamDecoder, StreamEvent, StreamFailure};
 use crate::resolve::{ResolveError, resolve_leg};
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -907,10 +907,43 @@ pub(crate) fn redact_credentials(message: String) -> String {
             (secret_name && !value.is_empty()).then_some(value)
         })
         .collect();
+    if let Some(routes) = std::env::var_os("LEG_FALLBACK_ROUTES") {
+        secrets.extend(fallback_route_secrets(&routes.to_string_lossy()));
+    }
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     secrets
         .iter()
         .fold(message, |text, secret| text.replace(secret, "[REDACTED]"))
+}
+
+/// The secrets inside a `LEG_FALLBACK_ROUTES` value: every route credential,
+/// trimmed as leg sends it, or the whole value when it is not valid JSON and
+/// the credentials cannot be told apart from the rest.
+fn fallback_route_secrets(raw: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(routes) = serde_json::from_str::<Value>(raw) else {
+        return vec![raw.to_string()];
+    };
+    routes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|route| route.get("credential")?.as_str())
+        .map(|credential| credential.trim().to_string())
+        .filter(|credential| !credential.is_empty())
+        .collect()
+}
+
+pub(crate) fn redact_route_switch(switch: &mut RouteSwitch) {
+    for text in [
+        &mut switch.from_model,
+        &mut switch.to_model,
+        &mut switch.reason,
+    ] {
+        *text = redact_credentials(std::mem::take(text));
+    }
 }
 
 fn redact_stream_event(event: &mut StreamEvent) {
@@ -932,7 +965,13 @@ fn redact_stream_event(event: &mut StreamEvent) {
         StreamEvent::TextDelta { text, .. } => {
             *text = redact_credentials(std::mem::take(text));
         }
-        StreamEvent::ToolRound { content, .. } => redact_value(content),
+        StreamEvent::ToolRound { content, model, .. } => {
+            redact_value(content);
+            if let Some(model) = model {
+                *model = redact_credentials(std::mem::take(model));
+            }
+        }
+        StreamEvent::RouteSwitch { switch, .. } => redact_route_switch(switch),
         StreamEvent::ToolCall {
             tool_use_id,
             tool_name,
@@ -1055,6 +1094,25 @@ mod tests {
         assert_eq!(source["byte_len"], 13);
         assert!(source.get("id").is_none());
         assert!(source.get("sha256").is_none());
+    }
+
+    #[test]
+    fn fallback_route_secrets_are_the_credentials_or_the_whole_broken_value() {
+        let routes = json!([
+            {"credential": " first-key ", "model": "a", "context_window_tokens": 1},
+            {"credential": "second-key", "model": "b", "context_window_tokens": 1},
+            {"credential": "  ", "model": "c"},
+            {"model": "d"},
+        ])
+        .to_string();
+        assert_eq!(fallback_route_secrets(&routes), ["first-key", "second-key"]);
+
+        let broken = r#"[{"credential":"first-key""#;
+        assert_eq!(fallback_route_secrets(broken), [broken]);
+
+        for harmless in ["", "  ", "[]"] {
+            assert!(fallback_route_secrets(harmless).is_empty(), "{harmless:?}");
+        }
     }
 
     fn response(kind: &str) -> Value {

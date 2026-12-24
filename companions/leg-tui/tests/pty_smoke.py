@@ -1891,6 +1891,77 @@ def run_turn_contract_smoke(args: argparse.Namespace) -> None:
             stop_fixture(fixture)
 
 
+def run_fallback_routes_smoke(args: argparse.Namespace) -> None:
+    """The header names the fallback model that answered, and no key is shown."""
+    fixture_path = Path(__file__).resolve().parents[2] / "trials" / "fake_provider.py"
+    fallback_key = "trial-fallback-not-a-secret"
+    notice = "Notice: Route switched from trial-fixture to trial-fallback (empty_pool)."
+    with tempfile.TemporaryDirectory(prefix="leg-tui-fallback-pty-") as temporary:
+        root = Path(temporary)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        fixture, status_url = start_fixture(fixture_path, "fallback-routes", workspace)
+        master_fd = slave_fd = None
+        child = None
+        output = TerminalCapture()
+        try:
+            env = os.environ.copy()
+            env.update(
+                {
+                    "LEG_PROVIDER": "anthropic",
+                    "ANTHROPIC_BASE_URL": status_url.removesuffix("/__trial/status"),
+                    "ANTHROPIC_API_KEY": "trial-only-not-a-secret",
+                    "LEG_MODEL": "trial-fixture",
+                    "LEG_MAX_RETRIES": "0",
+                    "LEG_FALLBACK_ROUTES": json.dumps(
+                        [
+                            {
+                                "credential": fallback_key,
+                                "model": "trial-fallback",
+                                "context_window_tokens": 200000,
+                            }
+                        ]
+                    ),
+                    "LEG_UI_STATE_DIR": str(root / "state"),
+                    "LEG_UI_SUPERVISOR_BIN": str(Path(args.supervisor_bin).resolve()),
+                }
+            )
+            master_fd, slave_fd, child, initial_termios, output = launch_conversation(
+                args, env, workspace
+            )
+            assert "model: trial-fixture" in output.text(), output.text()
+
+            os.write(master_fd, b"TRIAL-FALLBACK\r")
+            read_until(master_fd, child, output, "The fallback route answered.")
+            read_until(master_fd, child, output, "Succeeded")
+            drain_for(master_fd, output, 0.25, child)
+            screen = output.text()
+            assert "model: anthropic/trial-fallback" in screen, screen
+            assert screen.count(notice) == 1, screen
+
+            os.write(master_fd, b"TRIAL-FALLBACK-ERROR\r")
+            read_until(master_fd, child, output, "the fallback route rejected key [REDACTED]")
+            read_until(master_fd, child, output, "Failed")
+            drain_for(master_fd, output, 0.25, child)
+            screen = output.text()
+            assert "model: anthropic/trial-fallback" in screen, screen
+            assert fallback_key not in screen, screen
+            checks = request_status(status_url)["input_checks"]
+            assert checks.get("fallback_credential_received") is True, checks
+
+            status = drain_until_exit_after_close(master_fd, child, output, slave_fd, initial_termios)
+            master_fd = slave_fd = None
+            assert status == 0
+        finally:
+            if child is not None:
+                kill_owned_process_group(child)
+            if master_fd is not None:
+                os.close(master_fd)
+            if slave_fd is not None:
+                os.close(slave_fd)
+            stop_fixture(fixture)
+
+
 def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
     repository = Path(__file__).resolve().parents[2]
     fixture_path = Path(args.fixture) if getattr(args, "fixture", None) else (
@@ -4235,6 +4306,7 @@ def main() -> None:
     if sys.platform == "linux":
         run_smoke(args)
     run_turn_contract_smoke(args)
+    run_fallback_routes_smoke(args)
     run_issue82_trial_coverage_smoke(args)
     run_retry_confirmation_smoke(args)
     run_session_navigation_smoke(args)

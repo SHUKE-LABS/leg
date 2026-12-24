@@ -617,6 +617,10 @@ struct ConversationState {
     transcript_max_scroll: usize,
     transcript_page_rows: usize,
     transcript_new_content: bool,
+    /// The provider of the latest turn, empty before the first one.
+    provider: String,
+    /// The model shown in the header: the configured one before a turn, then
+    /// `provider/model` for the model that serves the turn.
     model: String,
     stop_handle: Option<TurnStopHandle>,
     read_only: bool,
@@ -714,6 +718,7 @@ impl ConversationState {
             transcript_max_scroll: 0,
             transcript_page_rows: 1,
             transcript_new_content: false,
+            provider: String::new(),
             model: env::var("LEG_MODEL").unwrap_or_else(|_| "provider default".to_string()),
             stop_handle: None,
             read_only: false,
@@ -3605,15 +3610,18 @@ impl App {
         if visible {
             self.note_transcript_change();
         }
+        if let StreamEvent::TurnStart { provider, .. } = &event {
+            self.provider = provider.clone();
+        }
+        if let Some(model) = event.serving_model() {
+            self.model = format!("{}/{model}", self.provider);
+        }
         match event {
             StreamEvent::TurnStart {
-                provider,
-                model,
                 session_id,
                 turn_index,
                 ..
             } => {
-                self.model = format!("{provider}/{model}");
                 if let Some(turn_index) = turn_index
                     && let Some(turn) = self.transcript.last_mut()
                 {
@@ -3645,7 +3653,7 @@ impl App {
                 self.turn_status.mark_running_unless_stopping();
                 self.status.clear();
             }
-            StreamEvent::ToolRound { .. } => {
+            StreamEvent::ToolRound { .. } | StreamEvent::RouteSwitch { .. } => {
                 self.turn_status.mark_running_unless_stopping();
             }
             StreamEvent::TurnEnd { response, .. } => {
@@ -4085,6 +4093,14 @@ fn build_transcript_rows_with_focus(
                     width,
                     transcript_style(block.kind, use_color),
                 ),
+                TranscriptBlockKind::Notice => push_labeled_text_block(
+                    &mut rows,
+                    "Notice: ",
+                    &block.text,
+                    &anchor,
+                    width,
+                    transcript_style(block.kind, use_color),
+                ),
             }
             if block.kind != TranscriptBlockKind::Tool {
                 rows.push(TranscriptRow {
@@ -4108,6 +4124,7 @@ fn transcript_style(kind: TranscriptBlockKind, use_color: bool) -> Style {
         TranscriptBlockKind::Outcome => (Color::Magenta, Modifier::BOLD),
         TranscriptBlockKind::Error => (Color::Red, Modifier::BOLD | Modifier::UNDERLINED),
         TranscriptBlockKind::Warning => (Color::Yellow, Modifier::BOLD | Modifier::UNDERLINED),
+        TranscriptBlockKind::Notice => (Color::Cyan, Modifier::BOLD),
     };
     if use_color {
         Style::default().fg(color).add_modifier(modifier)
@@ -6622,6 +6639,7 @@ mod tests {
                 {"type":"tool_use","id":"hidden-bash-id","name":"bash","input":{"description":"inspect fixture output","command":"echo ignored"}},
                 {"type":"tool_use","id":"hidden-unknown-id","name":"lookup","input":{"query":"界".repeat(200)}}
             ]),
+            model: None,
         });
         let rows = build_transcript_rows(&[turn.clone()], 78, false)
             .into_iter()
@@ -6913,8 +6931,8 @@ mod image_draft_tests {
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use leg_ui_client::{
-        AttachmentRef, CatalogError, DraftBlock, DraftImage, SessionInterface, SubmissionClaim,
-        TurnOutcome, draft_fingerprint, draft_images,
+        AttachmentRef, CatalogError, DraftBlock, DraftImage, RouteSwitch, SessionInterface,
+        StreamEvent, SubmissionClaim, TurnOutcome, draft_fingerprint, draft_images,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -7086,6 +7104,53 @@ mod image_draft_tests {
         assert_eq!(app.composer.text(), draft);
         assert!(app.submission.is_none());
         assert!(app.transcript.is_empty());
+    }
+
+    #[test]
+    fn the_header_model_follows_the_route_that_serves_the_turn() {
+        let mut fixture = fixture("serving-model");
+        let app = &mut fixture.app;
+        app.transcript.push(TranscriptTurn::new("prompt"));
+        let turn_start = || StreamEvent::TurnStart {
+            seq: 0,
+            request: json!({}),
+            provider: "anthropic".into(),
+            model: "primary".into(),
+            session_id: None,
+            turn_index: None,
+        };
+        app.handle_stream_event(turn_start());
+        assert_eq!(app.model, "anthropic/primary");
+        app.handle_stream_event(StreamEvent::RouteSwitch {
+            seq: 1,
+            switch: RouteSwitch {
+                from_model: "primary".into(),
+                to_model: "fallback".into(),
+                reason: "empty_pool".into(),
+                cooldown_until_ms: Some(1),
+            },
+        });
+        assert_eq!(app.model, "anthropic/fallback");
+        app.handle_stream_event(StreamEvent::ToolRound {
+            seq: 2,
+            round_index: 0,
+            content: json!([]),
+            model: Some("second-fallback".into()),
+        });
+        assert_eq!(app.model, "anthropic/second-fallback");
+        app.handle_stream_event(StreamEvent::TurnEnd {
+            seq: 3,
+            response: json!({
+                "kind": "response",
+                "exchange": {"exchange": {"request": {"model": "final/model"}}},
+            }),
+            capped: false,
+            session_id: None,
+            turn_index: None,
+        });
+        assert_eq!(app.model, "anthropic/final/model");
+        app.handle_stream_event(turn_start());
+        assert_eq!(app.model, "anthropic/primary");
     }
 
     #[test]

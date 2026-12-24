@@ -1154,12 +1154,18 @@ export function createSharedRenderer(ui, features) {
     const sourceTurn = Number.isSafeInteger(item.turnIndex)
       ? state.snapshot?.session?.turns?.find((turn) => Number(turn.turn_index) === item.turnIndex)
       : null;
-    const signature = JSON.stringify([item.tools, item.toolRounds, status, item.capped, item.outcome, Boolean(item.active), canRetryTurn(sourceTurn)]);
+    const signature = JSON.stringify([item.routeSwitches, item.tools, item.toolRounds, status, item.capped, item.outcome, Boolean(item.active), canRetryTurn(sourceTurn)]);
     const rendered = messageRenderState.get(article);
     if (rendered.details !== signature) {
       rendered.details = signature;
-      for (const detail of article.querySelectorAll(".tool-round-text, .tool-summary, .tool-inspector, .tool-call-group, .turn-outcome, .turn-warning, .retry-turn-control")) {
+      for (const detail of article.querySelectorAll(".route-switch-notice, .tool-round-text, .tool-summary, .tool-inspector, .tool-call-group, .turn-outcome, .turn-warning, .retry-turn-control")) {
         detail.remove();
+      }
+      for (const routeSwitch of item.routeSwitches || []) {
+        const notice = document.createElement("p");
+        notice.className = "route-switch-notice";
+        notice.textContent = `Route switched from ${routeSwitch.from_model} to ${routeSwitch.to_model} (${routeSwitch.reason}).`;
+        article.append(notice);
       }
       for (const round of item.toolRounds || []) {
         for (const [blockIndex, block] of (round.content || []).entries()) {
@@ -1225,6 +1231,7 @@ export function createSharedRenderer(ui, features) {
       (id && toolById.get(String(id))) || (toolIndex === null ? null : toolByIndex.get(toolIndex)),
     );
 
+    for (const node of article.querySelectorAll(".route-switch-notice")) add(node);
     if ((item.toolRounds || []).length) {
       for (const round of item.toolRounds) {
         for (const [blockIndex, block] of (round.content || []).entries()) {
