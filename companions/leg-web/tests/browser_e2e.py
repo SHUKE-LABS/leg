@@ -1952,8 +1952,10 @@ async def run_startup_failure(
                 held.unlink()
                 await expect_startup_failure(image_prompt, restored)
                 assert await attachments.count() == 1
+                # Removal needs the run to be over and a round trip to the host.
+                await page.locator("#stop-turn").wait_for(state="hidden")
                 await attachments.first.get_by_role("button").click()
-                assert await attachments.count() == 0
+                await attachments.first.wait_for(state="detached")
 
                 # A draft typed before the failure arrives stays in the composer.
                 broken.touch()
