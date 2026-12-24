@@ -371,12 +371,21 @@ pub(crate) fn write_over_a_socket(
     bytes: usize,
     deadline: Instant,
 ) -> Result<(), ConnectionError> {
+    let mut connection = connect_over_a_socket(path)?;
+    connection.send(&"x".repeat(bytes), deadline)
+}
+
+/// Connects to a real host socket for the transport tests.
+///
+/// The helper is test-only so a test can send a request and control exactly
+/// when the host closes the connection before it calls `receive`.
+#[cfg(all(test, unix))]
+pub(crate) fn connect_over_a_socket(path: &Path) -> Result<impl HostConnection, ConnectionError> {
     use std::os::unix::net::UnixStream;
 
     let stream =
         UnixStream::connect(path).map_err(|error| ConnectionError::Io(error.to_string()))?;
-    let mut connection = UnixHostConnection::new(stream)?;
-    connection.send(&"x".repeat(bytes), deadline)
+    UnixHostConnection::new(stream)
 }
 
 #[cfg(unix)]

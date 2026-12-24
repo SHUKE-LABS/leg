@@ -67,6 +67,7 @@ fn delimited_summary_source(source: &str) -> String {
     format!("{SUMMARY_SOURCE_BEGIN}\n{escaped}\n{SUMMARY_SOURCE_END}")
 }
 
+mod atomic_write;
 mod bash;
 mod edit;
 mod hook_runtime;
@@ -2089,7 +2090,42 @@ pub(crate) mod tests {
     use crate::context::TOOL_RESULT_TRUNCATION_MARKER;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::path::Path;
     use std::rc::Rc;
+
+    pub(crate) fn directory_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn set_file_size_limit() {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut current) },
+            0
+        );
+        let limit = current.rlim_max.min(4096);
+        assert!(limit > 0, "the test process has no usable file-size limit");
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        let requested = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: current.rlim_max,
+        };
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &requested) },
+            0
+        );
+    }
 
     /// Answers from a queue of canned replies and records every call's history.
     pub(crate) struct ScriptedTransport {

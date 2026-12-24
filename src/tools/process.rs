@@ -19,6 +19,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_DRAIN_PER_STREAM: usize = 64 * 1024;
 
 pub(super) struct ProcessOutput {
+    /// The pid of the process the runner spawned. A caller that has to
+    /// account for the child after the fact - a timeout, for instance -
+    /// needs the pid the runner used, not one the child wrote for itself.
+    pub(super) pid: u32,
     pub(super) wall_time_seconds: f64,
     pub(super) status: &'static str,
     pub(super) exit_code: i32,
@@ -101,6 +105,11 @@ fn run_command(
     let job = windows::JobObject::new()?;
 
     let mut child = command_builder.spawn()?;
+    let child_pid = child.id();
+    // The timeout bounds the child's own runtime. The spawn's latency belongs
+    // to the host, not to the process, so a busy host must not spend the
+    // process's budget before it can run its first instruction.
+    let deadline = Instant::now() + timeout;
     #[cfg(unix)]
     let _active_process_group = interrupt::ActiveProcessGroup::new(child.id());
 
@@ -180,11 +189,7 @@ fn run_command(
             terminate_gracefully(&child);
         }
 
-        if !timed_out
-            && graceful_at.is_none()
-            && exit_status.is_none()
-            && now.duration_since(started) >= timeout
-        {
+        if !timed_out && graceful_at.is_none() && exit_status.is_none() && now >= deadline {
             timed_out = true;
             graceful_at = Some(now);
             terminate_gracefully(&child);
@@ -246,6 +251,7 @@ fn run_command(
     }
     let exit_code = if timed_out { 124 } else { exit_code(status) };
     Ok(ProcessOutput {
+        pid: child_pid,
         wall_time_seconds: started.elapsed().as_secs_f64(),
         status: if timed_out { "timed_out" } else { "exited" },
         exit_code,
