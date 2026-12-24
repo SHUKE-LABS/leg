@@ -166,6 +166,7 @@ impl Drop for TemporaryPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::tests::directory_names;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -179,15 +180,6 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
     }
 
     #[test]
@@ -219,7 +211,7 @@ mod tests {
 
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(fs::read(&file).unwrap(), b"new");
-        assert_eq!(names(&dir), vec!["file.txt"]);
+        assert_eq!(directory_names(&dir), vec!["file.txt"]);
     }
 
     #[test]
@@ -227,14 +219,14 @@ mod tests {
         let dir = temp_dir("replacement-error");
         let file = dir.join("file.txt");
         fs::write(&file, b"old").unwrap();
-        let before = names(&dir);
+        let before = directory_names(&dir);
         let result = write_file_with(&file, b"new", |_temporary, _target| {
             Err(io::Error::other("not replaced"))
         });
 
         assert!(result.is_err());
         assert_eq!(fs::read(&file).unwrap(), b"old");
-        assert_eq!(names(&dir), before);
+        assert_eq!(directory_names(&dir), before);
     }
 
     #[cfg(unix)]

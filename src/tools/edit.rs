@@ -175,6 +175,8 @@ mod tests {
     use super::*;
     use crate::model::{AssistantReply, ContentBlock, Message, StopReason, TokenUsage};
     use crate::tools::tests::ScriptedTransport;
+    #[cfg(unix)]
+    use crate::tools::tests::{directory_names, set_file_size_limit};
     use crate::tools::{ToolLoop, ToolRegistry};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -203,41 +205,6 @@ mod tests {
         let mut input = input;
         input["path"] = "f.txt".into();
         tool_in(dir).call(&input)
-    }
-
-    #[cfg(unix)]
-    fn directory_names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[cfg(unix)]
-    fn set_file_size_limit() {
-        let mut current = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut current) },
-            0
-        );
-        let limit = current.rlim_max.min(4096);
-        assert!(limit > 0, "the test process has no usable file-size limit");
-        unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        }
-        let requested = libc::rlimit {
-            rlim_cur: limit,
-            rlim_max: current.rlim_max,
-        };
-        assert_eq!(
-            unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &requested) },
-            0
-        );
     }
 
     #[cfg(unix)]
@@ -451,18 +418,8 @@ mod tests {
 
     #[test]
     fn edit_preserves_mode_and_symlink_target() {
-        let dir = std::env::temp_dir().join(format!(
-            "leg-edit-symlink-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("target.txt");
+        let (dir, target) = file_with("symlink", "before\n");
         let link = dir.join("link.txt");
-        std::fs::write(&target, "before\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -563,7 +520,7 @@ mod tests {
         const DIR_ENV: &str = "LEG_EDIT_PARTIAL_WRITE_DIR";
         let (dir, file) = file_with("partial", "prefix needle suffix\n");
         let before = directory_names(&dir);
-        let status = Command::new(std::env::current_exe().expect("test binary"))
+        let output = Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
                 "tools::edit::tests::partial_edit_failure_child",
@@ -571,10 +528,16 @@ mod tests {
             ])
             .env(CHILD_ENV, "1")
             .env(DIR_ENV, &dir)
-            .status()
+            .output()
             .expect("partial-write child ran");
 
-        assert!(status.success(), "the child failed: {status}");
+        assert!(
+            output.status.success(),
+            "the child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"prefix needle suffix\n");
         assert_eq!(directory_names(&dir), before);
     }

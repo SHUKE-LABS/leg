@@ -106,6 +106,8 @@ mod tests {
     use super::*;
     use crate::model::{AssistantReply, ContentBlock, Message, StopReason, TokenUsage};
     use crate::tools::tests::ScriptedTransport;
+    #[cfg(unix)]
+    use crate::tools::tests::{directory_names, set_file_size_limit};
     use crate::tools::{ReadTool, ToolLoop, ToolRegistry};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -141,41 +143,6 @@ mod tests {
 
     fn write(tool: &WriteTool, path: &str, content: &str) -> Result<String, String> {
         tool.call(&serde_json::json!({"path": path, "content": content}))
-    }
-
-    #[cfg(unix)]
-    fn directory_names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[cfg(unix)]
-    fn set_file_size_limit() {
-        let mut current = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut current) },
-            0
-        );
-        let limit = current.rlim_max.min(4096);
-        assert!(limit > 0, "the test process has no usable file-size limit");
-        unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        }
-        let requested = libc::rlimit {
-            rlim_cur: limit,
-            rlim_max: current.rlim_max,
-        };
-        assert_eq!(
-            unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &requested) },
-            0
-        );
     }
 
     #[test]
@@ -328,7 +295,7 @@ mod tests {
         let file = dir.join("f.txt");
         std::fs::write(&file, "original\n").unwrap();
         let before = directory_names(&dir);
-        let status = Command::new(std::env::current_exe().expect("test binary"))
+        let output = Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
                 "tools::write::tests::partial_write_failure_child",
@@ -336,10 +303,16 @@ mod tests {
             ])
             .env(CHILD_ENV, "1")
             .env(DIR_ENV, &dir)
-            .status()
+            .output()
             .expect("partial-write child ran");
 
-        assert!(status.success(), "the child failed: {status}");
+        assert!(
+            output.status.success(),
+            "the child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
         assert_eq!(directory_names(&dir), before);
     }
