@@ -265,3 +265,13 @@ a private host path; upstream rewrites every guest Unix socket path to
 
 The hook is in `meson.build`, `iSH.xcodeproj`, and the source list of
 `scripts/build-ish-runtime.sh`.
+
+## `fs/tty.c`: deliver window-change signals outside tty locks
+
+`tty_set_winsize` now records the foreground process group while holding the
+tty lock, releases that lock, and only then sends `SIGWINCH`. The `TIOCSWINSZ_`
+path defers the same signal until `tty_ioctl` has released both the slave and,
+when called through a pty master, the master lock. The LegHost host-resize
+caller uses the unlocked helper, so a guest that reaps a child while its
+terminal is resized cannot take `tty->lock` and `pids_lock` in the opposite
+order.
