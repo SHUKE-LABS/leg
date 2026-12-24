@@ -1,0 +1,111 @@
+name: verify issue 367 resize regression
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  ios-sim-regression:
+    runs-on: [self-hosted, ios-sim]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Report Xcode version
+        run: xcodebuild -version
+
+      - name: Boot an iPhone simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          udid="$(xcrun simctl list devices available -j | python3 -c '
+          import json
+          import sys
+
+          devices = json.load(sys.stdin).get("devices", {})
+          for group in devices.values():
+              for device in group:
+                  if "iPhone" in device.get("name", ""):
+                      print(device["udid"])
+                      raise SystemExit
+          ')"
+          if [[ -z "${udid}" ]]; then
+            echo "::error::no available iPhone simulator was found"
+            exit 1
+          fi
+          xcrun simctl boot "${udid}" 2>/dev/null || true
+          xcrun simctl bootstatus "${udid}" -b
+          echo "SIMULATOR_UDID=${udid}" >>"${GITHUB_ENV}"
+
+      - name: Repeat the resize/reap regression
+        shell: bash
+        run: |
+          set -uo pipefail
+          resize_failures=0
+          for run in 1 2 3; do
+            log="${RUNNER_TEMP}/issue-367-resize-${run}.log"
+            result="${RUNNER_TEMP}/issue-367-resize-${run}.xcresult"
+            rm -rf "${result}"
+            if xcodebuild test \
+                -project ios/LegHost.xcodeproj \
+                -scheme LegHost \
+                -sdk iphonesimulator \
+                -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+                -derivedDataPath "${RUNNER_TEMP}/issue-367-derived-data" \
+                -resultBundlePath "${result}" \
+                -parallel-testing-enabled NO \
+                -only-testing:LegHostUITests/LegHostUITests/testResizingWhileTheGuestReapsCommandsDoesNotDeadlock \
+                >"${log}" 2>&1; then
+              echo "resize/reap run ${run}: PASS"
+            else
+              status=$?
+              resize_failures=$((resize_failures + 1))
+              echo "resize/reap run ${run}: FAIL (exit ${status})"
+              tail -n 160 "${log}"
+            fi
+          done
+          echo "resize/reap failures: ${resize_failures}/3"
+
+          if rg -q "tty_set_winsize_locked" ios/vendor/ish/fs/tty.c; then
+            shortcut_failures=0
+            for run in 1 2 3 4 5 6 7 8 9 10; do
+              log="${RUNNER_TEMP}/issue-367-shortcut-${run}.log"
+              result="${RUNNER_TEMP}/issue-367-shortcut-${run}.xcresult"
+              rm -rf "${result}"
+              if xcodebuild test \
+                  -project ios/LegHost.xcodeproj \
+                  -scheme LegHost \
+                  -sdk iphonesimulator \
+                  -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+                  -derivedDataPath "${RUNNER_TEMP}/issue-367-derived-data" \
+                  -resultBundlePath "${result}" \
+                  -parallel-testing-enabled NO \
+                  -only-testing:LegHostUITests/LegHostUITests/testARealShortcutJSONResultCrossesTheHostAndGuestBoundary \
+                  -only-testing:LegHostTests/ShortcutTests \
+                  >"${log}" 2>&1; then
+                echo "Shortcut run ${run}: PASS"
+              else
+                status=$?
+                shortcut_failures=$((shortcut_failures + 1))
+                echo "Shortcut run ${run}: FAIL (exit ${status})"
+                tail -n 160 "${log}"
+              fi
+            done
+            echo "Shortcut failures: ${shortcut_failures}/10"
+          else
+            shortcut_failures=0
+            echo "unfixed tty.c detected; skipping the fixed-code Shortcut repeat"
+          fi
+
+          if [[ "${resize_failures}" -ne 0 || "${shortcut_failures}" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: issue-367-verification-logs-${{ github.sha }}
+          path: ${{ runner.temp }}/issue-367-*.log
+          if-no-files-found: warn
+          retention-days: 7

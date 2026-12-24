@@ -340,7 +340,9 @@ int guest_runtime_start_session(const char *program, const char *arguments,
 
     /* The guest program asks for the terminal size as soon as it starts, so
      * the terminal gets a usable size before the program runs. */
+    lock(&tty->lock);
     tty_set_winsize(tty, (struct winsize_) {.col = 80, .row = 24});
+    unlock(&tty->lock);
 
     /* The endpoint of the capability bridge is a file of the guest, so it is
      * made in the task context of the session, before the program runs. */
@@ -412,7 +414,9 @@ int guest_runtime_resize(int columns, int rows) {
     if (columns <= 0 || rows <= 0)
         return -EINVAL;
 
+    lock(&tty->lock);
     tty_set_winsize(tty, (struct winsize_) {.col = columns, .row = rows});
+    unlock(&tty->lock);
     return 0;
 }
 
