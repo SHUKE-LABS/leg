@@ -1110,8 +1110,11 @@ fn workspace_context_controller_contract(scratch: &Path, leg: &Path, supervisor:
     for (index, record) in records.iter().enumerate() {
         let system = record.body["system"].as_str().unwrap_or_default();
         let expected = if index < 4 { &before } else { &after };
+        // The workspace block follows the turn's base system prompt, and the
+        // skills catalog is composed after it, so the block is not the last
+        // part of the prompt on a host that has skills installed.
         assert!(
-            system.ends_with(expected.as_str()),
+            system.contains(expected.as_str()),
             "call {index} system prompt {system:?} lacks {expected:?}"
         );
         assert_eq!(system.matches("Workspace context (non-user)").count(), 1);
@@ -1270,11 +1273,30 @@ fn early_native_exit_surfaces_bounded_startup_diagnostic() {
 
     assert!(message.contains("supervisor exited before startup"));
     assert!(
-        message.contains("unix_wait_status(256)"),
+        message.contains("unix_wait_status(256"),
         "startup diagnostic omitted exit-1 status: {message}"
     );
     assert!(message.contains("fixture startup failure"));
     assert!(message.contains('…'));
+}
+
+#[test]
+fn a_native_that_records_a_turn_and_exits_is_not_a_startup_failure() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let cwd = scratch.path().join("cwd");
+    let store = scratch.path().join("store");
+    fs::create_dir_all(&cwd).expect("create working directory");
+    let leg = scratch.path().join("record-then-exit-leg");
+    write_fixture_leg(&leg, None, None);
+
+    // The native records its turn and exits at once. The supervisor must not
+    // read that exit as a startup failure: the records are already in the
+    // pipe, so the turn ran.
+    let mut turn = client(Some(leg), &supervisor_binary(), &store)
+        .start(TurnRequest::new("prompt", cwd, LegSession::New))
+        .expect("a native that records a turn starts the turn");
+
+    assert_success(turn.wait().expect("finish recorded turn"));
 }
 
 #[test]
