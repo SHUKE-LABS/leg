@@ -516,6 +516,10 @@ impl HostConnection for UnixHostConnection {
         if let Some(frame) = self.take_frame()? {
             return Ok(Some(frame));
         }
+        let wait = wait.max(Duration::from_millis(1));
+        self.stream
+            .set_read_timeout(Some(wait))
+            .map_err(|error| ConnectionError::Io(error.to_string()))?;
         if !wait_for_socket(&self.stream, libc::POLLIN, wait)? {
             return Ok(None);
         }
