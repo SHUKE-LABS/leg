@@ -780,15 +780,23 @@ variable unset, leg behaves exactly as it did before.
   the working directory, or absolute) and `content`. Missing parent
   directories are created. A new file can always be written, but an existing
   file can be overwritten only after `read` has read it successfully in the
-  same run; otherwise the call fails and the file is left untouched. On
-  success it returns `Successfully wrote to <path>`.
+  same run; otherwise the call fails and the file is left untouched. A failed
+  write leaves the original file intact, except when it has more than one hard
+  link, is not a regular file, its directory does not allow a new file, or the
+  target cannot be replaced (for example, it is a mount point); those cases
+  use the existing in-place write behavior. On success it returns
+  `Successfully wrote to <path>`.
 - `edit` — replaces an exact string in a UTF-8 file. Args: `path`,
   `oldString`, `newString`, and optional `replaceAll` (default `false`).
   Matching is exact byte-for-byte text: no regex, no fuzzy or
   whitespace-tolerant fallback. The call fails, leaving the file untouched,
   when `oldString` is empty, equals `newString`, is not found, or matches more
-  than once (overlapping occurrences count) without `replaceAll`. On success
-  it returns `Successfully replaced N occurrence(s) in <path>.` followed by a
+  than once (overlapping occurrences count) without `replaceAll`. A failed
+  write leaves the original file intact, except when it has more than one hard
+  link, is not a regular file, its directory does not allow a new file, or the
+  target cannot be replaced (for example, it is a mount point); those cases
+  use the existing in-place write behavior. On success it returns
+  `Successfully replaced N occurrence(s) in <path>.` followed by a
   unified diff (one line of context) capped at 32 rows; a longer diff ends with
   `... [diff truncated: N more lines]`.
 - `bash` — runs `command` using `bash -lc` in the process working directory,
