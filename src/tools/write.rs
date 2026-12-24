@@ -28,6 +28,7 @@
 use std::path::PathBuf;
 
 use super::ToolHandler;
+use super::atomic_write::write_file;
 use super::read::{ReadSet, os_error, resolve};
 use crate::model::ToolSpec;
 
@@ -94,7 +95,7 @@ impl ToolHandler for WriteTool {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("cannot create {}: {}", parent.display(), os_error(&err)))?;
         }
-        std::fs::write(&resolved, content)
+        write_file(&resolved, content.as_bytes())
             .map_err(|err| format!("cannot write {}: {}", resolved.display(), os_error(&err)))?;
         Ok(format!("Successfully wrote to {path}"))
     }
@@ -142,6 +143,41 @@ mod tests {
         tool.call(&serde_json::json!({"path": path, "content": content}))
     }
 
+    #[cfg(unix)]
+    fn directory_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn set_file_size_limit() {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut current) },
+            0
+        );
+        let limit = current.rlim_max.min(4096);
+        assert!(limit > 0, "the test process has no usable file-size limit");
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        let requested = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: current.rlim_max,
+        };
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &requested) },
+            0
+        );
+    }
+
     #[test]
     fn spec_names_args_and_read_first_rule() {
         let spec = WriteTool::spec();
@@ -182,6 +218,27 @@ mod tests {
             "Successfully wrote to a/b/c/deep.txt"
         );
         assert_eq!(std::fs::read(dir.join("a/b/c/deep.txt")).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_file_keeps_the_current_umask_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("mode");
+        let baseline = dir.join("baseline.txt");
+        std::fs::write(&baseline, b"baseline").unwrap();
+        let (tool, _) = tools_in(&dir);
+
+        write(&tool, "new.txt", "new").unwrap();
+
+        let baseline_mode = std::fs::metadata(baseline).unwrap().permissions().mode() & 0o777;
+        let new_mode = std::fs::metadata(dir.join("new.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(new_mode, baseline_mode);
     }
 
     #[test]
@@ -258,6 +315,50 @@ mod tests {
         let err = write(&tool, "f.txt", "clobbered").unwrap_err();
         assert!(err.contains("read it first"), "{err}");
         assert_eq!(std::fs::read(&file).unwrap(), b"one line");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_write_failure_keeps_original_and_directory() {
+        use std::process::Command;
+
+        const CHILD_ENV: &str = "LEG_WRITE_PARTIAL_WRITE_CHILD";
+        const DIR_ENV: &str = "LEG_WRITE_PARTIAL_WRITE_DIR";
+        let dir = temp_dir("partial");
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "original\n").unwrap();
+        let before = directory_names(&dir);
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "tools::write::tests::partial_write_failure_child",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(DIR_ENV, &dir)
+            .status()
+            .expect("partial-write child ran");
+
+        assert!(status.success(), "the child failed: {status}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"original\n");
+        assert_eq!(directory_names(&dir), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_write_failure_child() {
+        const CHILD_ENV: &str = "LEG_WRITE_PARTIAL_WRITE_CHILD";
+        const DIR_ENV: &str = "LEG_WRITE_PARTIAL_WRITE_DIR";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        set_file_size_limit();
+        let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("partial-write directory"));
+        let file = dir.join("f.txt");
+        let (tool, reader) = tools_in(&dir);
+        read(&reader, &file, serde_json::json!({})).unwrap();
+        let error = write(&tool, "f.txt", &"x".repeat(1_000_000)).unwrap_err();
+        assert!(error.contains("cannot write"), "{error}");
     }
 
     #[test]

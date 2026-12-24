@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use similar::TextDiff;
 
 use super::ToolHandler;
+use super::atomic_write::write_file;
 use super::read::{os_error, resolve};
 use crate::model::ToolSpec;
 
@@ -120,7 +121,7 @@ impl ToolHandler for EditTool {
         } else {
             old.replacen(old_string, new_string, 1)
         };
-        std::fs::write(&resolved, &new)
+        write_file(&resolved, new.as_bytes())
             .map_err(|err| format!("cannot write {}: {}", resolved.display(), os_error(&err)))?;
 
         let noun = if count == 1 {
@@ -202,6 +203,51 @@ mod tests {
         let mut input = input;
         input["path"] = "f.txt".into();
         tool_in(dir).call(&input)
+    }
+
+    #[cfg(unix)]
+    fn directory_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn set_file_size_limit() {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut current) },
+            0
+        );
+        let limit = current.rlim_max.min(4096);
+        assert!(limit > 0, "the test process has no usable file-size limit");
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        let requested = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: current.rlim_max,
+        };
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &requested) },
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    fn make_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn make_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
     }
 
     #[test]
@@ -401,6 +447,156 @@ mod tests {
         let diff = out.split_once('\n').unwrap().1;
         assert_eq!(diff.lines().count(), MAX_DIFF_ROWS);
         assert!(!diff.contains("diff truncated"), "{diff}");
+    }
+
+    #[test]
+    fn edit_preserves_mode_and_symlink_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "leg-edit-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&target, "before\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        make_symlink(&target, &link).unwrap();
+
+        let result = tool_in(&dir).call(&serde_json::json!({
+            "path": "link.txt",
+            "oldString": "before",
+            "newString": "after"
+        }));
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "after\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    #[test]
+    fn edit_keeps_hard_links_shared() {
+        let (dir, file) = file_with("hard-link", "before\n");
+        let alias = dir.join("alias.txt");
+        std::fs::hard_link(&file, &alias).unwrap();
+
+        edit(
+            &dir,
+            serde_json::json!({"oldString": "before", "newString": "after"}),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&file).unwrap(), b"after\n");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"after\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_target_keeps_the_existing_write_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, file) = file_with("read-only", "before\n");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let expected = match std::fs::OpenOptions::new().write(true).open(&file) {
+            Ok(_) => return,
+            Err(error) => format!("cannot write {}: {}", file.display(), os_error(&error)),
+        };
+
+        let error = edit(
+            &dir,
+            serde_json::json!({"oldString": "before", "newString": "after"}),
+        )
+        .unwrap_err();
+
+        assert_eq!(error, expected);
+        assert_eq!(std::fs::read(&file).unwrap(), b"before\n");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_file_in_a_read_only_directory_still_edits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, file) = file_with("read-only-directory", "before\n");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = edit(
+            &dir,
+            serde_json::json!({"oldString": "before", "newString": "after"}),
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        result.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"after\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_edit_failure_keeps_original_and_directory() {
+        use std::process::Command;
+
+        const CHILD_ENV: &str = "LEG_EDIT_PARTIAL_WRITE_CHILD";
+        const DIR_ENV: &str = "LEG_EDIT_PARTIAL_WRITE_DIR";
+        let (dir, file) = file_with("partial", "prefix needle suffix\n");
+        let before = directory_names(&dir);
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "tools::edit::tests::partial_edit_failure_child",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(DIR_ENV, &dir)
+            .status()
+            .expect("partial-write child ran");
+
+        assert!(status.success(), "the child failed: {status}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"prefix needle suffix\n");
+        assert_eq!(directory_names(&dir), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_edit_failure_child() {
+        const CHILD_ENV: &str = "LEG_EDIT_PARTIAL_WRITE_CHILD";
+        const DIR_ENV: &str = "LEG_EDIT_PARTIAL_WRITE_DIR";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        set_file_size_limit();
+        let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("partial-write directory"));
+        let error = tool_in(&dir)
+            .call(&serde_json::json!({
+                "path": "f.txt",
+                "oldString": "needle",
+                "newString": "x".repeat(1_000_000)
+            }))
+            .unwrap_err();
+        assert!(error.contains("cannot write"), "{error}");
     }
 
     #[test]

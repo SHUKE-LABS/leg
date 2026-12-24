@@ -67,6 +67,7 @@ fn delimited_summary_source(source: &str) -> String {
     format!("{SUMMARY_SOURCE_BEGIN}\n{escaped}\n{SUMMARY_SOURCE_END}")
 }
 
+mod atomic_write;
 mod bash;
 mod edit;
 mod hook_runtime;
