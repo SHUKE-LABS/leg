@@ -69,7 +69,7 @@ jobs:
             exit 0
           fi
 
-          if grep -Eq '^(ios/)' <<<"${changed_files}"; then
+          if grep -Eq '^(ios/|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
             echo "iOS-affecting paths changed; running iOS jobs"
             run_ios
           else
