@@ -55,6 +55,13 @@ make_git_fixture() {
         git -C "${repo}" commit -q -m "${subject}"
 }
 
+make_release_remote() {
+    local remote="${1}"
+
+    git init -q --bare "${remote}"
+    git -C "${remote}" symbolic-ref HEAD refs/heads/main
+}
+
 changelog_commit() {
     local repo="${1}" date="${2}" subject="${3}"
 
@@ -689,6 +696,82 @@ test_patch_release_updates_manifest_and_lockfile() (
         "patch lockfile matches tag"
 )
 
+test_release_workflow_pushes_the_branch_and_the_tag_atomically() (
+    set -euo pipefail
+    local push_line
+    push_line="$(grep -F 'git push' "${ROOT}/.github/workflows/release.yml")"
+
+    case "${push_line}" in
+        *"--atomic"*) ;;
+        *) fail "the release push is atomic" ;;
+    esac
+    case "${push_line}" in
+        *'HEAD:'*'refs/tags/'*) ;;
+        *) fail "the release push carries the branch and the tag" ;;
+    esac
+)
+
+test_atomic_push_leaves_neither_the_commit_nor_the_tag() (
+    set -euo pipefail
+    local remote control work clone status moved_commit release_commit
+    remote="$(mktemp -d)"
+    control="$(mktemp -d)"
+    work="$(mktemp -d)"
+    clone="$(mktemp -d)"
+    trap 'rm -rf "${remote}" "${control}" "${work}" "${clone}"' EXIT
+
+    make_release_remote "${remote}"
+    make_release_remote "${control}"
+    git init -q "${work}"
+    git -C "${work}" symbolic-ref HEAD refs/heads/main
+    git -C "${work}" config user.email "release-test@leg.local"
+    git -C "${work}" config user.name "leg release test"
+    git -C "${work}" remote add origin "${remote}"
+    git -C "${work}" remote add control "${control}"
+    printf 'seed\n' >"${work}/seed.txt"
+    git -C "${work}" add seed.txt
+    git -C "${work}" commit -q -m "chore: seed the release remote"
+    git -C "${work}" push -q origin main
+    git -C "${work}" push -q control main
+
+    # main moves forward on both remotes after this checkout was made.
+    git clone -q "${remote}" "${clone}"
+    git -C "${clone}" config user.email "release-test@leg.local"
+    git -C "${clone}" config user.name "leg release test"
+    git -C "${clone}" remote add control "${control}"
+    printf 'moved\n' >"${clone}/moved.txt"
+    git -C "${clone}" add moved.txt
+    git -C "${clone}" commit -q -m "chore: move main forward"
+    git -C "${clone}" push -q origin main
+    git -C "${clone}" push -q control main
+    moved_commit="$(git -C "${clone}" rev-parse HEAD)"
+
+    printf 'release\n' >"${work}/release.txt"
+    git -C "${work}" add release.txt
+    git -C "${work}" commit -q -m "chore(release): v0.1.0 [skip ci]"
+    git -C "${work}" tag v0.1.0
+    release_commit="$(git -C "${work}" rev-parse HEAD)"
+
+    # The plain push is what left the orphan tag behind: the branch is
+    # rejected, the tag is still created.
+    status=0
+    git -C "${work}" push control HEAD:main refs/tags/v0.1.0 >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+    assert_eq "v0.1.0" "$(git -C "${control}" tag --list 'v0.1.0')" \
+        "a plain push leaves the tag behind when the branch is rejected"
+
+    status=0
+    git -C "${work}" push --atomic origin HEAD:main refs/tags/v0.1.0 >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+    assert_eq "" "$(git -C "${remote}" tag --list 'v0.1.0')" \
+        "an atomic push leaves no tag behind"
+    assert_eq "${moved_commit}" "$(git -C "${remote}" rev-parse main)" \
+        "an atomic push leaves the remote branch where it was"
+    assert_eq "" \
+        "$(git -C "${remote}" for-each-ref --format='%(refname)' --points-at "${release_commit}")" \
+        "an atomic push leaves the remote without a reference to the release commit"
+)
+
 test_changelog_groups_tags_and_filters_skip_ci_commits() (
     set -euo pipefail
     local repo generated group
@@ -1264,6 +1347,8 @@ tests=(
     test_first_release_commits_generated_changelog_after_tag
     test_feature_release_updates_manifest_and_lockfile
     test_patch_release_updates_manifest_and_lockfile
+    test_release_workflow_pushes_the_branch_and_the_tag_atomically
+    test_atomic_push_leaves_neither_the_commit_nor_the_tag
     test_changelog_groups_tags_and_filters_skip_ci_commits
     test_release_notes_cover_only_requested_tag
     test_changelog_writes_idempotently_and_preserves_existing_file_on_error
