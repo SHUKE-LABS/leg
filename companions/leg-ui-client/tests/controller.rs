@@ -1110,8 +1110,11 @@ fn workspace_context_controller_contract(scratch: &Path, leg: &Path, supervisor:
     for (index, record) in records.iter().enumerate() {
         let system = record.body["system"].as_str().unwrap_or_default();
         let expected = if index < 4 { &before } else { &after };
+        // The workspace block follows the turn's base system prompt, and the
+        // skills catalog is composed after it, so the block is not the last
+        // part of the prompt on a host that has skills installed.
         assert!(
-            system.ends_with(expected.as_str()),
+            system.contains(expected.as_str()),
             "call {index} system prompt {system:?} lacks {expected:?}"
         );
         assert_eq!(system.matches("Workspace context (non-user)").count(), 1);

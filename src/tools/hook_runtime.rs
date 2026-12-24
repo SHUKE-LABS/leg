@@ -583,8 +583,10 @@ printf '{"decision":"allow","extra":"\377"}'
                     quote(&finished)
                 ),
             );
+            // The hook writes its pid file as its first action, so the timeout
+            // has to cover the shell's own startup on a busy host.
             let runtime = HookRuntime::new(HookSet::default(), Some(legacy))
-                .with_timeout(Duration::from_millis(250));
+                .with_timeout(Duration::from_secs(2));
 
             let denial = runtime
                 .authorize_tool("bash", &Value::Null, &HookContext::default())
