@@ -40,6 +40,7 @@
 		EE11EE11EE11EE11EE110032 /* HostPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE11EE11EE11EE11EE110022 /* HostPreflightTests.swift */; };
 		FF11FF11FF11FF11FF110002 /* GuestRuntimeKernelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF11FF11FF11FF11FF110001 /* GuestRuntimeKernelTests.swift */; };
 		EE11EE11EE11EE11EE110034 /* ShortcutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE11EE11EE11EE11EE110024 /* ShortcutTests.swift */; };
+		EE11EE11EE11EE11EE110036 /* GuestTerminalViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE11EE11EE11EE11EE110025 /* GuestTerminalViewTests.swift */; };
 		EE11EE11EE11EE11EE110035 /* BridgeSkills in Resources */ = {isa = PBXBuildFile; fileRef = DD11DD11DD11DD11DD110018 /* BridgeSkills */; };
 		EE11EE11EE11EE11EE110033 /* XCTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EE11CC11CC11CC11CC110011 /* XCTest.framework */; };
 		GG11GG11GG11GG11GG110081 /* BridgeCanonicalJSON.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110001 /* BridgeCanonicalJSON.swift */; };
@@ -115,6 +116,7 @@
 		EE11EE11EE11EE11EE110021 /* GuestHostLifecycleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestHostLifecycleTests.swift; sourceTree = "<group>"; };
 		EE11EE11EE11EE11EE110022 /* HostPreflightTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostPreflightTests.swift; sourceTree = "<group>"; };
 		EE11EE11EE11EE11EE110024 /* ShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutTests.swift; sourceTree = "<group>"; };
+		EE11EE11EE11EE11EE110025 /* GuestTerminalViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestTerminalViewTests.swift; sourceTree = "<group>"; };
 		FF11FF11FF11FF11FF110001 /* GuestRuntimeKernelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestRuntimeKernelTests.swift; sourceTree = "<group>"; };
 		FF11FF11FF11FF11FF110003 /* LegHostTests-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "LegHostTests-Bridging-Header.h"; sourceTree = "<group>"; };
 		EE11EE11EE11EE11EE110023 /* LegHostTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LegHostTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -196,6 +198,7 @@
 				EE11EE11EE11EE11EE110021 /* GuestHostLifecycleTests.swift */,
 				EE11EE11EE11EE11EE110022 /* HostPreflightTests.swift */,
 				EE11EE11EE11EE11EE110024 /* ShortcutTests.swift */,
+				EE11EE11EE11EE11EE110025 /* GuestTerminalViewTests.swift */,
 				FF11FF11FF11FF11FF110001 /* GuestRuntimeKernelTests.swift */,
 				GG11GG11GG11GG11GG110006 /* BridgeCanonicalJSONTests.swift */,
 				GG11GG11GG11GG11GG110007 /* BridgeListenerTests.swift */,
@@ -529,6 +532,7 @@
 				EE11EE11EE11EE11EE110032 /* HostPreflightTests.swift in Sources */,
 				FF11FF11FF11FF11FF110002 /* GuestRuntimeKernelTests.swift in Sources */,
 				EE11EE11EE11EE11EE110034 /* ShortcutTests.swift in Sources */,
+				EE11EE11EE11EE11EE110036 /* GuestTerminalViewTests.swift in Sources */,
 				GG11GG11GG11GG11GG110086 /* BridgeCanonicalJSONTests.swift in Sources */,
 				GG11GG11GG11GG11GG110087 /* BridgeListenerTests.swift in Sources */,
 				GG11GG11GG11GG11GG110088 /* PhotosAdapterTests.swift in Sources */,

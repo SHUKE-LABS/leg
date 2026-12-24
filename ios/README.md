@@ -36,7 +36,9 @@ the software keyboard has no way to send: escape, tab, the arrow keys and the
 interrupt, so the guest program can be driven without a hardware keyboard. The
 font of the terminal is scaled until the grid holds the 80 columns and 24 rows
 the guest program needs, and the guest keeps that size when the software
-keyboard covers the screen. A second launch verifies the guest bundle marker
+keyboard covers the screen. The terminal has no scrolling of its own: it
+returns to the current screen of the guest after every output and every
+resize. A second launch verifies the guest bundle marker
 and the four fixed program paths and reuses the root instead of importing it
 again.
 

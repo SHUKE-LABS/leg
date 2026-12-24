@@ -1152,13 +1152,18 @@ enum GuestScreen {
         GuestKeyboard.focus(app)
         app.typeText(input)
         var inputReachedDraft = false
+        var screen = ""
         let inputDeadline = Date().addingTimeInterval(30)
         while Date() < inputDeadline {
-            if shows(input, in: text(app)) {
+            screen = text(app)
+            if shows(input, in: screen) {
                 inputReachedDraft = true
                 break
             }
             usleep(1_000_000)
+        }
+        if !inputReachedDraft {
+            print("[GuestScreen] no draft input \"\(input)\"; the terminal last showed:\n\(screen)")
         }
         XCTAssertTrue(inputReachedDraft, "the composer did not accept draft input")
     }
