@@ -320,6 +320,41 @@ release_update_version_files() {
     release_set_lockfile_version "${version}" "${lockfile_path}"
 }
 
+# A tag that exists in the repository but not in HEAD's history is an orphan:
+# a release run pushed the tag while its branch push was rejected. Releases
+# never delete or move a tag, so the version moves on to the next free patch
+# number and the skipped tag is reported on stderr.
+release_tag_exists_outside_head() {
+    local tag="${1:-}"
+
+    git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null || return 1
+    if git merge-base --is-ancestor "refs/tags/${tag}^{commit}" HEAD 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+release_next_free_tag() {
+    local candidate="${1:-}" version="" major="" minor="" patch="" skipped=""
+
+    release_validate_tag "${candidate}" || return 1
+
+    while release_tag_exists_outside_head "${candidate}"; do
+        skipped="${candidate}"
+        version="${candidate#v}"
+        IFS=. read -r major minor patch <<< "${version}"
+        major=$((10#${major}))
+        minor=$((10#${minor}))
+        patch=$((10#${patch}))
+        patch=$((patch + 1))
+        candidate="v${major}.${minor}.${patch}"
+        printf "release: tag '%s' already exists away from HEAD; using '%s' instead\n" \
+            "${skipped}" "${candidate}" >&2
+    done
+
+    printf '%s\n' "${candidate}"
+}
+
 release_create_tag() {
     local current_tag="" latest_tag="" subject="" bump_kind="" next_tag="" version=""
     local diff_status=0
@@ -336,7 +371,6 @@ release_create_tag() {
         subject="$(release_head_subject)" || return 1
         bump_kind="$(release_bump_kind_for_subject "${subject}")" || return 1
         next_tag="$(release_next_tag "${latest_tag}" "${bump_kind}")" || return 1
-        version="${next_tag#v}"
     else
         # Preserve the crate's current version for the first release.
         version="$(release_manifest_version)" || return 1
@@ -344,8 +378,13 @@ release_create_tag() {
         next_tag="v${version}"
     fi
 
+    # A tag left behind by a rejected push must not block the release: take
+    # the next free patch number and report the skipped tag on stderr.
+    next_tag="$(release_next_free_tag "${next_tag}")" || return 1
+    version="${next_tag#v}"
+
     if git rev-parse --verify --quiet "refs/tags/${next_tag}" >/dev/null; then
-        printf "release: tag '%s' already exists away from HEAD\n" "${next_tag}" >&2
+        printf "release: tag '%s' already exists in this repository\n" "${next_tag}" >&2
         return 1
     fi
 
