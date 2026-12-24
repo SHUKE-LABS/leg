@@ -291,6 +291,10 @@ export function startController(view) {
   // snapshot settles a startup failure, once per turn.
   function settleStartupFailure() {
     const last = state.snapshot?.last_submission;
+    if (last?.status === "succeeded" && submittedFor(last)) {
+      state.submitted = null;
+      saveSubmitted();
+    }
     if (!isStartupFailure(last) || state.pending || state.settledStartupTurnId === last.turn_id) return;
     state.settledStartupTurnId = last.turn_id;
     const submitted = submittedFor(last);
@@ -1461,8 +1465,10 @@ export function startController(view) {
         if (actualId && actualId !== state.sessionId) {
           adoptBoundSession(state.sessionId, actualId, switchGeneration);
         }
+        // An accepted send may still be starting, so its prompt and images stay
+        // available until the outcome is known.
+        recordSubmission(pending);
         if (isStartupFailure(receipt)) {
-          recordSubmission(pending);
           state.pending = null;
           savePending();
           settleStartupFailure();

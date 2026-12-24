@@ -1920,6 +1920,41 @@ async def run_startup_failure(
                 assert await prompt_box.input_value() == ""
                 assert await attachments.count() == 0
 
+                # The response is lost while the accepted turn is still starting, and
+                # the page reloads before that turn fails.
+                async def send_and_lose_response() -> None:
+                    async def drop_response(route) -> None:
+                        await route.fetch()
+                        await route.abort()
+
+                    await page.route("**/submit", drop_response, times=1)
+                    async with page.expect_event(
+                        "requestfailed", lambda request: request.url.endswith("/submit")
+                    ):
+                        await send_with_keyboard(page)
+                    # The page confirmed that the host accepted the send.
+                    await page.wait_for_function(
+                        "() => document.querySelector('#prompt').value === '' && "
+                        "!Object.keys(sessionStorage).some(key => key.startsWith('leg-web-pending:'))",
+                        timeout=15000,
+                    )
+
+                broken.touch()
+                held.touch()
+                await page.locator("#attachment-input").set_input_files(
+                    {"name": "lost.png", "mimeType": "image/png", "buffer": ONE_PIXEL_PNG}
+                )
+                await attachments.wait_for()
+                await prompt_box.fill(image_prompt)
+                await send_and_lose_response()
+                await page.reload(wait_until="load")
+                await page.locator("#stop-turn").wait_for(state="visible")
+                held.unlink()
+                await expect_startup_failure(image_prompt, restored)
+                assert await attachments.count() == 1
+                await attachments.first.get_by_role("button").click()
+                assert await attachments.count() == 0
+
                 # A draft typed before the failure arrives stays in the composer.
                 broken.touch()
                 held.touch()
@@ -1937,7 +1972,7 @@ async def run_startup_failure(
                 broken.unlink()
                 await prompt_box.fill("TRIAL-REOPEN-FAILURE: retry this recorded prompt")
                 await send_with_keyboard(page)
-                failed = await completed(6)
+                failed = await completed(7)
                 assert failed["last_submission"]["status"] == "failed", failed
                 await wait_status(page, "Failed")
                 separate_draft = "a separate draft"
@@ -1947,6 +1982,17 @@ async def run_startup_failure(
                 await retry_action.click()
                 await expect_startup_failure(separate_draft, "Your separate composer draft is preserved.")
                 assert await retry_action.is_visible()
+
+                # A lost response for the first prompt of a new conversation.
+                held.touch()
+                await page.get_by_role("button", name="New", exact=True).click()
+                await page.locator("#workspace-input").fill(str(workspace))
+                await page.get_by_role("button", name="Start conversation").click()
+                await page.locator("#conversation").wait_for(state="visible")
+                await prompt_box.fill(first_prompt)
+                await send_and_lose_response()
+                held.unlink()
+                await expect_startup_failure(first_prompt, restored)
 
                 assert not page_errors, page_errors
                 await context.close()

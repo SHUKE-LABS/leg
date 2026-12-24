@@ -876,7 +876,9 @@ fn classify_outcome(
                 message: if stderr.is_empty() {
                     format!("leg exited with status {code:?} without a terminal turn_end record")
                 } else {
-                    format!("leg exited without a terminal turn_end record: {stderr}")
+                    bounded_text(&format!(
+                        "leg exited without a terminal turn_end record: {stderr}"
+                    ))
                 },
                 forced: false,
             },
@@ -1125,6 +1127,31 @@ mod tests {
         let message = supervisor_startup_failure_message(&None, stderr.as_bytes());
 
         assert!(message.starts_with("error: the cause; "), "{message}");
+        assert_eq!(message.chars().count(), 601);
+        assert!(message.ends_with('…'));
+    }
+
+    #[test]
+    fn exit_without_a_terminal_record_bounds_the_whole_message() {
+        let stderr = format!("error: the cause\n{}", "w".repeat(700));
+        let outcome = classify_outcome(
+            None,
+            None,
+            Some(1),
+            false,
+            false,
+            false,
+            &error_first_text(stderr.as_bytes()),
+        );
+        let TurnOutcome::Incomplete { message, .. } = outcome else {
+            panic!("expected an incomplete outcome, got {outcome:?}");
+        };
+
+        assert!(
+            message
+                .starts_with("leg exited without a terminal turn_end record: error: the cause; "),
+            "{message}"
+        );
         assert_eq!(message.chars().count(), 601);
         assert!(message.ends_with('…'));
     }
