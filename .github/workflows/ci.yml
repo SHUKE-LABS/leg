@@ -6,7 +6,77 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  ios-change-detection:
+    runs-on: ubuntu-latest
+    outputs:
+      run_ios: ${{ steps.detect.outputs.run_ios }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Detect iOS-affecting changes
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          run_ios() {
+            echo "run_ios=true" >>"${GITHUB_OUTPUT}"
+          }
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            base="${PR_BASE_SHA}"
+            head="${PR_HEAD_SHA}"
+            range_operator="..."
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            base="${PUSH_BEFORE_SHA}"
+            head="${PUSH_HEAD_SHA}"
+            range_operator=".."
+          else
+            echo "::warning::unexpected event ${EVENT_NAME}; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if [[ -z "${base}" || -z "${head}" || "${base}" =~ ^0+$ || "${head}" =~ ^0+$ ]]; then
+            echo "::warning::missing or zero event SHA; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1 \
+            || ! git rev-parse --verify "${head}^{commit}" >/dev/null 2>&1; then
+            echo "::warning::event SHA is not available locally; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if ! changed_files="$(git diff --no-renames --name-only "${base}${range_operator}${head}")"; then
+            echo "::warning::cannot resolve the event diff; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if grep -Eq '^(ios/|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
+            echo "iOS-affecting paths changed; running iOS jobs"
+            run_ios
+          else
+            echo "no iOS-affecting paths changed; skipping iOS jobs"
+            echo "run_ios=false" >>"${GITHUB_OUTPUT}"
+          fi
+
   web-trial-artifacts:
     # The report generator records the native/lint gates and prior bundle smoke as passed.
     # Keep this dependency and the smoke step in sync with that report.
@@ -443,6 +513,8 @@ jobs:
           test "$("./${binary}" --version)" = "leg ${version}"
 
   ios-shortcut-bridge:
+    needs: [ios-change-detection]
+    if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
     runs-on: macos-15-intel
     timeout-minutes: 45
     env:
@@ -510,6 +582,8 @@ jobs:
           retention-days: 14
 
   ios-bridge-lifecycle:
+    needs: [ios-change-detection]
+    if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
     # The host tests, and the bridge UI tests in shards of one simulator boot
     # per test (see ios/tests/run-fixture-tests.sh).
     runs-on: macos-15-intel
