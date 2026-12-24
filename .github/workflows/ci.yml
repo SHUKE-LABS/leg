@@ -124,8 +124,18 @@ jobs:
           node-version: 22
 
       - uses: actions/setup-python@v5
+        if: ${{ matrix.platform == 'linux-x86_64' }}
         with:
           python-version: "3.12"
+
+      - name: Resolve Python
+        # The self-hosted Macs cannot use actions/setup-python: every version
+        # of that action pins its macOS tool cache to /Users/runner, which the
+        # runner account cannot create.
+        shell: bash
+        env:
+          PREFERRED_PYTHON: ${{ matrix.platform == 'linux-x86_64' && '3.12' || '' }}
+        run: echo "PYTHON_BIN=$(bash scripts/resolve-python.sh "${PREFERRED_PYTHON}")" >>"${GITHUB_ENV}"
 
       - name: Build experimental Web trial bundle
         run: bash scripts/build-web-trial.sh --output "${RUNNER_TEMP}/web-trial"
@@ -141,7 +151,7 @@ jobs:
           tar -xzf "${archive}" -C "${unpack_dir}"
           bundle_dir="$(find "${unpack_dir}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
           [[ -n "${bundle_dir}" ]]
-          python_bin="$(command -v python3)"
+          python_bin="${PYTHON_BIN}"
           rustc_bin="$(command -v rustc)"
           runtime_path="/usr/bin:/bin:/usr/sbin:/sbin"
           PATH="${runtime_path}" "${python_bin}" \
@@ -241,12 +251,22 @@ jobs:
           node-version: 22
 
       - uses: actions/setup-python@v5
+        if: ${{ matrix.platform == 'linux-x86_64' }}
         with:
           python-version: "3.12"
 
+      - name: Resolve Python
+        # The self-hosted Macs cannot use actions/setup-python: every version
+        # of that action pins its macOS tool cache to /Users/runner, which the
+        # runner account cannot create.
+        shell: bash
+        env:
+          PREFERRED_PYTHON: ${{ matrix.platform == 'linux-x86_64' && '3.12' || '' }}
+        run: echo "PYTHON_BIN=$(bash scripts/resolve-python.sh "${PREFERRED_PYTHON}")" >>"${GITHUB_ENV}"
+
       - name: Install PTY smoke dependency
         run: |
-          python3 -m venv "${RUNNER_TEMP}/leg-tui-trial-venv"
+          "${PYTHON_BIN}" -m venv "${RUNNER_TEMP}/leg-tui-trial-venv"
           "${RUNNER_TEMP}/leg-tui-trial-venv/bin/python" -m pip install \
             --requirement companions/leg-tui/tests/requirements.txt
           echo "TUI_TRIAL_PYTHON=${RUNNER_TEMP}/leg-tui-trial-venv/bin/python" >>"${GITHUB_ENV}"
@@ -562,7 +582,7 @@ jobs:
 
   ios-shortcut-bridge:
     needs: [ios-change-detection]
-    if: ${{ needs.ios-change_detection.outputs.run_ios == 'true' }}
+    if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
     # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
     # simulator. A pull request from another repository keeps the hosted image:
     # a fork can edit this workflow, so it must not reach the organization's
