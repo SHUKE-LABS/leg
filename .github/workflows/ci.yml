@@ -562,14 +562,16 @@ jobs:
 
   ios-shortcut-bridge:
     needs: [ios-change-detection]
-    if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
-    # A pull request from another repository keeps the hosted image: a fork can
-    # edit this workflow, so it must not reach the organization's own Macs. The
-    # approval required for every external contributor stays the real guard.
+    if: ${{ needs.ios-change_detection.outputs.run_ios == 'true' }}
+    # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
+    # simulator. A pull request from another repository keeps the hosted image:
+    # a fork can edit this workflow, so it must not reach the organization's
+    # own machines. The approval required for every external contributor stays
+    # the real guard.
     runs-on: >-
       ${{ fromJSON(
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && '["self-hosted","macOS","ARM64"]'
+      && '["self-hosted","ios-sim"]'
       || '"macos-15-intel"'
       ) }}
     timeout-minutes: 45
@@ -657,13 +659,15 @@ jobs:
     if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
     # The host tests, and the bridge UI tests in shards of one simulator boot
     # per test (see ios/tests/run-fixture-tests.sh).
-    # A pull request from another repository keeps the hosted image: a fork can
-    # edit this workflow, so it must not reach the organization's own Macs. The
-    # approval required for every external contributor stays the real guard.
+    # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
+    # simulator. A pull request from another repository keeps the hosted image:
+    # a fork can edit this workflow, so it must not reach the organization's
+    # own machines. The approval required for every external contributor stays
+    # the real guard.
     runs-on: >-
       ${{ fromJSON(
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && '["self-hosted","macOS","ARM64"]'
+      && '["self-hosted","ios-sim"]'
       || '"macos-15-intel"'
       ) }}
     timeout-minutes: 60
