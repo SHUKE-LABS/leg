@@ -152,6 +152,7 @@ impl HookRuntime {
                         output.exit_code,
                         &output.stderr.text,
                         self.timeout,
+                        output.pid,
                     )
                 } else {
                     "hook returned truncated or invalid UTF-8 stdout".to_string()
@@ -250,6 +251,7 @@ impl HookRuntime {
                             output.exit_code,
                             &output.stderr.text,
                             self.timeout,
+                            output.pid,
                         ))
                     }
                     Ok(output) => HookOutcomeKind::Succeeded {
@@ -347,9 +349,20 @@ pub(crate) fn report_hook_failures(outcomes: &[HookOutcome]) {
     }
 }
 
-fn process_failure_reason(status: &str, exit_code: i32, stderr: &str, timeout: Duration) -> String {
+fn process_failure_reason(
+    status: &str,
+    exit_code: i32,
+    stderr: &str,
+    timeout: Duration,
+    pid: u32,
+) -> String {
     if status == "timed_out" {
-        return format!("hook timed out after {} seconds", timeout.as_secs_f64());
+        // The pid names the process the runner stopped, so a hook that was
+        // killed can still be accounted for after the fact.
+        return format!(
+            "hook timed out after {} seconds (pid {pid})",
+            timeout.as_secs_f64()
+        );
     }
     let detail: String = stderr
         .lines()
@@ -573,40 +586,43 @@ printf '{"decision":"allow","extra":"\377"}'
         #[test]
         fn legacy_pretool_timeout_stops_and_reaps_the_runtime_child() {
             let dir = TempDir::new();
-            let child_pid = dir.0.join("hook-pid");
             let finished = dir.0.join("finished");
             let legacy = dir.executable(
                 "hanging-hook",
-                &format!(
-                    "printf '%s' \"$$\" > {}\nsleep 30\nprintf '%s' finished > {}",
-                    quote(&child_pid),
-                    quote(&finished)
-                ),
+                &format!("sleep 30\nprintf '%s' finished > {}", quote(&finished)),
             );
-            // The hook writes its pid file as its first action, so the timeout
-            // has to cover the shell's own startup on a busy host.
+            // The timeout bounds the hook's own runtime, and a busy host can
+            // spend that budget before the hook's first line runs. The test
+            // therefore accounts for the process the runner spawned instead of
+            // for anything the hook writes for itself.
             let runtime = HookRuntime::new(HookSet::default(), Some(legacy))
-                .with_timeout(Duration::from_secs(2));
+                .with_timeout(Duration::from_millis(250));
 
             let denial = runtime
                 .authorize_tool("bash", &Value::Null, &HookContext::default())
                 .expect_err("timed out legacy hook fails closed");
 
             assert_eq!(denial.message, GENERIC_DENIAL);
-            assert!(matches!(
-                &denial.outcomes[0].kind,
-                HookOutcomeKind::Failed(reason) if reason.contains("timed out")
-            ));
+            let reason = match &denial.outcomes[0].kind {
+                HookOutcomeKind::Failed(reason) => reason.clone(),
+                other => panic!("a timed out hook fails, got {other:?}"),
+            };
+            assert!(
+                reason.contains("timed out"),
+                "the hook is reported as timed out: {reason}"
+            );
             assert!(!finished.exists(), "timed-out hook continued running");
-            let pid = std::fs::read_to_string(child_pid)
-                .expect("hook pid file")
-                .parse::<libc::pid_t>()
-                .expect("hook pid");
+            let pid = timed_out_pid(&reason).expect("the timeout reason names the hook");
             assert_eq!(
                 unsafe { libc::kill(pid, 0) },
                 -1,
                 "timed-out hook child was not reaped"
             );
+        }
+
+        fn timed_out_pid(reason: &str) -> Option<libc::pid_t> {
+            let (_, pid) = reason.rsplit_once("(pid ")?;
+            pid.trim().trim_end_matches(')').parse().ok()
         }
 
         #[test]
