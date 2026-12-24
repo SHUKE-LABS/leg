@@ -30,6 +30,9 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 const STARTUP_GRACE: Duration = Duration::from_millis(250);
 /// How often the startup grace checks the native's exit status.
 const STARTUP_POLL: Duration = Duration::from_millis(5);
+/// How long the supervisor waits for the output reader to reach the end of
+/// the native's stdout after that native exited inside the startup grace.
+const OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Deserialize)]
 struct StartRequest {
@@ -219,10 +222,12 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
 
     let (message_tx, message_rx) = mpsc::channel();
     let native_output_seen = Arc::new(AtomicBool::new(false));
+    let native_output_closed = Arc::new(AtomicBool::new(false));
     spawn_output_reader(
         child_stdout,
         message_tx.clone(),
         Arc::clone(&native_output_seen),
+        Arc::clone(&native_output_closed),
     );
     let mut stderr_thread = Some(thread::spawn(move || {
         drain_capped(child_stderr, MAX_CHILD_STDERR)
@@ -242,17 +247,29 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
     // capture only catches that exit when the native is already a zombie by
     // the time it runs, so the detection depends on how fast the host
     // enumerates its processes. Give the native a short grace to prove it is
-    // up: its first output ends the grace, an early exit ends it as a
-    // startup failure.
+    // up: its first output ends the grace, and an early exit ends it once
+    // the reader has drained whatever the native left in its pipe.
     let grace_deadline = Instant::now() + STARTUP_GRACE;
+    let mut early_exit = None;
     while !native_output_seen.load(Ordering::SeqCst) {
         if let Ok(Some(status)) = child.try_wait() {
-            return startup_failure(&mut stderr_thread, status);
+            early_exit = Some(status);
+            break;
         }
         if Instant::now() >= grace_deadline {
             break;
         }
         thread::sleep(STARTUP_POLL);
+    }
+    if let Some(status) = early_exit {
+        // The native exited inside the grace. Its records can still sit in
+        // the pipe, so the reader drains them before the exit is judged: a
+        // native that produced output ran a turn, and only a native that
+        // exited without a single record is a startup failure.
+        let drained = wait_for_output_close(&native_output_closed, OUTPUT_CLOSE_GRACE);
+        if early_exit_is_startup_failure(drained, native_output_seen.load(Ordering::SeqCst)) {
+            return startup_failure(&mut stderr_thread, status);
+        }
     }
     write_control(&json!({"_supervisor":"ready"})).map_err(|error| error.to_string())?;
 
@@ -695,6 +712,7 @@ fn spawn_output_reader(
     stdout: ChildStdout,
     tx: mpsc::Sender<Message>,
     output_seen: Arc<AtomicBool>,
+    output_closed: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -708,10 +726,14 @@ fn spawn_output_reader(
                     }
                 }
                 Ok(false) => {
+                    // The reader reached the end of the native's stdout, so
+                    // every record it produced has been read by now.
+                    output_closed.store(true, Ordering::SeqCst);
                     let _ = tx.send(Message::OutputClosed);
                     return;
                 }
                 Err(error) => {
+                    output_closed.store(true, Ordering::SeqCst);
                     let _ = tx.send(Message::Output(Err(error.to_string())));
                     return;
                 }
@@ -1090,6 +1112,28 @@ fn startup_exit_diagnostic(child: &mut Child, status: std::process::ExitStatus) 
     (child_code, message)
 }
 
+/// Decides whether a native that exited inside the startup grace failed to
+/// start. Only a native that stayed silent did: one that produced a record
+/// ran a turn, even when it exited right after.
+fn early_exit_is_startup_failure(drained: bool, output_seen: bool) -> bool {
+    drained && !output_seen
+}
+
+/// Waits for the output reader to reach the end of the native's stdout.
+/// Returns whether the reader reached that end inside the grace: a reader
+/// that did not means the native's records are still unread, so the caller
+/// cannot claim that the native stayed silent.
+fn wait_for_output_close(output_closed: &AtomicBool, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    while !output_closed.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(STARTUP_POLL);
+    }
+    true
+}
+
 /// Reports a native that exited before it produced any output as a startup
 /// failure, with the bounded diagnostic the client turns into a start error.
 fn startup_failure(
@@ -1380,5 +1424,21 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             "unrelated I/O failure",
         )));
+    }
+
+    #[test]
+    fn an_early_exit_is_a_startup_failure_only_when_the_native_stayed_silent() {
+        assert!(early_exit_is_startup_failure(true, false));
+        assert!(!early_exit_is_startup_failure(true, true));
+        assert!(!early_exit_is_startup_failure(false, false));
+    }
+
+    #[test]
+    fn the_output_close_grace_reports_a_reader_that_did_not_reach_the_end() {
+        let closed = AtomicBool::new(true);
+        assert!(wait_for_output_close(&closed, Duration::from_millis(0)));
+
+        let open = AtomicBool::new(false);
+        assert!(!wait_for_output_close(&open, Duration::from_millis(0)));
     }
 }
