@@ -16,7 +16,7 @@ pub use catalog::{
 };
 pub use client::{
     Client, ClientConfig, ClientError, LegSession, StartError, TurnHandle, TurnOutcome,
-    TurnRequest, TurnStopHandle,
+    TurnRequest, TurnStopHandle, startup_failure_text,
 };
 pub use content::{
     AttachmentRef, ContentBlock, ImageSource, MAX_IMAGE_ENCODED_BYTES,

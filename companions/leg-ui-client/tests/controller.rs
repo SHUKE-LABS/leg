@@ -530,6 +530,14 @@ io::stdin().read_to_string(&mut prompt).unwrap();
 }
 
 fn write_early_exit_leg(path: &Path) {
+    write_exiting_leg(
+        path,
+        r#"eprintln!("fixture startup failure: {}", "x".repeat(700));"#,
+    );
+}
+
+/// Writes a leg that runs `before_exit` and exits 1 without reading stdin.
+fn write_exiting_leg(path: &Path, before_exit: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     let source_path = path.with_extension("rs");
@@ -543,12 +551,13 @@ fn main() {
         Some("--version") => println!("leg 0.14.0"),
         Some("--help") => println!("leg exchange --stream-json --new-session-id"),
         _ => {
-            eprintln!("fixture startup failure: {}", "x".repeat(700));
+            __BEFORE_EXIT__
             std::process::exit(1);
         }
     }
 }
-"#,
+"#
+        .replace("__BEFORE_EXIT__", before_exit),
     )
     .expect("write early-exit fixture source");
     let compiled = Command::new("rustc")
@@ -1275,6 +1284,39 @@ fn early_native_exit_surfaces_bounded_startup_diagnostic() {
     );
     assert!(message.contains("fixture startup failure"));
     assert!(message.contains('…'));
+}
+
+#[test]
+fn exit_during_the_prompt_write_reports_the_native_error_first() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let cwd = scratch.path().join("cwd");
+    let store = scratch.path().join("store");
+    fs::create_dir_all(&cwd).expect("create working directory");
+    let leg = scratch.path().join("prompt-write-exit-leg");
+    write_exiting_leg(
+        &leg,
+        r#"std::thread::sleep(std::time::Duration::from_millis(300));
+            eprintln!("warning: fixture warning");
+            eprintln!("error: fixture configuration problem");"#,
+    );
+
+    // A prompt larger than the pipe keeps the supervisor writing until leg exits.
+    let error = match client(Some(leg), &supervisor_binary(), &store).start(TurnRequest::new(
+        "p".repeat(1 << 20),
+        cwd,
+        LegSession::New,
+    )) {
+        Err(error) => error,
+        Ok(_) => panic!("a failed prompt write unexpectedly started a turn"),
+    };
+    let message = error.to_string();
+
+    assert!(
+        message.starts_with("error: fixture configuration problem; "),
+        "{message}"
+    );
+    assert!(message.contains("unix_wait_status(256)"), "{message}");
+    assert!(message.contains("warning: fixture warning"), "{message}");
 }
 
 #[test]

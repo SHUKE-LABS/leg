@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import asyncio
 import json
 import os
 import platform
 import queue
+import shlex
 import signal
 import subprocess
 import sys
@@ -25,6 +27,9 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_p
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_PROVIDER = ROOT / "trials" / "fake_provider.py"
+ONE_PIXEL_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 
 
 def attach_output(process: subprocess.Popen[str]) -> queue.Queue[str | None]:
@@ -1763,6 +1768,195 @@ async def run_workspace_browser(
             stop_process(host, graceful=True)
 
 
+async def run_startup_failure(
+    web_bin: Path, leg_bin: Path, supervisor_bin: Path, browser_name: str
+) -> None:
+    """A turn that leg cannot start gives the prompt and the reason back."""
+    with tempfile.TemporaryDirectory(prefix="leg-web-startup-failure-e2e-") as root_string:
+        root = Path(root_string)
+        workspace = root / "workspace"
+        state_dir = root / "state"
+        workspace.mkdir()
+        state_dir.mkdir()
+        # While this file exists, leg runs without the setting it requires.
+        broken = root / "setting-missing"
+        # While this file exists, a turn waits before leg starts.
+        held = root / "start-held"
+        # The host requires a native leg binary, so the supervisor is wrapped.
+        supervisor_wrapper = root / "supervisor"
+        supervisor_wrapper.write_text(
+            "#!/bin/sh\n"
+            f"while [ -e {shlex.quote(str(held))} ]; do sleep 0.05; done\n"
+            f"if [ -e {shlex.quote(str(broken))} ]; then unset LEG_CONTEXT_WINDOW_TOKENS; fi\n"
+            f'exec {shlex.quote(str(supervisor_bin))} "$@"\n',
+            encoding="utf-8",
+        )
+        supervisor_wrapper.chmod(0o755)
+
+        provider, provider_lines = start_process(
+            [sys.executable, str(FAKE_PROVIDER), "--scenario", "browser", "--workspace", str(workspace)]
+        )
+        host = None
+        try:
+            provider_line = read_until(provider, provider_lines, "Listening:")
+            provider_url = provider_line.split()[1].removesuffix("/v1/messages")
+            provider_authority = urlsplit(provider_url).netloc
+            host_env = os.environ.copy()
+            host_env.update(
+                {
+                    "LEG_PROVIDER": "anthropic",
+                    "ANTHROPIC_BASE_URL": provider_url,
+                    "ANTHROPIC_API_KEY": "trial-only-not-a-secret",
+                    "LEG_MODEL": "trial-fixture",
+                    "LEG_MAX_RETRIES": "0",
+                }
+            )
+            host, host_lines = start_process(
+                [
+                    str(web_bin),
+                    "--no-open",
+                    "--bind",
+                    "127.0.0.1:0",
+                    "--state-dir",
+                    str(state_dir),
+                    "--leg-bin",
+                    str(leg_bin),
+                    "--supervisor-bin",
+                    str(supervisor_wrapper),
+                ],
+                cwd=workspace,
+                env=host_env,
+            )
+            launch_line = read_until(host, host_lines, "Open this one-time launch URL:")
+            launch_url = launch_line.split(": ", 1)[1]
+            authority = urlsplit(launch_url).netloc
+            token = urlsplit(launch_url).fragment
+
+            async with async_playwright() as playwright:
+                browser, context, persistent_context = await launch_test_browser_context(
+                    playwright, browser_name, root / "browser-profile"
+                )
+                page = await context.new_page()
+                page_errors: list[str] = []
+                page.on("pageerror", lambda error: page_errors.append(str(error)))
+                await page.goto(launch_url, wait_until="load")
+
+                prompt_box = page.locator("#prompt")
+                send_error = page.locator("#send-error")
+                attachments = page.locator("#attachment-list .attachment-item")
+
+                async def expect_startup_failure(draft: str, note: str) -> None:
+                    await page.wait_for_function(
+                        "note => { const error = document.querySelector('#send-error'); "
+                        "return error && !error.hidden && error.textContent.includes(note); }",
+                        arg=note,
+                        timeout=30000,
+                    )
+                    message = await send_error.inner_text()
+                    assert message.startswith("Leg could not start the turn."), message
+                    assert "error: " in message, message
+                    assert "LEG_CONTEXT_WINDOW_TOKENS" in message, message
+                    assert await prompt_box.input_value() == draft
+
+                async def current_session() -> str:
+                    return str(await page.evaluate("sessionStorage.getItem('leg-web-current-session')"))
+
+                async def completed(request_id: int) -> dict[str, object]:
+                    return await asyncio.to_thread(
+                        wait_completed_submission, authority, token, await current_session(), request_id
+                    )
+
+                def provider_requests() -> int:
+                    return int(fixture_status(provider_authority)["requests"])
+
+                restored = "Your message is back in the composer"
+
+                # The first prompt of a new conversation.
+                broken.touch()
+                await page.get_by_role("button", name="New", exact=True).click()
+                await page.locator("#workspace-input").fill(str(workspace))
+                await page.get_by_role("button", name="Start conversation").click()
+                await page.locator("#conversation").wait_for(state="visible")
+                first_prompt = "TRIAL-NAV-SEED: first line\n  second line"
+                await prompt_box.fill(first_prompt)
+                await send_with_keyboard(page)
+                await expect_startup_failure(first_prompt, restored)
+
+                # A reload keeps both, and does not send the prompt again.
+                await page.reload(wait_until="load")
+                await expect_startup_failure(first_prompt, "Leg could not start the turn.")
+                assert provider_requests() == 0
+
+                broken.unlink()
+                await send_with_keyboard(page)
+                sent = await completed(2)
+                assert sent["last_submission"]["status"] == "succeeded", sent
+                await wait_status(page, "Succeeded")
+                assert [turn["prompt"] for turn in sent["session"]["turns"]] == [first_prompt]
+                assert await prompt_box.input_value() == ""
+                assert await send_error.is_hidden()
+
+                # A later prompt with an image, in the same conversation.
+                broken.touch()
+                image_prompt = "TRIAL-IMAGE: describe this after the setting is fixed"
+                await page.locator("#attachment-input").set_input_files(
+                    {"name": "startup.png", "mimeType": "image/png", "buffer": ONE_PIXEL_PNG}
+                )
+                await attachments.wait_for()
+                await prompt_box.fill(image_prompt)
+                await send_with_keyboard(page)
+                await expect_startup_failure(image_prompt, restored)
+                assert await attachments.count() == 1
+                assert "startup.png" in await attachments.first.inner_text()
+
+                broken.unlink()
+                await send_with_keyboard(page)
+                sent = await completed(4)
+                assert sent["last_submission"]["status"] == "succeeded", sent
+                await wait_status(page, "Succeeded")
+                image_status = fixture_status(provider_authority)
+                assert image_status["scenario_requests"].get("TRIAL-IMAGE") == 1, image_status
+                assert image_status["input_checks"].get("image_content_resolved") is True, image_status
+                assert await prompt_box.input_value() == ""
+                assert await attachments.count() == 0
+
+                # A draft typed before the failure arrives stays in the composer.
+                broken.touch()
+                held.touch()
+                await prompt_box.fill("TRIAL-NAV-CONTINUE: this send fails")
+                await send_with_keyboard(page)
+                await page.wait_for_function(
+                    "() => document.querySelector('#prompt').value === ''", timeout=15000
+                )
+                newer_draft = "a newer draft"
+                await prompt_box.fill(newer_draft)
+                held.unlink()
+                await expect_startup_failure(newer_draft, "Your newer draft is kept")
+
+                # Retry turn resends a recorded prompt and leaves the draft alone.
+                broken.unlink()
+                await prompt_box.fill("TRIAL-REOPEN-FAILURE: retry this recorded prompt")
+                await send_with_keyboard(page)
+                failed = await completed(6)
+                assert failed["last_submission"]["status"] == "failed", failed
+                await wait_status(page, "Failed")
+                separate_draft = "a separate draft"
+                await prompt_box.fill(separate_draft)
+                retry_action = page.locator("#messages .retry-turn-button").last
+                broken.touch()
+                await retry_action.click()
+                await expect_startup_failure(separate_draft, "Your separate composer draft is preserved.")
+                assert await retry_action.is_visible()
+
+                assert not page_errors, page_errors
+                await context.close()
+                if not persistent_context:
+                    await browser.close()
+        finally:
+            stop_process(host, graceful=True)
+            stop_process(provider, graceful=False)
+
+
 async def run_session_navigation(
     web_bin: Path, leg_bin: Path, supervisor_bin: Path, browser_name: str
 ) -> None:
@@ -3390,6 +3584,7 @@ async def main() -> int:
     await run(*binaries, args.browser)
     await run_session_navigation(*binaries, args.browser)
     await run_workspace_browser(*binaries, args.browser)
+    await run_startup_failure(*binaries, args.browser)
     print(f"leg-web {args.browser} browser E2E passed")
     return 0
 

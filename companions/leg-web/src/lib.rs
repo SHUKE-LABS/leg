@@ -25,7 +25,7 @@ use fs2::FileExt;
 use leg_ui_client::{
     AttachmentRef, CatalogError, CatalogRunState, CatalogSession, CatalogTurn, ContentBlock,
     SessionCatalog, SessionCatalogConfig, SessionInterface, StreamEvent, TurnOutcome,
-    TurnStopHandle, turn_fingerprint,
+    TurnStopHandle, startup_failure_text, turn_fingerprint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -325,6 +325,10 @@ impl PendingStop {
         }
     }
 
+    fn requested(&self) -> bool {
+        self.inner.requested.load(Ordering::Acquire)
+    }
+
     fn stop(&self) -> Result<(), ()> {
         self.inner.requested.store(true, Ordering::Release);
         if let Some(handle) = lock(&self.inner.handle).as_ref() {
@@ -476,6 +480,10 @@ fn prompt_only_fingerprint(prompt: &str) -> String {
 fn attachment_ids_fingerprint(ids: &[String]) -> String {
     let bytes = serde_json::to_vec(ids).expect("attachment IDs are serializable");
     hex(&Sha256::digest(bytes))
+}
+
+fn is_startup_failure(outcome: &Value) -> bool {
+    outcome["reason"] == "startup_failed"
 }
 
 fn is_terminal_receipt(status: ReceiptStatus) -> bool {
@@ -1674,7 +1682,10 @@ impl HostState {
                     self.cleanup_request_attachments(id, &attachment_ids);
                     return Err(api_error(StatusCode::CONFLICT, "submission_id_conflict"));
                 }
-                self.cleanup_request_attachments(id, &attachment_ids);
+                // A startup failure keeps its images for a later send.
+                if !previous.outcome.as_ref().is_some_and(is_startup_failure) {
+                    self.cleanup_request_attachments(id, &attachment_ids);
+                }
                 return Ok(SubmissionAcceptance {
                     receipt: SubmissionReceipt {
                         request_id: previous.request_id,
@@ -1924,17 +1935,11 @@ impl HostState {
             .spawn(move || state.run_submission_owner(owner_submission));
         let worker = match worker {
             Ok(worker) => worker,
-            Err(_) => {
-                let incomplete = json!({"status": "incomplete"});
-                self.release_unbound_session_alias(&submission);
-                self.finish_submission(
+            Err(error) => {
+                self.fail_startup(
                     &submission,
-                    id,
-                    ReceiptStatus::Incomplete,
-                    incomplete.clone(),
+                    &format!("the host could not start a turn worker: {error}"),
                 );
-                self.clear_active_run(&submission);
-                let _ = self.append_event(&ledger_id, id, &turn_id, "outcome", incomplete);
                 return Ok(SubmissionAcceptance {
                     receipt: SubmissionReceipt {
                         request_id: body.request_id,
@@ -1979,29 +1984,21 @@ impl HostState {
             submission.bound_session_id.as_deref(),
         ) {
             Ok(turn) => turn,
-            Err(_) => {
-                let outcome = json!({"status": "incomplete", "reason": "startup_failed"});
-                self.release_unbound_session_alias(&submission);
-                self.finish_submission(
-                    &submission,
-                    &submission.requested_id,
-                    ReceiptStatus::Incomplete,
-                    outcome.clone(),
-                );
-                self.clear_active_run(&submission);
-                let _ = self.append_event(
-                    &submission.ledger_id,
-                    &bound_id,
-                    &submission.turn_id,
-                    "outcome",
-                    outcome,
-                );
+            Err(error) => {
+                self.fail_startup(&submission, &error.to_string());
                 return;
             }
         };
         submission.stop.attach(turn.stop_handle());
         let mut binding_failed = false;
-        while let Ok(Some(event)) = turn.observe() {
+        let mut event_seen = false;
+        let stream_closed = loop {
+            let event = match turn.observe() {
+                Ok(Some(event)) => event,
+                Ok(None) => break true,
+                Err(_) => break false,
+            };
+            event_seen = true;
             if let StreamEvent::TurnStart {
                 session_id: Some(session_id),
                 ..
@@ -2036,9 +2033,23 @@ impl HostState {
                 &submission.turn_id,
                 event,
             );
-        }
+        };
         // EOF is not success; wait() supplies the driver's terminal result.
-        let (status, outcome) = match turn.wait() {
+        let result = turn.wait();
+        // Leg can also exit just after the handshake, before any event. That is
+        // still a startup failure unless Stop or a stream error explains it.
+        if stream_closed
+            && !event_seen
+            && !submission.stop.requested()
+            && let Ok(TurnOutcome::Incomplete {
+                message,
+                forced: false,
+            }) = &result
+        {
+            self.fail_startup(&submission, message);
+            return;
+        }
+        let (status, outcome) = match result {
             Ok(outcome) => outcome_summary(&outcome),
             Err(_) => (ReceiptStatus::Incomplete, json!({"status": "incomplete"})),
         };
@@ -2064,6 +2075,42 @@ impl HostState {
         );
     }
 
+    /// Ends a submission whose turn never started. The browser gets the reason
+    /// and can send the same staged images again.
+    fn fail_startup(&self, submission: &NewSubmission, message: &str) {
+        let outcome = json!({
+            "status": "incomplete",
+            "reason": "startup_failed",
+            "message": startup_failure_text(message),
+        });
+        if self.release_unbound_session_alias(submission)
+            && submission.attachment_namespace != submission.requested_id
+        {
+            // The draft no longer resolves to the reserved session, so its
+            // images move back. On failure, orphan cleanup removes them and a
+            // resend reports them missing.
+            let _ = self.inner.attachments.rehome(
+                &submission.attachment_namespace,
+                &submission.requested_id,
+                submission.content.as_deref(),
+            );
+        }
+        self.finish_submission(
+            submission,
+            &submission.requested_id,
+            ReceiptStatus::Incomplete,
+            outcome.clone(),
+        );
+        self.clear_active_run(submission);
+        let _ = self.append_event(
+            &submission.ledger_id,
+            &submission.requested_id,
+            &submission.turn_id,
+            "outcome",
+            outcome,
+        );
+    }
+
     fn finish_submission(
         &self,
         submission: &NewSubmission,
@@ -2071,9 +2118,11 @@ impl HostState {
         status: ReceiptStatus,
         outcome: Value,
     ) {
-        self.inner
-            .attachments
-            .remove_ids(&submission.attachment_namespace, &submission.attachment_ids);
+        if !is_startup_failure(&outcome) {
+            self.inner
+                .attachments
+                .remove_ids(&submission.attachment_namespace, &submission.attachment_ids);
+        }
         self.release_attachment_namespace(&submission.attachment_namespace);
         let _ = self.finish_receipt(
             &submission.ledger_id,
@@ -2084,15 +2133,16 @@ impl HostState {
         );
     }
 
-    fn release_unbound_session_alias(&self, submission: &NewSubmission) {
+    /// Returns whether a reserved session alias was released.
+    fn release_unbound_session_alias(&self, submission: &NewSubmission) -> bool {
         let Some(session_id) = &submission.bound_session_id else {
-            return;
+            return false;
         };
         // A failed stream can leave a native trail before it emits turn_start.
         // The catalog may adopt that exact trail during recovery, so keep the
         // submitted draft ID resolvable through its reserved session alias.
         if self.inner.catalog.get(session_id).is_ok() {
-            return;
+            return false;
         }
         let _ = self.inner.durable.transact(|data| {
             if data.aliases.get(session_id) == Some(&submission.ledger_id) {
@@ -2104,6 +2154,7 @@ impl HostState {
         if runtime.aliases.get(session_id) == Some(&submission.ledger_id) {
             runtime.aliases.remove(session_id);
         }
+        true
     }
 
     fn clear_active_run(&self, submission: &NewSubmission) {
@@ -5398,6 +5449,293 @@ fn main() {{
                 .count(),
             1
         );
+        host.state.shutdown();
+    }
+
+    /// Compiles a native fixture whose next run follows `fixture/mode`.
+    #[cfg(unix)]
+    fn startup_fixture(temp: &TempDir) -> (Host, Router, PathBuf, PathBuf) {
+        let workspace = temp.path().join("workspace");
+        let fixture_dir = workspace.join("fixture");
+        fs::create_dir_all(&fixture_dir).unwrap();
+        let source = fixture_dir.join("fake_leg.rs");
+        let leg = fixture_dir.join("fake-leg");
+        fs::write(
+            &source,
+            r#"
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+unsafe extern "C" {
+    fn signal(signal: i32, handler: extern "C" fn(i32)) -> extern "C" fn(i32);
+    fn _exit(status: i32) -> !;
+}
+
+extern "C" fn exit_on_interrupt(signal: i32) {
+    unsafe { _exit(128 + signal) }
+}
+
+fn fail() -> ! {
+    eprintln!("warning: fixture warning");
+    eprintln!("error: fixture setting is missing");
+    std::process::exit(1);
+}
+
+fn main() {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--version"] {
+        println!("leg 0.14.0");
+        return;
+    }
+    if args == ["--help"] {
+        println!("usage: leg exchange --stream-json --new-session-id <id>");
+        return;
+    }
+    let mut session_id = args
+        .windows(2)
+        .find(|pair| pair[0] == "--new-session-id" || pair[0] == "--session")
+        .map(|pair| pair[1].clone())
+        .expect("session argument");
+    let fixture = env::current_dir().unwrap().join("fixture");
+    let mode = fs::read_to_string(fixture.join("mode")).unwrap();
+    if mode == "exit-before-read" {
+        fail();
+    }
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input).unwrap();
+    if mode == "exit-after-read" {
+        fail();
+    }
+    // A test runner started in the background passes on an ignored SIGINT.
+    unsafe { signal(2, exit_on_interrupt); }
+    fs::write(fixture.join("input.log"), &input).unwrap();
+    fs::write(fixture.join("started.id"), &session_id).unwrap();
+    if mode == "hold" {
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let session_dir = PathBuf::from(env::var_os("LEG_SESSION_DIR").unwrap());
+    fs::create_dir_all(&session_dir).unwrap();
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(session_dir.join(format!("{session_id}.jsonl")))
+        .unwrap();
+    if mode == "wrong-session" {
+        session_id = "sess-1-1".into();
+    }
+    println!("{{\"schema\":\"leg.exchange.stream/v1\",\"event\":\"turn_start\",\"seq\":0,\"provider\":\"fixture\",\"model\":\"fixture\",\"session_id\":\"{session_id}\",\"turn_index\":0,\"request\":{{\"schema\":\"baton.message/v1\",\"message_id\":\"request-1\",\"conversation_id\":\"conversation-1\",\"kind\":\"request\",\"body\":\"prompt\"}}}}");
+    io::stdout().flush().unwrap();
+    if mode == "exit-after-start" {
+        fail();
+    }
+    println!("{{\"schema\":\"leg.exchange.stream/v1\",\"event\":\"turn_end\",\"seq\":1,\"capped\":false,\"session_id\":\"{session_id}\",\"turn_index\":0,\"response\":{{\"schema\":\"baton.message/v1\",\"message_id\":\"response-1\",\"conversation_id\":\"conversation-1\",\"in_reply_to\":\"request-1\",\"kind\":\"response\",\"body\":\"ok\"}}}}");
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition=2021"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&leg)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "failed to compile startup fixture: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let supervisor = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("leg-ui-supervisor");
+        assert!(supervisor.is_file(), "missing supervisor at {supervisor:?}");
+        let host = test_host_with_driver(temp, &leg, &supervisor);
+        let router = build_router(host.state.clone());
+        (host, router, workspace, fixture_dir)
+    }
+
+    #[cfg(unix)]
+    fn web_draft(host: &Host, workspace: &Path) -> String {
+        host.state
+            .inner
+            .catalog
+            .create_draft(SessionInterface::Web, None, Some(workspace))
+            .unwrap()
+            .id
+    }
+
+    #[cfg(unix)]
+    fn stage_png(host: &Host, namespace: &str) -> String {
+        host.state
+            .inner
+            .attachments
+            .stage(namespace, "image/png", b"\x89PNG\r\n\x1a\nfixture")
+            .unwrap()
+            .id
+    }
+
+    #[cfg(unix)]
+    fn staged_path(host: &Host, namespace: &str, id: &str) -> PathBuf {
+        host.state
+            .inner
+            .catalog
+            .sessions_dir()
+            .join("attachments")
+            .join(namespace)
+            .join(id)
+    }
+
+    #[cfg(unix)]
+    async fn submit_turn(
+        host: &Host,
+        router: &Router,
+        session_id: &str,
+        request_id: u64,
+        prompt: &str,
+        attachments: &[&str],
+    ) -> (StatusCode, Value) {
+        let body = json!({
+            "request_id": request_id,
+            "prompt": prompt,
+            "attachments": attachments,
+        })
+        .to_string();
+        round_trip_json(
+            router,
+            api_json_request(
+                host,
+                Method::POST,
+                &format!("/api/sessions/{session_id}/submit"),
+                &body,
+                true,
+            ),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_failure_reports_its_reason_and_keeps_images_for_a_resend() {
+        let temp = TempDir::new().unwrap();
+        let (host, router, workspace, fixture_dir) = startup_fixture(&temp);
+        let mode = fixture_dir.join("mode");
+        // An envelope larger than the pipe makes the start call itself fail. A leg
+        // that read its prompt fails only after the start call succeeded.
+        let long_prompt = "p".repeat(50_000);
+        let cases = [
+            ("exit-before-read", long_prompt.as_str()),
+            ("exit-after-read", "short prompt"),
+        ];
+        for (failure, prompt) in cases {
+            for existing in [false, true] {
+                let case = format!("{failure}, existing={existing}");
+                let draft = web_draft(&host, &workspace);
+                let mut session = draft.clone();
+                let mut request_id = 0;
+                if existing {
+                    fs::write(&mode, "succeed").unwrap();
+                    request_id += 1;
+                    submit_turn(&host, &router, &draft, request_id, "earlier", &[]).await;
+                    let earlier = wait_for_receipt(&host, &router, &draft, request_id).await;
+                    assert_eq!(earlier["last_submission"]["status"], "succeeded", "{case}");
+                    session = earlier["last_submission"]["session_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    assert_ne!(session, draft);
+                }
+
+                let image = stage_png(&host, &session);
+                let staged = staged_path(&host, &session, &image);
+                fs::write(&mode, failure).unwrap();
+                request_id += 1;
+                let (status, accepted) =
+                    submit_turn(&host, &router, &session, request_id, prompt, &[&image]).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{case}: {accepted}");
+                let failed = wait_for_receipt(&host, &router, &session, request_id).await;
+                let last = &failed["last_submission"];
+                assert_eq!(last["status"], "incomplete", "{case}: {last}");
+                assert_eq!(
+                    last["outcome"]["reason"], "startup_failed",
+                    "{case}: {last}"
+                );
+                assert!(
+                    last["outcome"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("error: fixture setting is missing; "),
+                    "{case}: {last}"
+                );
+                assert!(staged.is_file(), "{case}: image was removed");
+
+                let (status, replay) =
+                    submit_turn(&host, &router, &session, request_id, prompt, &[&image]).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {replay}");
+                assert_eq!(replay["duplicate"], true, "{case}");
+                assert!(staged.is_file(), "{case}: replay removed the image");
+
+                fs::write(&mode, "succeed").unwrap();
+                request_id += 1;
+                let (status, resent) =
+                    submit_turn(&host, &router, &session, request_id, prompt, &[&image]).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{case}: {resent}");
+                let sent = wait_for_receipt(&host, &router, &session, request_id).await;
+                assert_eq!(sent["last_submission"]["status"], "succeeded", "{case}");
+                let input = fs::read_to_string(fixture_dir.join("input.log")).unwrap();
+                assert!(input.contains(&image), "{case}: image was not delivered");
+                assert!(!staged.exists(), "{case}: completed turn left its image");
+            }
+        }
+        host.state.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopped_started_and_misbound_turns_are_not_startup_failures() {
+        let temp = TempDir::new().unwrap();
+        let (host, router, workspace, fixture_dir) = startup_fixture(&temp);
+        for mode in ["hold", "exit-after-start", "wrong-session"] {
+            let _ = fs::remove_file(fixture_dir.join("started.id"));
+            fs::write(fixture_dir.join("mode"), mode).unwrap();
+            let draft = web_draft(&host, &workspace);
+            let image = stage_png(&host, &draft);
+            let (status, accepted) =
+                submit_turn(&host, &router, &draft, 1, "prompt", &[&image]).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{mode}: {accepted}");
+            let native = wait_for_fixture_id(&fixture_dir, "started").await;
+            if mode == "hold" {
+                let mut stop = api_request(&host, &format!("/api/sessions/{draft}/stop"));
+                *stop.method_mut() = Method::POST;
+                let (status, stopped) = round_trip_json(&router, stop).await;
+                assert_eq!(status, StatusCode::OK, "{stopped}");
+            }
+            let ended = wait_for_receipt(&host, &router, &draft, 1).await;
+            let last = &ended["last_submission"];
+            let expected = if mode == "hold" {
+                "stopped"
+            } else {
+                "incomplete"
+            };
+            assert_eq!(last["status"], expected, "{mode}: {last}");
+            assert_ne!(
+                last["outcome"]["reason"], "startup_failed",
+                "{mode}: {last}"
+            );
+            for namespace in [&draft, &native] {
+                assert!(
+                    !staged_path(&host, namespace, &image).exists(),
+                    "{mode}: ended turn left its image"
+                );
+            }
+        }
         host.state.shutdown();
     }
 
