@@ -2401,8 +2401,8 @@ fn open_append_sink(path: &str) -> Box<dyn EventSink> {
 fn open_append_sink_reporting(path: &str, report: RepairReporter) -> Box<dyn EventSink> {
     match OpenOptions::new().create(true).append(true).open(path) {
         Ok(file) => {
-            let regular = file.metadata().map(|meta| meta.is_file()).unwrap_or(false);
-            append_sink(Path::new(path), report, regular, Box::new(file))
+            let repairable = is_repairable(&file);
+            append_sink(Path::new(path), report, repairable, Box::new(file))
         }
         Err(err) => {
             eprintln!("warning: failed to open {path:?} for recording: {err}");
@@ -2413,15 +2413,15 @@ fn open_append_sink_reporting(path: &str, report: RepairReporter) -> Box<dyn Eve
 
 /// Builds the append sink over an opened trail.
 ///
-/// The repairer is attached only for a regular file, whose trailing boundary
-/// can be restored; a stream is written as before.
+/// The repairer is attached only when the trail is `repairable` (see
+/// [`is_repairable`]); any other target is only ever appended to.
 fn append_sink(
     path: &Path,
     report: RepairReporter,
-    regular: bool,
+    repairable: bool,
     writer: Box<dyn Write>,
 ) -> Box<dyn EventSink> {
-    match trail_repairer(path, regular, report, true) {
+    match trail_repairer(path, repairable, report, true) {
         Some(repairer) => Box::new(WriterSink::with_repairer(writer, repairer)),
         None => Box::new(WriterSink::new(writer)),
     }
@@ -2432,13 +2432,49 @@ fn stderr_reporter() -> RepairReporter {
     Rc::new(|message: &str| eprintln!("warning: {message}"))
 }
 
+/// Whether an opened trail's trailing boundary may be repaired.
+///
+/// Only a regular file has a boundary to restore, and only a file leg alone
+/// writes may be truncated. A redirected stdout or stderr is a regular file
+/// too, but it holds other output, whose unterminated last line is not a torn
+/// record.
+fn is_repairable(file: &File) -> bool {
+    file.metadata()
+        .is_ok_and(|meta| meta.is_file() && !is_standard_stream(&meta))
+}
+
+/// Whether `target` is the file this process's stdout or stderr writes to,
+/// by whichever path it was opened.
+///
+/// A stream that cannot be inspected counts as a match: skipping a repair
+/// leaves a torn line behind, while a wrong repair deletes foreign text.
+#[cfg(unix)]
+fn is_standard_stream(target: &std::fs::Metadata) -> bool {
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let is_target = |stream: BorrowedFd<'_>| {
+        stream
+            .try_clone_to_owned()
+            .and_then(|fd| File::from(fd).metadata())
+            .map_or(true, |meta| {
+                (meta.dev(), meta.ino()) == (target.dev(), target.ino())
+            })
+    };
+    is_target(std::io::stdout().as_fd()) || is_target(std::io::stderr().as_fd())
+}
+
+#[cfg(not(unix))]
+fn is_standard_stream(_target: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Builds the append-boundary repairer for a trail.
 ///
-/// `regular` says whether the target is a regular file. Only a regular file
-/// can have its trailing boundary restored, so a stream — a FIFO,
-/// `/dev/stderr` — is written as before: no read, no truncate, no repair. A
-/// regular file gets its trailing boundary restored once, before the first
-/// record.
+/// `repairable` is [`is_repairable`]'s answer for the opened target. Any
+/// other target — a FIFO, `/dev/stderr` — is only appended to: no read, no
+/// truncate, no repair. A repairable file gets its trailing boundary restored
+/// once, before the first record.
 ///
 /// When the repair cannot run — the separate read/write handle cannot be
 /// opened — the diagnostic goes to the reporter and the write-only sink is
@@ -2448,11 +2484,11 @@ fn stderr_reporter() -> RepairReporter {
 /// marked dirty and the next record fails closed as well.
 fn trail_repairer(
     path: &Path,
-    regular: bool,
+    repairable: bool,
     report: RepairReporter,
     inspect: bool,
 ) -> Option<AppendRepairer> {
-    if !regular {
+    if !repairable {
         return None;
     }
     let mut repairer = AppendRepairer::new(path.to_path_buf(), report);
@@ -2583,8 +2619,8 @@ fn open_session_event_sink_with(
     })?;
     let event_log = open_event_sink_excluding(path, event_log, report.clone());
     let session_write_error = Rc::new(RefCell::new(None));
-    let regular = file.metadata().map(|meta| meta.is_file()).unwrap_or(false);
-    let session: Box<dyn EventSink> = match trail_repairer(path, regular, report, !create_new) {
+    let repairable = is_repairable(&file);
+    let session: Box<dyn EventSink> = match trail_repairer(path, repairable, report, !create_new) {
         Some(repairer) => Box::new(WriterSink::with_repairer(file, repairer)),
         None => Box::new(WriterSink::new(file)),
     };

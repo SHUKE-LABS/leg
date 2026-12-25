@@ -2595,6 +2595,68 @@ fn exchange_event_log_write_failure_warns_without_changing_the_reply() {
     std::fs::remove_dir_all(&cwd).ok();
 }
 
+/// Runs `ask` with the event log on `device`, which `redirect` points at a file
+/// that already ends in an unterminated line, and checks that leg only appends.
+#[cfg(unix)]
+fn assert_redirected_stream_keeps_its_bytes(
+    device: &str,
+    tag: &str,
+    redirect: fn(&mut Command, std::fs::File),
+) {
+    const EXISTING: &[u8] = b"build step 1 ok\nrunning leg... ";
+    let (base_url, _) = spawn_sequence_server(&ONE_TEXT_REPLY);
+    let cwd = fixture_dir(tag);
+    let redirected = cwd.join("redirected.log");
+    std::fs::write(&redirected, EXISTING).expect("write the existing log");
+    let append = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&redirected)
+        .expect("open the redirect target for appending");
+
+    let mut cmd = leg(&cwd, &base_url);
+    cmd.env("LEG_EVENT_LOG", device)
+        .args(["ask", "hi"])
+        .stdin(Stdio::null());
+    redirect(&mut cmd, append);
+    let output = cmd.output().expect("run leg");
+
+    let written = std::fs::read(&redirected).expect("read the redirected log");
+    let shown = String::from_utf8_lossy(&written);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "leg ask failed: {stderr}\n{shown}");
+    let appended = written
+        .strip_prefix(EXISTING)
+        .unwrap_or_else(|| panic!("text leg did not write was lost:\n{shown}"));
+    let appended = String::from_utf8_lossy(appended);
+    for event in ["request", "response_ok"] {
+        assert!(
+            appended.contains(&format!("\"event\":\"{event}\"")),
+            "the {event} event must be appended:\n{shown}"
+        );
+    }
+    for text in [&stderr, &shown] {
+        assert!(!text.contains("repair"), "unexpected repair: {text}");
+    }
+
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_event_log_on_a_redirected_stderr_keeps_the_existing_bytes() {
+    assert_redirected_stream_keeps_its_bytes("/dev/stderr", "log-on-stderr", |cmd, file| {
+        cmd.stderr(file);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_event_log_on_a_redirected_stdout_keeps_the_existing_bytes() {
+    assert_redirected_stream_keeps_its_bytes("/dev/stdout", "log-on-stdout", |cmd, file| {
+        cmd.stdout(file);
+    });
+}
+
 #[cfg(unix)]
 fn assert_exchange_interrupt(signal: libc::c_int, exit_code: i32, signal_name: &str, tag: &str) {
     let (base_url, requests) = spawn_sequence_server(&SLEEP_TOOL_ROUNDS);
