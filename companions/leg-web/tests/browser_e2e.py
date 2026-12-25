@@ -602,6 +602,54 @@ async def assert_transcript_body_width(page) -> None:
     assert layout["jumpZIndex"] > layout["afterZIndex"], layout
 
 
+async def assert_new_content_notice_fits(page) -> None:
+    """The visible notice stays whole inside a narrow transcript."""
+    viewport = page.viewport_size
+    for width in (320, 384):
+        await page.set_viewport_size({"width": width, "height": viewport["height"]})
+        layout = await page.evaluate(
+            """() => {
+              const transcript = document.querySelector('#transcript');
+              const notice = document.querySelector('#new-content');
+              const outer = transcript.getBoundingClientRect();
+              const inner = notice.getBoundingClientRect();
+              return {
+                visible: !notice.hidden && inner.height > 0,
+                inside: inner.left >= outer.left && inner.right <= outer.right &&
+                  inner.top >= outer.top && inner.bottom <= outer.bottom,
+                textFits: notice.scrollWidth <= notice.clientWidth &&
+                  notice.scrollHeight <= notice.clientHeight,
+                noSidewaysScroll: transcript.scrollWidth <= transcript.clientWidth,
+              };
+            }"""
+        )
+        assert all(layout.values()), (width, layout)
+    await page.set_viewport_size(viewport)
+
+
+async def assert_hiding_notice_keeps_position(button) -> None:
+    """Reaching the end hides the notice. A button that moves then, between
+    press and release, gets no click."""
+    before, after = await button.evaluate(
+        """async element => {
+          const transcript = document.querySelector('#transcript');
+          const read = () => ({
+            noticeHidden: document.querySelector('#new-content').hidden,
+            top: element.getBoundingClientRect().top,
+            scrollHeight: transcript.scrollHeight,
+          });
+          transcript.scrollTop = transcript.scrollHeight;
+          const before = read();
+          await new Promise(requestAnimationFrame);
+          await new Promise(requestAnimationFrame);
+          return [before, read()];
+        }"""
+    )
+    assert not before["noticeHidden"] and after["noticeHidden"], (before, after)
+    assert abs(after["top"] - before["top"]) <= 1, (before, after)
+    assert abs(after["scrollHeight"] - before["scrollHeight"]) <= 1, (before, after)
+
+
 async def run(
     web_bin: Path, leg_bin: Path, supervisor_bin: Path, browser_name: str
 ) -> None:
@@ -707,6 +755,16 @@ async def run(
                     else:
                         await route.continue_()
 
+                # The page reconnects 400 ms after this snapshot. Holding it keeps
+                # the reconnecting layout on screen until every size is checked.
+                layout_checked = asyncio.Event()
+
+                async def hold_reconnect_snapshot(route):
+                    if hasattr(break_first_event_stream, "broken"):
+                        await layout_checked.wait()
+                    await route.continue_()
+
+                await page.route("**/snapshot", hold_reconnect_snapshot)
                 await page.route("**/events?after=**", break_first_event_stream)
                 await page.get_by_role("button", name="Start conversation").click()
                 await page.wait_for_function(
@@ -718,6 +776,7 @@ async def run(
                     await assert_conversation_layout(
                         page, width, height, reconnecting=True
                     )
+                layout_checked.set()
                 await page.set_viewport_size({"width": 1280, "height": 800})
                 await page.wait_for_function(
                     "() => document.querySelector('#connection-state')?.textContent === ''",
@@ -2034,6 +2093,11 @@ async def run_startup_failure(
                 # Retry turn resends a recorded prompt and leaves the draft alone.
                 broken.unlink()
                 await prompt_box.fill("TRIAL-REOPEN-FAILURE: retry this recorded prompt")
+                # Reading earlier turns makes the new-content notice appear. A short
+                # window makes sure that the transcript scrolls.
+                viewport = page.viewport_size
+                await page.set_viewport_size({"width": viewport["width"], "height": 450})
+                await page.locator("#transcript").evaluate("element => { element.scrollTop = 0; }")
                 await send_with_keyboard(page)
                 failed = await completed(7)
                 assert failed["last_submission"]["status"] == "failed", failed
@@ -2041,6 +2105,10 @@ async def run_startup_failure(
                 separate_draft = "a separate draft"
                 await prompt_box.fill(separate_draft)
                 retry_action = page.locator("#messages .retry-turn-button").last
+                await page.locator("#new-content").wait_for(state="visible")
+                await assert_new_content_notice_fits(page)
+                await assert_hiding_notice_keeps_position(retry_action)
+                await page.set_viewport_size(viewport)
                 broken.touch()
                 await retry_action.click()
                 await expect_startup_failure(separate_draft, "Your separate composer draft is preserved.")
