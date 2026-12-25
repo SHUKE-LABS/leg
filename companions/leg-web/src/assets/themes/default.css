@@ -1265,13 +1265,16 @@ textarea:focus-visible,
   z-index: 1;
   display: block;
   width: max-content;
+  height: 2.5rem;
   min-height: 2.5rem;
-  margin: 0.35rem auto;
+  /* Cancels the height, so hiding the notice never moves the transcript. */
+  margin: -2.5rem auto 0;
   border-color: #255b49;
   color: #174b39;
   background: #fff;
   box-shadow: 0 0.2rem 0.6rem rgb(0 0 0 / 12%);
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .composer {
