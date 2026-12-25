@@ -155,8 +155,14 @@ impl fmt::Display for Colored {
 #[cfg(test)]
 mod tests {
     use crate::style::{Color, Colored};
+    use std::sync::Mutex;
+
+    static ANSI_COLOR_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn check_format_color(colored: Colored, expected: &str) {
+        let _guard = ANSI_COLOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Colored::set_ansi_color_disabled(true);
         assert_eq!(colored.to_string(), "");
         Colored::set_ansi_color_disabled(false);
@@ -206,11 +212,17 @@ mod tests {
 
     #[test]
     fn test_parse_ansi_bg() {
-        test_parse_ansi(Colored::ForegroundColor)
+        test_parse_ansi(Colored::BackgroundColor)
     }
 
     /// Used for test_parse_ansi_fg and test_parse_ansi_bg
     fn test_parse_ansi(bg_or_fg: impl Fn(Color) -> Colored) {
+        let _guard = ANSI_COLOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Reset a failed formatter or a NO_COLOR initialization from test_no_color.
+        Colored::set_ansi_color_disabled(false);
+
         /// Formats a re-parses `color` to check the result.
         macro_rules! test {
             ($color:expr) => {
