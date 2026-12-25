@@ -86,6 +86,13 @@ struct HostLaunchOptions {
     /// The `-c` argument is injected after the app launch arguments have been
     /// parsed because XCTest drops a bare `-c` from that boundary.
     var programScript: String?
+#if DEBUG
+    /// Whether DEBUG drives frequent host resizes while the guest runs.
+    ///
+    /// The simulator regression uses this to make the tty/pids lock ordering
+    /// race reproducible without making a user rotate the device.
+    var resizeRace = false
+#endif
     /// Whether the run reports the runtime files as missing.
     var runtimeFilesMissing = false
     /// Whether the run reports the runtime files as corrupt.
@@ -192,6 +199,8 @@ struct HostLaunchOptions {
                     }
                     consumed = 2
                 }
+            case "-leghost-resize-race":
+                options.resizeRace = true
             case "-leghost-no-provider":
                 options.hasNoProvider = true
             case "-leghost-provider-reset":
@@ -574,6 +583,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// stopped does not read the ring of the runtime while the next session
     /// runs.
     private var outputFinished: DispatchSemaphore?
+#if DEBUG
+    /// The bounded DEBUG-only host resize loop used by the tty lock regression.
+    private var resizeRaceTask: Task<Void, Never>?
+#endif
     private var terminalReady = false
     /// The output the guest produced before the terminal was ready. It is
     /// written to the terminal as soon as it loads, so the first screen of
@@ -977,6 +990,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// session that comes next, so the session is not released then and no
     /// other session starts.
     func teardownGuest() async throws {
+#if DEBUG
+        await stopResizeRace()
+#endif
         guest_runtime_set_output_notify(nil, nil)
         guest_runtime_set_exit_notify(nil, nil)
         exitContext = nil
@@ -1036,6 +1052,32 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guest_runtime_clear_output()
         guest_runtime_shutdown()
     }
+
+#if DEBUG
+    /// Starts the DEBUG-only resize loop away from the main actor.
+    private func startResizeRaceIfRequested() {
+        guard options.resizeRace, resizeRaceTask == nil else { return }
+        let deadline = Date().addingTimeInterval(45)
+        resizeRaceTask = Task.detached(priority: .userInitiated) {
+            var index = 0
+            while !Task.isCancelled && Date() < deadline {
+                let columns: Int32 = index.isMultiple(of: 2) ? 80 : 81
+                let rows: Int32 = index.isMultiple(of: 2) ? 24 : 25
+                _ = guest_runtime_resize(columns, rows)
+                index += 1
+                try? await Task.sleep(nanoseconds: 100_000)
+            }
+        }
+    }
+
+    /// Stops the resize loop before the runtime releases its tty.
+    private func stopResizeRace() async {
+        guard let task = resizeRaceTask else { return }
+        resizeRaceTask = nil
+        task.cancel()
+        await task.value
+    }
+#endif
 
     /// Stops the thread of the output and waits for it to leave its loop.
     ///
@@ -1937,6 +1979,13 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     /// Sends text to the guest, the way the software keyboard does.
     func sendInput(_ text: String) {
+#if DEBUG
+        // Start when the barrier input is submitted, so the loop overlaps the
+        // shell's child-reaping loop instead of running while it is in read().
+        if text.contains("\n") || text.contains("\r") {
+            startResizeRaceIfRequested()
+        }
+#endif
         var normalized = text.replacingOccurrences(of: "\n", with: "\r")
         if normalized.isEmpty { return }
         let bytes = Array(normalized.utf8)

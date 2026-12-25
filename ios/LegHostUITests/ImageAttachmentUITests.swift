@@ -156,11 +156,13 @@ final class ImageAttachmentUITests: XCTestCase {
     /// Waits for the guest terminal to show the words of `text` in order.
     private func waitForScreen(_ text: String, timeout: TimeInterval = 120) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        var screen = ""
         while Date() < deadline {
-            if GuestScreen.shows(text, in: GuestScreen.text(app)) { return true }
+            screen = GuestScreen.text(app)
+            if GuestScreen.shows(text, in: screen) { return true }
             usleep(3_000_000)
         }
-        report("no screen text \"\(text)\"")
+        report("no screen text \"\(text)\"; the terminal last showed:\n\(screen)\n")
         return false
     }
 
