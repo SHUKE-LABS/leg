@@ -734,7 +734,7 @@ release_npm_commands() {
     printf '%s\n' leg leg-tui leg-web
 }
 
-release_npm_package_available() {
+release_npm_registry_http_status() {
     local package_name="${1:-}" version="${2:-}"
     local registry_url="${3:-https://registry.npmjs.org}" request_timeout="${RELEASE_NPM_REQUEST_TIMEOUT_SECONDS:-10}"
     local status=""
@@ -755,15 +755,72 @@ release_npm_package_available() {
 
     status="$(curl --connect-timeout "${request_timeout}" --max-time "${request_timeout}" \
         --location --silent --show-error --output /dev/null --write-out '%{http_code}' \
-        "${registry_url%/}/${package_name}/${version}")" || status='000'
+        "${registry_url%/}/${package_name}/${version}")" || {
+        printf "release: npm registry lookup for '%s@%s' failed\n" \
+            "${package_name}" "${version}" >&2
+        return 3
+    }
+    printf '%s\n' "${status}"
+}
+
+# Keep this helper's return contract stable for the publish path: a network
+# error is indistinguishable from an unavailable version here, so the existing
+# retry/wait behavior remains unchanged. Promotion uses the strict companion
+# below and must not turn a registry outage into a downgrade.
+release_npm_package_available() {
+    local package_name="${1:-}" version="${2:-}"
+    local registry_url="${3:-https://registry.npmjs.org}" status="" lookup_status=0
+
+    status="$(release_npm_registry_http_status "${package_name}" "${version}" "${registry_url}")" \
+        || lookup_status="$?"
+    if (( lookup_status == 3 )); then
+        status='000'
+    elif (( lookup_status != 0 )); then
+        return "${lookup_status}"
+    fi
     [[ "${status}" == '200' ]]
+}
+
+release_npm_package_available_strict() {
+    local package_name="${1:-}" version="${2:-}"
+    local registry_url="${3:-https://registry.npmjs.org}" status="" lookup_status=0
+
+    status="$(release_npm_registry_http_status "${package_name}" "${version}" "${registry_url}")" \
+        || lookup_status="$?"
+    if (( lookup_status != 0 )); then
+        printf "release: strict npm registry lookup for '%s@%s' failed\n" \
+            "${package_name}" "${version}" >&2
+        return 2
+    fi
+    case "${status}" in
+        200)
+            return 0
+            ;;
+        404)
+            return 1
+            ;;
+        *)
+            printf "release: strict npm registry lookup for '%s@%s' returned HTTP %s\n" \
+                "${package_name}" "${version}" "${status}" >&2
+            return 2
+            ;;
+    esac
 }
 
 # Return 0 when a package version is already served, 1 after a successful
 # publish, and 2 or 3 for a publish or registry-helper failure respectively.
 release_npm_publish_one() {
     local package_name="${1:-}" version="${2:-}" tarball_path="${3:-}"
-    local registry_url="${4:-https://registry.npmjs.org}" status=0
+    local registry_url="${4:-https://registry.npmjs.org}" dist_tag="${5:-}" status=0
+    local -a publish_args=(npm publish --access public --ignore-scripts)
+
+    if [[ -n "${dist_tag}" ]]; then
+        [[ "${dist_tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+            printf "release: invalid npm dist-tag '%s'\n" "${dist_tag}" >&2
+            return 2
+        }
+        publish_args+=(--tag "${dist_tag}")
+    fi
 
     status=0
     release_npm_package_available "${package_name}" "${version}" "${registry_url}" || status="$?"
@@ -774,7 +831,7 @@ release_npm_publish_one() {
             return 0
             ;;
         1)
-            npm publish --access public --ignore-scripts "${tarball_path}" && return 1
+            "${publish_args[@]}" "${tarball_path}" && return 1
             return 2
             ;;
         *)
@@ -831,6 +888,7 @@ release_npm_publish_tarballs() {
     local version="${1:-}" tarball_dir="${2:-}"
     local registry_url="${3:-https://registry.npmjs.org}"
     local wait_limit_seconds="${4:-1800}" poll_interval_seconds="${5:-10}"
+    local dist_tag="${6:-}"
     local package_key tarball package_name tarball_path status=0 index package_count
     local -a platform_packages=() platform_tarballs=() published=() skipped=()
 
@@ -855,7 +913,7 @@ release_npm_publish_tarballs() {
         }
         status=0
         release_npm_publish_one "${package_name}" "${version}" "${tarball_path}" \
-            "${registry_url}" || status="$?"
+            "${registry_url}" "${dist_tag}" || status="$?"
         case "${status}" in
             0)
                 skipped+=("${tarball}")
@@ -886,7 +944,7 @@ release_npm_publish_tarballs() {
     package_count=$(( ${#platform_tarballs[@]} + 1 ))
     status=0
     release_npm_publish_one "${package_name}" "${version}" "${tarball_path}" \
-        "${registry_url}" || status="$?"
+        "${registry_url}" "${dist_tag}" || status="$?"
     case "${status}" in
         0)
             ;;
@@ -900,6 +958,229 @@ release_npm_publish_tarballs() {
             return 1
             ;;
     esac
+}
+
+release_github_published_release_tags_desc() {
+    local repository="${1:-}" tag=""
+
+    [[ -n "${repository}" ]] || {
+        printf 'release: GitHub release listing requires a repository\n' >&2
+        return 2
+    }
+    gh api --paginate "repos/${repository}/releases?per_page=100" \
+        --jq '.[] | select(.draft == false) | .tag_name' |
+        while IFS= read -r tag; do
+            release_is_valid_tag "${tag}" || continue
+            printf '%s\n' "${tag}"
+        done | sort -V -r
+}
+
+release_github_latest_release_tag() {
+    local repository="${1:-}" response_path="" error_path="" tag=""
+    local gh_status=0 http_status=""
+
+    [[ -n "${repository}" ]] || {
+        printf 'release: GitHub latest release lookup requires a repository\n' >&2
+        return 2
+    }
+    response_path="$(mktemp)" || return 2
+    error_path="$(mktemp)" || {
+        rm -f -- "${response_path}"
+        return 2
+    }
+    gh api --include "repos/${repository}/releases/latest" \
+        >"${response_path}" 2>"${error_path}" || gh_status="$?"
+    http_status="$(awk '$1 ~ /^HTTP\// { print $2; exit }' "${response_path}")"
+
+    case "${http_status}" in
+        200)
+            tag="$(awk 'BEGIN { body = 0 } body { print; next } /^\r?$/ { body = 1 }' "${response_path}" \
+                | node -e 'const fs = require("node:fs"); const body = fs.readFileSync(0, "utf8"); try { const tag = JSON.parse(body).tag_name; if (tag) process.stdout.write(tag); } catch (_) {}')" || {
+                    rm -f -- "${response_path}" "${error_path}"
+                    return 2
+                }
+            rm -f -- "${response_path}" "${error_path}"
+            release_validate_tag "${tag}" || return 2
+            printf '%s\n' "${tag}"
+            return 0
+            ;;
+        404)
+            rm -f -- "${response_path}" "${error_path}"
+            return 1
+            ;;
+    esac
+
+    cat "${error_path}" >&2
+    rm -f -- "${response_path}" "${error_path}"
+    if [[ -n "${http_status}" ]]; then
+        printf "release: GitHub latest release lookup returned HTTP %s\n" \
+            "${http_status}" >&2
+    elif (( gh_status != 0 )); then
+        printf 'release: GitHub latest release lookup failed\n' >&2
+    else
+        printf 'release: GitHub latest release lookup returned no HTTP status\n' >&2
+    fi
+    return 2
+}
+
+release_npm_latest_version() {
+    local registry_url="${1:-https://registry.npmjs.org}" version=""
+
+    version="$(npm view @shukelabs/leg dist-tags.latest --registry "${registry_url}" --silent 2>/dev/null)" || {
+        printf 'release: cannot read the npm latest dist-tag\n' >&2
+        return 2
+    }
+    version="$(tr -d '[:space:]' <<< "${version}")"
+    release_validate_version "${version}" || return 2
+    printf '%s\n' "${version}"
+}
+
+release_validate_npm_dist_tag_version() {
+    local npm_version="${1:-}" major="" minor="" patch=""
+
+    [[ "${npm_version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || {
+        printf "release: npm %s is too old for trusted dist-tag promotion; use npm >= 11.21.0 or >= 12.2.0\n" \
+            "${npm_version}" >&2
+        return 1
+    }
+    major="${BASH_REMATCH[1]}"
+    minor="${BASH_REMATCH[2]}"
+    patch="${BASH_REMATCH[3]}"
+    if (( major > 12 || (major == 12 && minor >= 2) || (major == 11 && minor >= 21) )); then
+        return 0
+    fi
+    printf "release: npm %s is too old for trusted dist-tag promotion; use npm >= 11.21.0 or >= 12.2.0\n" \
+        "${npm_version}" >&2
+    return 1
+}
+
+release_npm_package_set_available_strict() {
+    local version="${1:-}" registry_url="${2:-https://registry.npmjs.org}"
+    local package_name="" package_key="" status=0
+
+    release_validate_version "${version}" || return 2
+    while read -r package_name; do
+        status=0
+        release_npm_package_available_strict "${package_name}" "${version}" "${registry_url}" || status="$?"
+        case "${status}" in
+            0) ;;
+            1) return 1 ;;
+            *) return 2 ;;
+        esac
+    done < <(
+        printf '@shukelabs/leg\n'
+        while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
+            printf '@shukelabs/leg-%s\n' "${package_key}"
+        done < <(release_npm_platform_rows)
+    )
+}
+
+release_select_promotion_version() {
+    local repository="${1:-}" requested_version="${2:-}" registry_url="${3:-https://registry.npmjs.org}"
+    local version="" current_tag="" tag="" tags="" status=0 latest_status=0 selected_complete=0
+
+    if [[ -n "${requested_version}" ]]; then
+        version="${requested_version#v}"
+        release_validate_version "${version}" || return 1
+        tags="$(release_github_published_release_tags_desc "${repository}")" || return 2
+        if ! grep -Fxq "v${version}" <<< "${tags}"; then
+            printf "release: published GitHub Release 'v%s' was not found\n" "${version}" >&2
+            return 1
+        fi
+    else
+        current_tag=""
+        current_tag="$(release_github_latest_release_tag "${repository}")" || latest_status="$?"
+        case "${latest_status}" in
+            0)
+                ;;
+            1)
+                ;;
+            *)
+                return 2
+                ;;
+        esac
+
+        tags="$(release_github_published_release_tags_desc "${repository}")" || return 2
+        if [[ -n "${current_tag}" ]] && ! grep -Fxq "${current_tag}" <<< "${tags}"; then
+            printf "release: GitHub Latest '%s' is missing from the release list\n" \
+                "${current_tag}" >&2
+            return 2
+        fi
+        while IFS= read -r tag; do
+            [[ -n "${tag}" ]] || continue
+            if [[ -n "${current_tag}" && "${tag}" == "${current_tag}" ]]; then
+                version="${tag#v}"
+                break
+            fi
+            status=0
+            release_npm_package_set_available_strict "${tag#v}" "${registry_url}" || status="$?"
+            case "${status}" in
+                0)
+                    version="${tag#v}"
+                    selected_complete=1
+                    break
+                    ;;
+                1)
+                    ;;
+                *)
+                    printf "release: cannot determine whether release '%s' is complete\n" "${tag}" >&2
+                    return 2
+                    ;;
+            esac
+        done <<< "${tags}"
+        [[ -n "${version}" ]] || {
+            printf 'release: no complete release is available for promotion\n' >&2
+            return 1
+        }
+    fi
+
+    if (( selected_complete == 0 )); then
+        status=0
+        release_npm_package_set_available_strict "${version}" "${registry_url}" || status="$?"
+        case "${status}" in
+            0) ;;
+            1)
+                printf "release: GitHub Release 'v%s' is not complete on npm\n" "${version}" >&2
+                return 1
+                ;;
+            *)
+                printf "release: cannot determine whether release 'v%s' is complete\n" "${version}" >&2
+                return 2
+                ;;
+        esac
+    fi
+    printf '%s\n' "${version}"
+}
+
+release_promote_release() {
+    local repository="${1:-}" requested_version="${2:-}" registry_url="${3:-https://registry.npmjs.org}"
+    local version="" tag="" npm_latest="" github_latest="" status=0
+
+    version="$(release_select_promotion_version "${repository}" "${requested_version}" "${registry_url}")" || return "$?"
+    tag="v${version}"
+    npm_latest="$(release_npm_latest_version "${registry_url}")" || return 2
+    github_latest=""
+    github_latest="$(release_github_latest_release_tag "${repository}")" || status="$?"
+    case "${status}" in
+        0)
+            ;;
+        1)
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+
+    if [[ "${npm_latest}" == "${version}" ]]; then
+        printf "npm latest is already %s; skipping dist-tag update\n" "${version}"
+    else
+        npm dist-tag add "@shukelabs/leg@${version}" latest --registry "${registry_url}" || return 2
+    fi
+    if [[ "${github_latest}" == "${tag}" ]]; then
+        printf "GitHub Latest is already %s; skipping release update\n" "${tag}"
+    else
+        gh release edit "${tag}" --repo "${repository}" --prerelease=false --latest || return 2
+    fi
 }
 
 release_npm_binary_names() {
@@ -2110,8 +2391,11 @@ usage:
   scripts/release.sh verify-npm-packages <version> <package-dir>
   scripts/release.sh verify-npm-tarballs <tarball-dir>
   scripts/release.sh npm-checksums <tarball-dir> <checksum-path>
-  scripts/release.sh publish-npm-packages <version> <tarball-dir> [registry-url] [wait-seconds] [poll-seconds]
+  scripts/release.sh publish-npm-packages <version> <tarball-dir> [registry-url] [wait-seconds] [poll-seconds] [dist-tag]
   scripts/release.sh prepare-github-release <repository> <tag>
+  scripts/release.sh validate-npm-dist-tag-version <npm-version>
+  scripts/release.sh select-promotion-version <repository> [version] [registry-url]
+  scripts/release.sh promote-release <repository> [version] [registry-url]
   scripts/release.sh ish-bundle <version> <binaries-dir> <archive-path>
   scripts/release.sh verify-ish-bundle <bundle-dir> [version]
   scripts/release.sh verify-ish-archive <archive-path> [version]
@@ -2172,10 +2456,19 @@ release_main() {
             release_npm_write_checksums "${1:-}" "${2:-}"
             ;;
         publish-npm-packages)
-            release_npm_publish_tarballs "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"
+            release_npm_publish_tarballs "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}"
             ;;
         prepare-github-release)
             release_github_prepare_release "${1:-}" "${2:-}"
+            ;;
+        validate-npm-dist-tag-version)
+            release_validate_npm_dist_tag_version "${1:-}"
+            ;;
+        select-promotion-version)
+            release_select_promotion_version "${1:-}" "${2:-}" "${3:-}"
+            ;;
+        promote-release)
+            release_promote_release "${1:-}" "${2:-}" "${3:-}"
             ;;
         ish-bundle)
             release_ish_bundle "${1:-}" "${2:-}" "${3:-}"
