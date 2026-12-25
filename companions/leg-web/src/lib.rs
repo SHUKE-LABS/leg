@@ -6540,12 +6540,15 @@ fn main() {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted_b}");
         assert!(start.elapsed() < Duration::from_secs(1));
-        wait_for_receipt(&host, &router, &base_id, 2).await;
+        let bound_snapshot = wait_for_receipt(&host, &router, &base_id, 2).await;
+        let bound_receipt = &bound_snapshot["last_submission"];
         let log = fs::read_to_string(&log_path).unwrap();
         assert_eq!(
             log.lines().filter(|line| line.ends_with("|B-ONCE")).count(),
             1,
-            "bound session B must execute one exchange: {log}"
+            "bound session B must execute one exchange: status={} outcome={}\n{log}",
+            bound_receipt["status"],
+            bound_receipt["outcome"]
         );
 
         fs::write(&release_files[0], "release").unwrap();
