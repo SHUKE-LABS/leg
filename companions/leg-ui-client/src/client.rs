@@ -106,7 +106,8 @@ pub enum StartError {
     SupervisorUnavailable { path: PathBuf, message: String },
     #[error("session is busy: another companion turn owns it")]
     Busy,
-    #[error("could not start the companion supervisor: {0}")]
+    /// The message names its own cause; it often carries leg's `error:` line.
+    #[error("{0}")]
     Supervisor(String),
     #[error("turn content contains an inline image payload; use a managed attachment ref")]
     InvalidContent,
@@ -348,11 +349,13 @@ impl Client {
                     .unwrap_or("supervisor setup failed");
                 drop(child_stdin);
                 let _ = child.wait();
-                let stderr = join_stderr(stderr_thread);
-                return Err(StartError::Supervisor(format!(
-                    "{message}; {}",
-                    bounded_text(&stderr)
-                )));
+                let stderr = redacted_text(&join_stderr(stderr_thread));
+                let message = if stderr.is_empty() {
+                    message.to_string()
+                } else {
+                    format!("{message}; {stderr}")
+                };
+                return Err(StartError::Supervisor(bounded_text(&message)));
             }
             _ => {
                 disconnect_supervisor_for_cleanup(child_stdin, child, stderr_thread);
@@ -674,19 +677,61 @@ fn disconnect_supervisor_for_cleanup(
     });
 }
 
+/// Builds the message for a leg process that exited before a turn started.
+/// Leg's `error:` line comes first because narrow displays show only the start.
 pub(crate) fn supervisor_startup_failure_message(
     status: &Option<std::process::ExitStatus>,
     stderr: &[u8],
 ) -> String {
-    format!(
-        "supervisor exited before startup ({status:?}); {}",
-        bounded_text(stderr)
+    let status = format!("supervisor exited before startup ({status:?})");
+    let (error, rest) = split_error_line(&redacted_text(stderr));
+    let parts = [error, status, rest];
+    bounded_text(&join_nonempty(&parts, "; "))
+}
+
+/// Moves the first `error:` line ahead of any earlier warnings.
+fn error_first_text(stderr: &[u8]) -> String {
+    let (error, rest) = split_error_line(&redacted_text(stderr));
+    bounded_text(&join_nonempty(&[error, rest], "; "))
+}
+
+fn split_error_line(text: &str) -> (String, String) {
+    let mut error = None;
+    let mut rest = Vec::new();
+    for line in text.lines() {
+        if error.is_none() && line.trim_start().starts_with("error:") {
+            error = Some(line.trim().to_string());
+        } else {
+            rest.push(line);
+        }
+    }
+    (
+        error.unwrap_or_default(),
+        rest.join("\n").trim().to_string(),
     )
 }
 
-fn bounded_text(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes).trim().to_string();
-    let mut chars = text.chars();
+fn join_nonempty(parts: &[String], separator: &str) -> String {
+    parts
+        .iter()
+        .filter(|part| !part.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// Redacts before any truncation, so a cut can never expose part of a secret.
+fn redacted_text(bytes: &[u8]) -> String {
+    redact_credentials(String::from_utf8_lossy(bytes).trim().to_string())
+}
+
+/// Bounds and redacts a startup failure for display or a durable receipt.
+pub fn startup_failure_text(message: &str) -> String {
+    bounded_text(&redacted_text(message.as_bytes()))
+}
+
+fn bounded_text(text: &str) -> String {
+    let mut chars = text.trim().chars();
     let result: String = chars.by_ref().take(600).collect();
     if chars.next().is_some() {
         format!("{result}…")
@@ -792,7 +837,7 @@ fn watch_supervisor(
         forced,
         terminal_capped,
         stop_requested.load(Ordering::Acquire),
-        &bounded_text(&stderr),
+        &error_first_text(&stderr),
     );
     let _ = message_tx.send(WorkerMessage::Finished(outcome));
 }
@@ -831,7 +876,9 @@ fn classify_outcome(
                 message: if stderr.is_empty() {
                     format!("leg exited with status {code:?} without a terminal turn_end record")
                 } else {
-                    format!("leg exited without a terminal turn_end record: {stderr}")
+                    bounded_text(&format!(
+                        "leg exited without a terminal turn_end record: {stderr}"
+                    ))
                 },
                 forced: false,
             },
@@ -1094,6 +1141,94 @@ mod tests {
         assert_eq!(source["byte_len"], 13);
         assert!(source.get("id").is_none());
         assert!(source.get("sha256").is_none());
+    }
+
+    #[test]
+    fn startup_failure_shows_the_error_before_warnings() {
+        let stderr = b"warning: no model configured\nerror: set the window\n  detail\n";
+        let message = supervisor_startup_failure_message(&None, stderr);
+
+        assert_eq!(
+            message,
+            "error: set the window; supervisor exited before startup (None); \
+             warning: no model configured\n  detail"
+        );
+        assert_eq!(
+            error_first_text(stderr),
+            "error: set the window; warning: no model configured\n  detail"
+        );
+        assert_eq!(error_first_text(b"plain failure\n"), "plain failure");
+    }
+
+    #[test]
+    fn startup_failure_stays_bounded_and_keeps_the_error() {
+        let stderr = format!("warning: {}\nerror: the cause\n", "w".repeat(700));
+        let message = supervisor_startup_failure_message(&None, stderr.as_bytes());
+
+        assert!(message.starts_with("error: the cause; "), "{message}");
+        assert_eq!(message.chars().count(), 601);
+        assert!(message.ends_with('…'));
+    }
+
+    #[test]
+    fn exit_without_a_terminal_record_bounds_the_whole_message() {
+        let stderr = format!("error: the cause\n{}", "w".repeat(700));
+        let outcome = classify_outcome(
+            None,
+            None,
+            Some(1),
+            false,
+            false,
+            false,
+            &error_first_text(stderr.as_bytes()),
+        );
+        let TurnOutcome::Incomplete { message, .. } = outcome else {
+            panic!("expected an incomplete outcome, got {outcome:?}");
+        };
+
+        assert!(
+            message
+                .starts_with("leg exited without a terminal turn_end record: error: the cause; "),
+            "{message}"
+        );
+        assert_eq!(message.chars().count(), 601);
+        assert!(message.ends_with('…'));
+    }
+
+    #[test]
+    fn startup_failure_redacts_credentials_before_it_is_bounded() {
+        const KEY: &str = "LEG_STARTUP_TEST_API_KEY";
+        const SECRET: &str = "startup-test-key-value";
+        let Ok(secret) = std::env::var(KEY) else {
+            // A child process holds the variable, so parallel tests never see it.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "client::tests::startup_failure_redacts_credentials_before_it_is_bounded",
+                ])
+                .env(KEY, SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        };
+        let stderr = format!("warning: first\nerror: rejected {secret}\n");
+        let message = supervisor_startup_failure_message(&None, stderr.as_bytes());
+        assert!(
+            message.starts_with("error: rejected [REDACTED]; "),
+            "{message}"
+        );
+        assert!(!message.contains(&secret));
+
+        // The limit falls inside the key.
+        let long = format!("{}{secret}", "x".repeat(595));
+        let message = startup_failure_text(&long);
+        assert!(!message.contains("start"), "{message}");
+        assert!(message.contains("[REDA"), "{message}");
     }
 
     #[test]

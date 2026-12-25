@@ -5,6 +5,7 @@ export function startController(view) {
   const workspaceKey = "leg-web-last-workspace";
   const draftPrefix = "leg-web-draft:";
   const pendingPrefix = "leg-web-pending:";
+  const submittedPrefix = "leg-web-submitted:";
   const attachmentPrefix = "leg-web-attachments:";
   const MAX_BASE64_IMAGE_BYTES = 10_000_000;
   const MAX_RAW_IMAGE_BYTES = Math.floor(MAX_BASE64_IMAGE_BYTES / 4 * 3);
@@ -68,6 +69,9 @@ export function startController(view) {
     loadingSession: false,
     transcriptItems: [],
     preserveDraftRetry: null,
+    // The last send this tab had accepted, kept until its outcome is known.
+    submitted: null,
+    settledStartupTurnId: null,
   };
 
   class HostError extends Error {
@@ -240,6 +244,76 @@ export function startController(view) {
     } else {
       window.sessionStorage.removeItem(storageKey(pendingPrefix, state.sessionId));
     }
+  }
+
+  function recordSubmission(pending) {
+    const names = new Map(state.attachments.map(({ id, name }) => [id, name]));
+    state.submitted = {
+      request_id: pending.request_id,
+      prompt: pending.prompt,
+      preserveDraft: Boolean(pending.preserveDraft),
+      attachments: (pending.content || []).map(attachmentFromContent).filter(Boolean)
+        .map((attachment) => ({ ...attachment, name: names.get(attachment.id) || attachment.name })),
+    };
+    saveSubmitted();
+  }
+
+  function saveSubmitted() {
+    if (!state.sessionId) return;
+    const key = storageKey(submittedPrefix, state.sessionId);
+    try {
+      if (state.submitted) window.sessionStorage.setItem(key, JSON.stringify(state.submitted));
+      else window.sessionStorage.removeItem(key);
+    } catch {
+      // Without storage, only a reload before the outcome loses the prompt.
+    }
+  }
+
+  function readSubmitted(sessionId) {
+    try {
+      const value = JSON.parse(window.sessionStorage.getItem(storageKey(submittedPrefix, sessionId)));
+      return Number.isSafeInteger(value?.request_id) && typeof value.prompt === "string" &&
+        Array.isArray(value.attachments) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function submittedFor(receipt) {
+    return receipt && state.submitted?.request_id === receipt.request_id ? state.submitted : null;
+  }
+
+  function isStartupFailure(receipt) {
+    return receipt?.outcome?.reason === "startup_failed";
+  }
+
+  // The outcome event can precede the snapshot this tab reads, so every
+  // snapshot settles a startup failure, once per turn.
+  function settleStartupFailure() {
+    const last = state.snapshot?.last_submission;
+    if (last?.status === "succeeded" && submittedFor(last)) {
+      state.submitted = null;
+      saveSubmitted();
+    }
+    if (!isStartupFailure(last) || state.pending || state.settledStartupTurnId === last.turn_id) return;
+    state.settledStartupTurnId = last.turn_id;
+    const submitted = submittedFor(last);
+    let note = "";
+    if (submitted?.preserveDraft) {
+      note = "Your separate composer draft is preserved.";
+    } else if (submitted && (!state.draft.trim() || state.draft === submitted.prompt)) {
+      state.draft = submitted.prompt;
+      if (!state.attachments.length) state.attachments = submitted.attachments;
+      saveDraft();
+      saveAttachments();
+      note = "Your message is back in the composer; send it again once this is fixed.";
+    } else if (submitted) {
+      note = "Your newer draft is kept; the earlier message was not sent.";
+    }
+    state.submitted = null;
+    saveSubmitted();
+    const reason = last.outcome.message || "none was reported";
+    showSendError(["Leg could not start the turn.", note, `Reason: ${reason}`].filter(Boolean).join(" "));
   }
 
   function attachmentContent(attachment) {
@@ -460,6 +534,8 @@ export function startController(view) {
     state.active = null;
     state.cursor = 0;
     state.pending = readPending(sessionId);
+    state.submitted = readSubmitted(sessionId);
+    state.settledStartupTurnId = null;
     state.activeContent = null;
     hydratePendingAttachments();
     state.attachmentError = "";
@@ -537,13 +613,14 @@ export function startController(view) {
     state.active = snapshot.active;
     state.cursor = Number(snapshot.cursor) || 0;
     if (boundSessionId) adoptBoundSession(savedId, boundSessionId, switchGeneration);
+    settleStartupFailure();
     renderAll({ eventsArrived });
     return snapshot;
   }
 
   function bindSessionId(oldId, actualId) {
     if (!actualId || oldId === actualId) return;
-    for (const prefix of [draftPrefix, pendingPrefix, attachmentPrefix]) {
+    for (const prefix of [draftPrefix, pendingPrefix, submittedPrefix, attachmentPrefix]) {
       const oldKey = storageKey(prefix, oldId);
       const value = window.sessionStorage.getItem(oldKey);
       if (value !== null && window.sessionStorage.getItem(storageKey(prefix, actualId)) === null) {
@@ -669,6 +746,7 @@ export function startController(view) {
       state.active = data.active;
       state.cursor = Number(fields.id || data.cursor) || 0;
       if (!state.pending) adoptBoundSession(sessionId, boundSessionId, switchGeneration);
+      settleStartupFailure();
       renderAll({ eventsArrived: true });
       if (state.pending) void reconcilePending();
       return;
@@ -1339,6 +1417,7 @@ export function startController(view) {
     const currentPending = state.pending;
     if (state.active && pending.content) state.active.content = pending.content;
     state.activeContent = pending.content || null;
+    recordSubmission(pending);
     state.pending = null;
     savePending();
     if (!pending.preserveDraft) clearAttachments();
@@ -1359,6 +1438,8 @@ export function startController(view) {
     connectEvents(state.cursor, actualId, switchGeneration);
     await refreshSessionList({ quiet: true });
     if (!isCurrentSession(actualId, switchGeneration)) return;
+    const last = state.snapshot?.last_submission;
+    if (last?.request_id === pending.request_id && isStartupFailure(last)) return;
     if (receipt.status === "failed" || receipt.status === "incomplete" || receipt.status === "stopped") {
       if (!pending.preserveDraft && !state.draft.trim()) state.draft = pending.prompt;
       saveDraft();
@@ -1398,6 +1479,17 @@ export function startController(view) {
         const actualId = receipt.session_id || snapshot.session.id;
         if (actualId && actualId !== state.sessionId) {
           adoptBoundSession(state.sessionId, actualId, switchGeneration);
+        }
+        // An accepted send may still be starting, so its prompt and images stay
+        // available until the outcome is known.
+        recordSubmission(pending);
+        if (isStartupFailure(receipt)) {
+          state.pending = null;
+          savePending();
+          settleStartupFailure();
+          setConnection("Connected to local host.");
+          renderAll();
+          return;
         }
         const completedWithError = ["failed", "incomplete", "stopped"].includes(receipt.status);
         state.pending = null;
@@ -1440,11 +1532,14 @@ export function startController(view) {
     if (!state.snapshot || state.draft.trim()) return;
     const last = state.snapshot.last_submission;
     if (!last || !["failed", "incomplete", "stopped"].includes(last.status)) return;
+    if (isStartupFailure(last)) return;
     if (state.preserveDraftRetry?.sessionId === state.sessionId && state.preserveDraftRetry.requestId === last.request_id) return;
     const turns = state.snapshot.session?.turns || [];
-    const turn = turns[turns.length - 1];
-    if (turn?.prompt) {
-      state.draft = turn.prompt;
+    // A send stopped before its turn started has no recorded turn, so the last
+    // recorded one may belong to an earlier send.
+    const prompt = submittedFor(last)?.prompt || turns[turns.length - 1]?.prompt;
+    if (prompt) {
+      state.draft = prompt;
       saveDraft();
       showSendError("The turn did not complete. Its prompt is kept so you can edit or send it again deliberately.");
     }
@@ -1490,6 +1585,7 @@ export function startController(view) {
     state.active = null;
     state.cursor = 0;
     state.pending = null;
+    state.submitted = null;
     state.transcriptItems = [];
     window.sessionStorage.removeItem(sessionKey);
     state.renamingSessionId = null;
