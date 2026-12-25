@@ -266,7 +266,7 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
     // enumerates its processes. Give the native a short grace to prove it is
     // up: its first output ends the grace, and an early exit ends it once
     // the reader has drained whatever the native left in its pipe.
-    let grace_deadline = Instant::now() + STARTUP_GRACE;
+    let grace_deadline = Instant::now() + startup_grace();
     let mut early_exit = None;
     while !native_output_seen.load(Ordering::SeqCst) {
         if let Ok(Some(status)) = child.try_wait() {
@@ -536,6 +536,20 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
     drop(session_lock.take());
     drop(creation_lock.take());
     if forced { Ok(124) } else { Ok(child_code) }
+}
+
+/// The startup grace. A debug build lets a test replace it, so that the test
+/// does not depend on how fast the host starts the native. A release build
+/// always uses `STARTUP_GRACE`.
+fn startup_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var("LEG_UI_TEST_STARTUP_GRACE_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(millis);
+    }
+    STARTUP_GRACE
 }
 
 fn write_turn_input(stdin: &mut impl Write, request: &StartRequest) -> io::Result<()> {

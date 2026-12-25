@@ -651,9 +651,12 @@ mod tests {
             return;
         }
 
+        // The child must reach setsid before the timeout kills its process
+        // group, so the timeout leaves room for a slow start.
+        let timeout = 5;
         let output = call(
             "python3 -c 'import os,time; os.setsid(); print(os.getpid(), flush=True); time.sleep(30)' & wait",
-            serde_json::json!({"timeout": 1}),
+            serde_json::json!({"timeout": timeout}),
         )
         .unwrap();
         let child_pid = output["stdout"]
@@ -670,7 +673,8 @@ mod tests {
         assert_eq!(output["status"], "timed_out");
         assert_eq!(output["exit_code"], 124);
         let elapsed = output["wall_time_seconds"].as_f64().unwrap();
-        assert!(elapsed >= 3.0, "drain guard was not observed: {elapsed}s");
-        assert!(elapsed < 4.0, "drain guard exceeded its bound: {elapsed}s");
+        let drained = elapsed - f64::from(timeout);
+        assert!(drained >= 2.0, "drain guard was not observed: {elapsed}s");
+        assert!(drained < 3.0, "drain guard exceeded its bound: {elapsed}s");
     }
 }
