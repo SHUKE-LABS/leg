@@ -307,7 +307,9 @@ answer. Provider/error responses remain failures, interrupted turns are
 `Stopped`, and EOF without `turn_end`, malformed framing, or an exit/outcome
 disagreement is incomplete. The client never retries or replays the prompt.
 Provider credentials are never included in client metadata, and stderr/error
-diagnostics redact inherited credential values.
+diagnostics redact inherited credential values, including every credential in
+`LEG_FALLBACK_ROUTES`. If that variable is not valid JSON, its whole value is
+redacted.
 
 CI runs the companion suite on native Linux and macOS hosts. Its Stop and
 abrupt-controller cleanup tests check for an interrupted session trail and
@@ -533,7 +535,9 @@ model, turn state, elapsed time, and active tool when present. It shows Idle,
 Starting, Running, Stopping, Succeeded, Failed, Interrupted, Incomplete, Capped,
 or `Succeeded (truncated)` as text, including when color is disabled. A missing
 terminal outcome is incomplete; forced cleanup is labeled separately from a
-graceful interruption. Streamed text is grouped by round and block, then
+graceful interruption. When a fallback route serves the turn, the header names
+the model that answered, and a `Notice:` row below the prompt names both models
+and the reason for the switch. Streamed text is grouped by round and block, then
 reconciled with the authoritative terminal response so earlier tool rounds stay visible once.
 Tool summaries are bounded to one row, while full output remains navigable in the
 inspector. The TUI removes whole ANSI, CSI, and OSC sequences, including

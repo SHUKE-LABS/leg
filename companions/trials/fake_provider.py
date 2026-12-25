@@ -35,7 +35,10 @@ SCENARIOS = (
     "reopen-after-failure",
     "reopen-after-interruption",
     "responsiveness",
+    "fallback-routes",
 )
+FALLBACK_MODEL = "trial-fallback"
+FALLBACK_CREDENTIAL = "trial-fallback-not-a-secret"
 PAUSE_MS = 1200
 BROWSER_PAUSE_MS = 12000
 RESPONSIVENESS_CHUNKS_PER_SECOND = 200
@@ -207,6 +210,8 @@ class Fixture:
             "TRIAL-CONTINUE",
             "RESPONSIVENESS-STREAM-A",
             "RESPONSIVENESS-STREAM-B",
+            "TRIAL-FALLBACK-ERROR",
+            "TRIAL-FALLBACK",
         )
         for message in reversed(messages if isinstance(messages, list) else []):
             if not isinstance(message, dict):
@@ -512,10 +517,30 @@ class Fixture:
         handler.wfile.flush()
         handler.close_connection = True
 
+    def handle_fallback_routes(
+        self,
+        handler: http.server.BaseHTTPRequestHandler,
+        payload: dict[str, Any],
+        marker: str,
+    ) -> None:
+        """Report an empty pool for every model except the fallback model."""
+        if payload.get("model") != FALLBACK_MODEL:
+            self.check("primary_pool_empty_sent")
+            self.send_json(handler, 503, {"error": "all backends rate-limited"})
+            return
+        credential = handler.headers.get("x-api-key", "")
+        self.check("fallback_credential_received", credential == FALLBACK_CREDENTIAL)
+        if marker == "TRIAL-FALLBACK-ERROR":
+            self.send_error(
+                handler, 401, "authentication_error", f"the fallback route rejected key {credential}"
+            )
+            return
+        self.send_stream(handler, [{"type": "text", "text": "The fallback route answered."}])
+
     def handle_messages(self, handler: http.server.BaseHTTPRequestHandler, payload: dict[str, Any]) -> None:
         marker = (
             self.marker_for(payload)
-            if self.scenario in ("trial", "browser", "responsiveness")
+            if self.scenario in ("trial", "browser", "responsiveness", "fallback-routes")
             else self.scenario
         )
         request, occurrence = self.advance(marker)
@@ -536,6 +561,10 @@ class Fixture:
             )
             if completed:
                 self.check(f"{marker.lower().replace('-', '_')}_stream_completed")
+            return
+
+        if self.scenario == "fallback-routes":
+            self.handle_fallback_routes(handler, payload, marker)
             return
 
         if marker == "TRIAL-PROVIDER-RETRY" and occurrence == 1:
@@ -1113,6 +1142,16 @@ def environment(base_url: str, scenario: str, hook: Path | None) -> dict[str, st
         values["LEG_BASH_TIMEOUT_SECS"] = "600"
     elif scenario in ("browser", "stalled-bash"):
         values["LEG_BASH_TIMEOUT_SECS"] = "120"
+    elif scenario == "fallback-routes":
+        values["LEG_FALLBACK_ROUTES"] = json.dumps(
+            [
+                {
+                    "credential": FALLBACK_CREDENTIAL,
+                    "model": FALLBACK_MODEL,
+                    "context_window_tokens": 200000,
+                }
+            ]
+        )
     if hook is not None:
         values["LEG_PRETOOL_HOOK"] = str(hook)
     return values

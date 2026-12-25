@@ -27,5 +27,5 @@ pub use draft::{
     SubmissionClaim, SubmissionResolution, attachment_label, draft_content, draft_fingerprint,
     draft_images, draft_prompt,
 };
-pub use protocol::{StreamEvent, StreamFailure};
+pub use protocol::{RouteSwitch, StreamEvent, StreamFailure};
 pub use resolve::ResolveError;
