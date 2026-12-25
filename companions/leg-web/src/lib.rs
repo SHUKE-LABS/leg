@@ -6841,12 +6841,26 @@ fn main() {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "receipt did not finish: session={session_id:?} request={request_id} \
-                 status={status} snapshot={snapshot}\n{}",
-                fixture_logs(host)
+                "{}",
+                receipt_timeout_message(host, session_id, request_id, status, &snapshot)
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(unix)]
+    fn receipt_timeout_message(
+        host: &Host,
+        session_id: &str,
+        request_id: u64,
+        status: StatusCode,
+        snapshot: &Value,
+    ) -> String {
+        format!(
+            "receipt did not finish: session={session_id:?} request={request_id} \
+             status={status} snapshot={snapshot}\n{}",
+            fixture_logs(host)
+        )
     }
 
     /// The logs that the native fixtures write, labelled by file name.
@@ -6869,6 +6883,48 @@ fn main() {
             return format!("no fixture log in {}", fixture_dir.display());
         }
         logs.join("\n")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_timeout_names_the_session_the_request_and_each_fixture_log() {
+        let (host, _temp) = test_host();
+        let message = || {
+            receipt_timeout_message(
+                &host,
+                "",
+                7,
+                StatusCode::NOT_FOUND,
+                &json!({"error": "session_not_found"}),
+            )
+        };
+        let fixture_dir = host.inner_state_dir().join("workspace").join("fixture");
+        let without_logs = message();
+        for part in [
+            "session=\"\"",
+            "request=7",
+            "status=404",
+            "session_not_found",
+            &format!("no fixture log in {}", fixture_dir.display()),
+        ] {
+            assert!(without_logs.contains(part), "{part}: {without_logs}");
+        }
+
+        fs::create_dir_all(&fixture_dir).unwrap();
+        let logs = [
+            "turns.log",
+            "input.log",
+            "image-input.log",
+            "retry-input.json",
+        ];
+        for name in logs {
+            fs::write(fixture_dir.join(name), format!("content of {name}")).unwrap();
+        }
+        let with_logs = message();
+        for name in logs {
+            let part = format!("\n{name}:\ncontent of {name}");
+            assert!(with_logs.contains(&part), "{part}: {with_logs}");
+        }
     }
 
     #[cfg(unix)]
