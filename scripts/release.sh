@@ -640,6 +640,86 @@ release_npm_package_directories() {
     done < <(release_npm_platform_rows)
 }
 
+release_github_published_release_state() {
+    local repository="${1:-}" tag="${2:-}" response_path="" error_path=""
+    local gh_status=0 http_status=""
+
+    [[ -n "${repository}" && -n "${tag}" ]] || {
+        printf 'release: GitHub release lookup requires a repository and tag\n' >&2
+        return 2
+    }
+    response_path="$(mktemp)" || return 2
+    error_path="$(mktemp)" || {
+        rm -f -- "${response_path}"
+        return 2
+    }
+    gh api --include "repos/${repository}/releases/tags/${tag}" \
+        >"${response_path}" 2>"${error_path}" || gh_status="$?"
+    http_status="$(awk '$1 ~ /^HTTP\// { print $2; exit }' "${response_path}")"
+
+    rm -f -- "${response_path}"
+    case "${http_status}" in
+        200)
+            rm -f -- "${error_path}"
+            return 0
+            ;;
+        404)
+            rm -f -- "${error_path}"
+            return 1
+            ;;
+    esac
+
+    cat "${error_path}" >&2
+    rm -f -- "${error_path}"
+    if [[ -n "${http_status}" ]]; then
+        printf "release: GitHub release lookup for '%s' returned HTTP %s\n" \
+            "${tag}" "${http_status}" >&2
+    elif (( gh_status != 0 )); then
+        printf "release: GitHub release lookup for '%s' failed\n" "${tag}" >&2
+    else
+        printf "release: GitHub release lookup for '%s' returned no HTTP status\n" "${tag}" >&2
+    fi
+    return 2
+}
+
+release_github_delete_tag_drafts() {
+    local repository="${1:-}" tag="${2:-}" draft_ids="" release_id=""
+
+    [[ -n "${repository}" && -n "${tag}" ]] || {
+        printf 'release: deleting GitHub release drafts requires a repository and tag\n' >&2
+        return 1
+    }
+    draft_ids="$(gh api --paginate "repos/${repository}/releases?per_page=100" \
+        --jq ".[] | select(.tag_name == \"${tag}\" and .draft == true) | .id")" || return 1
+    while IFS= read -r release_id; do
+        [[ -n "${release_id}" ]] || continue
+        gh api --method DELETE "repos/${repository}/releases/${release_id}" >/dev/null || return 1
+        printf "release: removed incomplete GitHub release draft %s for '%s'\n" \
+            "${release_id}" "${tag}"
+    done <<< "${draft_ids}"
+}
+
+# Return 0 when a published release exists, 10 when a fresh release should be
+# created, and 2 for an API failure. Drafts are safe to remove only after the
+# published-tag lookup has returned 404.
+release_github_prepare_release() {
+    local repository="${1:-}" tag="${2:-}" state=0
+
+    release_github_published_release_state "${repository}" "${tag}" || state="$?"
+    case "${state}" in
+        0)
+            return 0
+            ;;
+        1)
+            release_github_delete_tag_drafts "${repository}" "${tag}" || return 2
+            return 10
+            ;;
+        *)
+            return "${state}"
+            ;;
+    esac
+}
+
 release_repo_root() {
     local release_script_path="${BASH_SOURCE[0]}"
 
@@ -652,6 +732,174 @@ release_npm_shim_path() {
 
 release_npm_commands() {
     printf '%s\n' leg leg-tui leg-web
+}
+
+release_npm_package_available() {
+    local package_name="${1:-}" version="${2:-}"
+    local registry_url="${3:-https://registry.npmjs.org}" request_timeout="${RELEASE_NPM_REQUEST_TIMEOUT_SECONDS:-10}"
+    local status=""
+
+    release_validate_version "${version}" || return 2
+    [[ -n "${package_name}" ]] || {
+        printf 'release: npm package name is required for registry lookup\n' >&2
+        return 2
+    }
+    [[ "${request_timeout}" =~ ^[1-9][0-9]*$ ]] || {
+        printf "release: invalid npm registry request timeout '%s'\n" "${request_timeout}" >&2
+        return 2
+    }
+    command -v curl >/dev/null 2>&1 || {
+        printf 'release: curl is required for npm registry lookups\n' >&2
+        return 2
+    }
+
+    status="$(curl --connect-timeout "${request_timeout}" --max-time "${request_timeout}" \
+        --location --silent --show-error --output /dev/null --write-out '%{http_code}' \
+        "${registry_url%/}/${package_name}/${version}")" || status='000'
+    [[ "${status}" == '200' ]]
+}
+
+# Return 0 when a package version is already served, 1 after a successful
+# publish, and 2 or 3 for a publish or registry-helper failure respectively.
+release_npm_publish_one() {
+    local package_name="${1:-}" version="${2:-}" tarball_path="${3:-}"
+    local registry_url="${4:-https://registry.npmjs.org}" status=0
+
+    status=0
+    release_npm_package_available "${package_name}" "${version}" "${registry_url}" || status="$?"
+    case "${status}" in
+        0)
+            printf "npm package %s@%s is already served; skipping %s\n" \
+                "${package_name}" "${version}" "${tarball_path##*/}"
+            return 0
+            ;;
+        1)
+            npm publish --access public --ignore-scripts "${tarball_path}" && return 1
+            return 2
+            ;;
+        *)
+            return 3
+            ;;
+    esac
+}
+
+release_npm_wait_for_platform_packages() {
+    local version="${1:-}" registry_url="${2:-https://registry.npmjs.org}"
+    local limit_seconds="${3:-1800}" poll_interval_seconds="${4:-10}"
+    local started="${SECONDS}" elapsed=0 remaining=0 sleep_seconds=0 status=0 package_key package_name
+    local -a pending=()
+
+    release_validate_version "${version}" || return 1
+    [[ "${limit_seconds}" =~ ^[1-9][0-9]*$ ]] || {
+        printf "release: invalid npm registry wait limit '%s'\n" "${limit_seconds}" >&2
+        return 1
+    }
+    [[ "${poll_interval_seconds}" =~ ^[0-9]+$ ]] || {
+        printf "release: invalid npm registry poll interval '%s'\n" "${poll_interval_seconds}" >&2
+        return 1
+    }
+
+    while :; do
+        pending=()
+        while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
+            package_name="@shukelabs/leg-${package_key}"
+            status=0
+            release_npm_package_available "${package_name}" "${version}" "${registry_url}" || status="$?"
+            case "${status}" in
+                0) ;;
+                1) pending+=("${package_name}") ;;
+                *) return "${status}" ;;
+            esac
+        done < <(release_npm_platform_rows)
+
+        (( ${#pending[@]} == 0 )) && return 0
+        elapsed=$(( SECONDS - started ))
+        if (( elapsed >= limit_seconds )); then
+            printf '::error::npm registry did not serve platform packages within %ss\n' \
+                "${limit_seconds}" >&2
+            printf 'missing npm platform packages: %s\n' "${pending[*]}" >&2
+            return 1
+        fi
+        remaining=$(( limit_seconds - elapsed ))
+        sleep_seconds="${poll_interval_seconds}"
+        (( sleep_seconds > remaining )) && sleep_seconds="${remaining}"
+        sleep "${sleep_seconds}"
+    done
+}
+
+release_npm_publish_tarballs() {
+    local version="${1:-}" tarball_dir="${2:-}"
+    local registry_url="${3:-https://registry.npmjs.org}"
+    local wait_limit_seconds="${4:-1800}" poll_interval_seconds="${5:-10}"
+    local package_key tarball package_name tarball_path status=0 index package_count
+    local -a platform_packages=() platform_tarballs=() published=() skipped=()
+
+    release_validate_version "${version}" || return 1
+    [[ -d "${tarball_dir}" ]] || {
+        printf "release: npm tarball directory not found '%s'\n" "${tarball_dir}" >&2
+        return 1
+    }
+    tarball_dir="$(cd -- "${tarball_dir}" && pwd)" || return 1
+    while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
+        platform_packages+=("@shukelabs/leg-${package_key}")
+        platform_tarballs+=("shukelabs-leg-${package_key}-${version}.tgz")
+    done < <(release_npm_platform_rows)
+
+    for index in "${!platform_packages[@]}"; do
+        package_name="${platform_packages[index]}"
+        tarball="${platform_tarballs[index]}"
+        tarball_path="${tarball_dir}/${tarball}"
+        [[ -f "${tarball_path}" ]] || {
+            printf "release: npm tarball not found '%s'\n" "${tarball_path}" >&2
+            return 1
+        }
+        status=0
+        release_npm_publish_one "${package_name}" "${version}" "${tarball_path}" \
+            "${registry_url}" || status="$?"
+        case "${status}" in
+            0)
+                skipped+=("${tarball}")
+                ;;
+            1)
+                published+=("${tarball}")
+                ;;
+            *)
+                package_count=$(( ${#platform_tarballs[@]} + 1 ))
+                echo "::error::npm publish failed after ${#published[@]} of ${package_count} packages"
+                printf 'published before failure: %s\n' "${published[*]:-none}"
+                printf 'skipped before failure: %s\n' "${skipped[*]:-none}"
+                return 1
+                ;;
+        esac
+    done
+
+    release_npm_wait_for_platform_packages "${version}" "${registry_url}" \
+        "${wait_limit_seconds}" "${poll_interval_seconds}" || return "$?"
+
+    package_name='@shukelabs/leg'
+    tarball="shukelabs-leg-${version}.tgz"
+    tarball_path="${tarball_dir}/${tarball}"
+    [[ -f "${tarball_path}" ]] || {
+        printf "release: npm tarball not found '%s'\n" "${tarball_path}" >&2
+        return 1
+    }
+    package_count=$(( ${#platform_tarballs[@]} + 1 ))
+    status=0
+    release_npm_publish_one "${package_name}" "${version}" "${tarball_path}" \
+        "${registry_url}" || status="$?"
+    case "${status}" in
+        0)
+            ;;
+        1)
+            published+=("${tarball}")
+            ;;
+        *)
+            echo "::error::npm publish failed after ${#published[@]} of ${package_count} packages"
+            printf 'published before failure: %s\n' "${published[*]:-none}"
+            printf 'skipped before failure: %s\n' "${skipped[*]:-none}"
+            return 1
+            ;;
+    esac
 }
 
 release_npm_binary_names() {
@@ -1862,6 +2110,8 @@ usage:
   scripts/release.sh verify-npm-packages <version> <package-dir>
   scripts/release.sh verify-npm-tarballs <tarball-dir>
   scripts/release.sh npm-checksums <tarball-dir> <checksum-path>
+  scripts/release.sh publish-npm-packages <version> <tarball-dir> [registry-url] [wait-seconds] [poll-seconds]
+  scripts/release.sh prepare-github-release <repository> <tag>
   scripts/release.sh ish-bundle <version> <binaries-dir> <archive-path>
   scripts/release.sh verify-ish-bundle <bundle-dir> [version]
   scripts/release.sh verify-ish-archive <archive-path> [version]
@@ -1920,6 +2170,12 @@ release_main() {
             ;;
         npm-checksums)
             release_npm_write_checksums "${1:-}" "${2:-}"
+            ;;
+        publish-npm-packages)
+            release_npm_publish_tarballs "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"
+            ;;
+        prepare-github-release)
+            release_github_prepare_release "${1:-}" "${2:-}"
             ;;
         ish-bundle)
             release_ish_bundle "${1:-}" "${2:-}" "${3:-}"

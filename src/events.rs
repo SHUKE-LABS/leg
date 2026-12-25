@@ -1049,8 +1049,9 @@ enum RepairStatus {
 /// - a torn fragment is truncated back to the last newline (or to byte zero)
 ///   and one warning is reported.
 ///
-/// Only a regular file is repaired. A FIFO, `/dev/stderr`, or any other
-/// non-regular target is written as before — no read, no truncate.
+/// Only a regular file leg alone writes is repaired. The caller attaches no
+/// repairer to a FIFO, a device, or the process's own stdout or stderr, even
+/// when that stream is redirected to a regular file.
 pub(crate) struct AppendRepairer {
     /// The trail being repaired.
     path: PathBuf,

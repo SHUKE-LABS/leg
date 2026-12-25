@@ -158,6 +158,102 @@ link_npm_shim_node_modules() {
     done
 }
 
+make_npm_publish_tarballs_fixture() {
+    local repo="${1}" version="${2}" package_key _target _os _cpu _archive _binary
+
+    mkdir -p "${repo}/npm-tarballs"
+    while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
+        : >"${repo}/npm-tarballs/shukelabs-leg-${package_key}-${version}.tgz"
+    done < <(release_npm_platform_rows)
+    : >"${repo}/npm-tarballs/shukelabs-leg-${version}.tgz"
+}
+
+make_fake_npm_registry() {
+    local repo="${1}" bin="${1}/bin" state="${1}/state"
+
+    mkdir -p "${bin}" "${state}"
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'set -euo pipefail' \
+        'state_dir="${FAKE_REGISTRY_STATE:?}"' \
+        'url="${@: -1}"' \
+        'version="${url##*/}"' \
+        'path="${url#https://fake.registry/}"' \
+        'package="${path%/${version}}"' \
+        'key="${package//\//_}"' \
+        'printf "%s\\n" "${package}" >>"${state_dir}/requests.log"' \
+        'if [[ -n "${FAKE_REGISTRY_NEVER_PACKAGE:-}" && "${package}" == "${FAKE_REGISTRY_NEVER_PACKAGE}" ]]; then' \
+        '    printf "404"' \
+        '    exit 0' \
+        'fi' \
+        'if [[ ! -f "${state_dir}/${key}.published" ]]; then' \
+        '    printf "404"' \
+        '    exit 0' \
+        'fi' \
+        'if [[ "${package}" == "${FAKE_REGISTRY_DELAY_PACKAGE:-}" && ! -f "${state_dir}/${key}.visible" ]]; then' \
+        '    : >"${state_dir}/${key}.visible"' \
+        '    printf "404"' \
+        '    exit 0' \
+        'fi' \
+        'printf "200"' \
+        >"${bin}/curl"
+    chmod +x "${bin}/curl"
+
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'set -euo pipefail' \
+        'state_dir="${FAKE_REGISTRY_STATE:?}"' \
+        'version="${FAKE_REGISTRY_VERSION:?}"' \
+        'tarball="${@: -1}"' \
+        'case "${tarball}" in /*|./*|../*) ;; *) printf "ambiguous tarball path: %s\\n" "${tarball}" >&2; exit 64 ;; esac' \
+        'name="${tarball##*/}"' \
+        'printf "%s\\n" "${name}" >>"${state_dir}/publish.log"' \
+        'if [[ "${name}" == "shukelabs-leg-${version}.tgz" ]]; then' \
+        '    package="@shukelabs/leg"' \
+        'else' \
+        '    package_key="${name#shukelabs-leg-}"' \
+        '    package_key="${package_key%-${version}.tgz}"' \
+        '    package="@shukelabs/leg-${package_key}"' \
+        'fi' \
+        'key="${package//\//_}"' \
+        ': >"${state_dir}/${key}.published"' \
+        >"${bin}/npm"
+    chmod +x "${bin}/npm"
+}
+
+make_fake_github_cli() {
+    local repo="${1}" bin="${1}/bin"
+
+    mkdir -p "${bin}"
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'set -euo pipefail' \
+        'printf "%s\\n" "$*" >>"${FAKE_GH_LOG:?}"' \
+        '[[ "${1:-}" == api ]] || exit 0' \
+        'if [[ "${FAKE_GH_MODE:?}" == published && "$*" == *"/releases/tags/"* ]]; then' \
+        '    printf "HTTP/2 200 OK\\n\\n{}\\n"' \
+        '    exit 0' \
+        'fi' \
+        'if [[ "${FAKE_GH_MODE}" == error && "$*" == *"/releases/tags/"* ]]; then' \
+        '    printf "HTTP/2 500 Internal Server Error\\n\\n{}\\n"' \
+        '    exit 1' \
+        'fi' \
+        'if [[ "${FAKE_GH_MODE}" == draft && "$*" == *"/releases/tags/"* ]]; then' \
+        '    printf "HTTP/2 404 Not Found\\n\\n{}\\n"' \
+        '    exit 1' \
+        'fi' \
+        'if [[ "${FAKE_GH_MODE}" == draft && "$*" == *"--method DELETE"* ]]; then' \
+        '    exit 0' \
+        'fi' \
+        'if [[ "${FAKE_GH_MODE}" == draft && "$*" == *"/releases?per_page=100"* ]]; then' \
+        '    printf "42\\n"' \
+        '    exit 0' \
+        'fi' \
+        'exit 1' \
+        >"${bin}/gh"
+    chmod +x "${bin}/gh"
+}
+
 # A minimal ELF header: magic, EI_CLASS, EI_DATA, EI_VERSION, EI_OSABI, eight
 # padding bytes, e_type, and the little-endian e_machine.
 make_elf_fixture() {
@@ -711,6 +807,64 @@ test_release_workflow_pushes_the_branch_and_the_tag_atomically() (
     esac
 )
 
+test_release_workflow_uses_registry_and_release_guards() (
+    set -euo pipefail
+    local workflow="${ROOT}/.github/workflows/release.yml" publish_timeout
+
+    publish_timeout="$(awk '/^  publish:$/ { in_publish = 1; next } in_publish && /^    timeout-minutes:/ { print; exit }' "${workflow}")"
+    assert_eq '    timeout-minutes: 45' "${publish_timeout}" \
+        "the publish job allows the registry readiness window"
+    grep -F 'prepare-github-release' "${workflow}" >/dev/null || \
+        fail "the workflow checks for an existing published release"
+    grep -F 'publish-npm-packages' "${workflow}" >/dev/null || \
+        fail "the workflow calls the shared npm publish helper"
+    grep -F 'release_state' "${workflow}" >/dev/null || \
+        fail "the workflow handles the release guard result"
+)
+
+test_release_readme_documents_registry_recovery() (
+    set -euo pipefail
+
+    grep -F 'waits up to 30' "${ROOT}/README.md" >/dev/null || \
+        fail "README documents the registry wait limit"
+    grep -F 'leaves the root' "${ROOT}/README.md" >/dev/null || \
+        fail "README documents that timeout leaves the root unpublished"
+    grep -F 'skips versions npm already serves' "${ROOT}/README.md" >/dev/null || \
+        fail "README documents rerun skipping"
+)
+
+test_release_github_release_guard_reuses_published_and_cleans_drafts() (
+    set -euo pipefail
+    local repo status
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    make_fake_github_cli "${repo}"
+    : >"${repo}/gh.log"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_GH_LOG="${repo}/gh.log"
+
+    export FAKE_GH_MODE=published
+    status=0
+    release_github_prepare_release owner/repo v0.1.0 || status="$?"
+    assert_eq 0 "${status}" "published release is reused"
+    ! grep -F -- '--method DELETE' "${repo}/gh.log" || \
+        fail "published release lookup never deletes a release"
+
+    : >"${repo}/gh.log"
+    export FAKE_GH_MODE=draft
+    status=0
+    release_github_prepare_release owner/repo v0.1.0 || status="$?"
+    assert_eq 10 "${status}" "an incomplete draft requests a fresh release"
+    grep -F -- '--method DELETE repos/owner/repo/releases/42' "${repo}/gh.log" >/dev/null || \
+        fail "the matching incomplete draft is deleted"
+
+    : >"${repo}/gh.log"
+    export FAKE_GH_MODE=error
+    status=0
+    release_github_prepare_release owner/repo v0.1.0 || status="$?"
+    assert_eq 2 "${status}" "a non-404 release lookup error blocks creation"
+)
+
 test_atomic_push_leaves_neither_the_commit_nor_the_tag() (
     set -euo pipefail
     local remote control work clone status moved_commit release_commit
@@ -1200,6 +1354,84 @@ test_npm_pack_checksums() (
     release_npm_verify_tarballs "${repo}/npm-tarballs"
 )
 
+test_npm_publish_waits_for_registry_visibility() (
+    set -euo pipefail
+    local repo version delay_requests
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    version="0.4.25"
+    make_npm_publish_tarballs_fixture "${repo}" "${version}"
+    make_fake_npm_registry "${repo}"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_REGISTRY_STATE="${repo}/state"
+    export FAKE_REGISTRY_VERSION="${version}"
+    export FAKE_REGISTRY_DELAY_PACKAGE='@shukelabs/leg-linux-x64'
+
+    (
+        cd "${repo}"
+        release_npm_publish_tarballs "${version}" npm-tarballs https://fake.registry 5 1
+    ) >/dev/null
+    [[ -f "${repo}/state/@shukelabs_leg-linux-x64.visible" ]] || \
+        fail "the delayed platform package is eventually observed as served"
+    assert_eq "shukelabs-leg-${version}.tgz" "$(tail -n 1 "${repo}/state/publish.log")" \
+        "the root is published after platform readiness"
+    delay_requests="$(grep -c '^@shukelabs/leg-linux-x64$' "${repo}/state/requests.log" || true)"
+    (( delay_requests >= 3 )) || fail "the delayed package was checked before and after visibility"
+)
+
+test_npm_publish_fails_without_publishing_root_when_platform_never_appears() (
+    set -euo pipefail
+    local repo version output status
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    version="0.4.25"
+    make_npm_publish_tarballs_fixture "${repo}" "${version}"
+    make_fake_npm_registry "${repo}"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_REGISTRY_STATE="${repo}/state"
+    export FAKE_REGISTRY_VERSION="${version}"
+    export FAKE_REGISTRY_NEVER_PACKAGE='@shukelabs/leg-linux-arm64'
+
+    status=0
+    output="$(cd "${repo}" && release_npm_publish_tarballs "${version}" npm-tarballs \
+        https://fake.registry 2 1 2>&1)" || status="$?"
+    assert_rc_nonzero "${status}"
+    [[ "${output}" == *'@shukelabs/leg-linux-arm64'* ]] || \
+        fail "timeout names the platform package that never appeared"
+    ! grep -F "shukelabs-leg-${version}.tgz" "${repo}/state/publish.log" || \
+        fail "the root is not published after a readiness timeout"
+)
+
+test_npm_publish_rerun_skips_served_packages() (
+    set -euo pipefail
+    local repo version output published_count
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    version="0.4.25"
+    make_npm_publish_tarballs_fixture "${repo}" "${version}"
+    make_fake_npm_registry "${repo}"
+    : >"${repo}/state/@shukelabs_leg-linux-x64.published"
+    : >"${repo}/state/@shukelabs_leg-darwin-arm64.published"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_REGISTRY_STATE="${repo}/state"
+    export FAKE_REGISTRY_VERSION="${version}"
+
+    output="$(cd "${repo}" && release_npm_publish_tarballs "${version}" npm-tarballs \
+        https://fake.registry 5 1)"
+    [[ "${output}" == *'@shukelabs/leg-linux-x64@0.4.25 is already served'* ]] || \
+        fail "a served platform package is skipped on rerun"
+    [[ "${output}" == *'@shukelabs/leg-darwin-arm64@0.4.25 is already served'* ]] || \
+        fail "each served platform package is skipped on rerun"
+    published_count="$(grep -c . "${repo}/state/publish.log")"
+    assert_eq 5 "${published_count}" "rerun publishes four missing platforms and the root"
+    assert_eq "shukelabs-leg-${version}.tgz" "$(tail -n 1 "${repo}/state/publish.log")" \
+        "rerun publishes the root after missing platforms"
+    ! grep -F "shukelabs-leg-linux-x64-${version}.tgz" "${repo}/state/publish.log" || \
+        fail "the served linux-x64 package is not republished"
+    ! grep -F "shukelabs-leg-darwin-arm64-${version}.tgz" "${repo}/state/publish.log" || \
+        fail "the served darwin-arm64 package is not republished"
+)
+
 # Writes cargo-metadata-shaped JSON for a root crate with one normal, one build,
 # and one dev-only dependency. `alpha` takes the license expression under test.
 make_notice_fixture() {
@@ -1424,6 +1656,9 @@ tests=(
     test_feature_release_updates_manifest_and_lockfile
     test_patch_release_updates_manifest_and_lockfile
     test_release_workflow_pushes_the_branch_and_the_tag_atomically
+    test_release_workflow_uses_registry_and_release_guards
+    test_release_readme_documents_registry_recovery
+    test_release_github_release_guard_reuses_published_and_cleans_drafts
     test_atomic_push_leaves_neither_the_commit_nor_the_tag
     test_release_skips_a_tag_that_exists_outside_head_history
     test_release_notes_cover_every_commit_since_the_last_merged_tag
@@ -1434,6 +1669,9 @@ tests=(
     test_npm_platform_matrix_and_staging
     test_npm_staging_rejects_incomplete_archives
     test_npm_pack_checksums
+    test_npm_publish_waits_for_registry_visibility
+    test_npm_publish_fails_without_publishing_root_when_platform_never_appears
+    test_npm_publish_rerun_skips_served_packages
     test_third_party_notices_fixture_rendering
     test_third_party_notices_cover_release_graph
     test_web_trial_notices_cover_companion_graph

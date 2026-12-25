@@ -876,14 +876,14 @@ fn a_write_only_trail_does_not_append_the_next_record_while_the_repair_is_unavai
         .append(true)
         .open(&path)
         .expect("opens the trail for appending");
-    let regular = file.metadata().map(|meta| meta.is_file()).unwrap_or(false);
+    let repairable = is_repairable(&file);
     let state = std::rc::Rc::new(TornState::default());
     state.budget.set(Some(10));
     let (warnings, reporter) = capture_repair_warnings();
     let mut sink = append_sink(
         &path,
         reporter,
-        regular,
+        repairable,
         Box::new(TornWriter {
             file,
             state: std::rc::Rc::clone(&state),
@@ -929,11 +929,11 @@ fn a_write_only_trail_does_not_append_the_next_record_while_the_repair_is_unavai
     std::fs::remove_dir_all(directory).expect("cleans up");
 }
 
-/// A non-regular target — a stream, not a file — is written as before: no
-/// read, no truncate, no repair attempt.
+/// The process's own stderr is only appended to — no read, no truncate, no
+/// repair attempt — whether the test run's stderr is a stream or a file.
 #[cfg(unix)]
 #[test]
-fn a_non_regular_event_log_target_is_written_without_a_repair_attempt() {
+fn an_event_log_on_stderr_is_written_without_a_repair_attempt() {
     let (warnings, reporter) = capture_repair_warnings();
     let mut sink = open_append_sink_reporting("/dev/stderr", reporter);
     sink.record(&ExchangeEvent::request(1, &meta(), "hello"))
@@ -941,7 +941,7 @@ fn a_non_regular_event_log_target_is_written_without_a_repair_attempt() {
 
     assert!(
         warnings.borrow().is_empty(),
-        "a stream is never repaired: {:?}",
+        "stderr is never repaired: {:?}",
         warnings.borrow()
     );
 }
