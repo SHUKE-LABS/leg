@@ -65,6 +65,11 @@ const SLEEP_TOOL_ROUNDS: [&str; 1] = [
 ];
 
 #[cfg(unix)]
+const SIGTERM_IGNORING_BACKGROUND_ROUNDS: [&str; 1] = [
+    r#"{"content":[{"type":"tool_use","id":"toolu_background","name":"bash","input":{"command":"echo $$ > shell.pid; bash -c 'trap \"\" TERM; echo $$ > sleep.pid; exec sleep 60' >/dev/null 2>&1 & wait","timeout":60}}],"stop_reason":"tool_use"}"#,
+];
+
+#[cfg(unix)]
 const SECOND_SIGNAL_ROUNDS: [&str; 1] = [
     r#"{"content":[{"type":"tool_use","id":"toolu_second_signal","name":"bash","input":{"command":"trap '' TERM; echo $$ > shell.pid; echo $$ > sleep.pid; exec sleep 60","timeout":60}}],"stop_reason":"tool_use"}"#,
 ];
@@ -1496,7 +1501,7 @@ fn run_until_bash_signal(
         .expect("wait for leg");
     drop(stdin);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(1);
     while process_is_running(sleep_pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -2633,6 +2638,21 @@ fn sigterm_stops_bash_and_records_interrupted_outcome() {
 #[test]
 fn sigint_stops_bash_and_records_interrupted_outcome() {
     assert_exchange_interrupt(libc::SIGINT, 130, "SIGINT", "exchange-sigint");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_ask_kills_a_background_process_that_ignores_sigterm() {
+    let (base_url, requests) = spawn_sequence_server(&SIGTERM_IGNORING_BACKGROUND_ROUNDS);
+    let cwd = fixture_dir("ask-sigint-background");
+    let mut cmd = leg(&cwd, &base_url);
+    cmd.args(["ask", "start the server"]);
+
+    let output = run_until_bash_signal(cmd, &cwd, None, false, libc::SIGINT);
+
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(&cwd).ok();
 }
 
 #[cfg(unix)]

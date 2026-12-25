@@ -205,12 +205,24 @@ fn run_command(
             forced_at = Some(now);
         }
 
-        if exit_status.is_some() && stdout.is_closed() && stderr.is_closed() {
+        // Background processes with redirected output hold neither the shell
+        // nor the pipes, so only the group itself shows whether they are gone.
+        #[cfg(unix)]
+        let termination_pending =
+            graceful_at.is_some() && forced_at.is_none() && process_group_exists(child_pid);
+        // Closing the job object ends every process when the call returns.
+        #[cfg(windows)]
+        let termination_pending = false;
+
+        if !termination_pending && exit_status.is_some() && stdout.is_closed() && stderr.is_closed()
+        {
             break;
         }
 
         let drain_started = if timed_out { forced_at } else { exited_at };
-        if drain_started.is_some_and(|at| now.duration_since(at) >= PIPE_DRAIN_GUARD) {
+        if !termination_pending
+            && drain_started.is_some_and(|at| now.duration_since(at) >= PIPE_DRAIN_GUARD)
+        {
             stdout.close();
             stderr.close();
             if has_stdin {
@@ -306,6 +318,18 @@ fn signal_process_group(pid: u32, signal: libc::c_int) {
     // the shell and commands it launched in that group.
     // ESRCH is expected when all processes in the group already exited.
     let _ = unsafe { libc::kill(-pid, signal) };
+}
+
+/// Whether the group still has a member. Any error but `ESRCH` counts as one,
+/// so a group that cannot be probed is still sent SIGKILL after the grace period.
+#[cfg(unix)]
+fn process_group_exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks for the group's existence.
+    let result = unsafe { libc::kill(-pid, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(unix)]

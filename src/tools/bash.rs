@@ -521,6 +521,122 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A background process started by a test command, killed on drop so a
+    /// failed assertion cannot leave it behind.
+    #[cfg(unix)]
+    struct BackgroundProcess(libc::pid_t);
+
+    #[cfg(unix)]
+    impl BackgroundProcess {
+        fn from_pid_file(path: &std::path::Path) -> Self {
+            let pid = std::fs::read_to_string(path).expect("background pid file");
+            Self(pid.trim().parse().expect("background pid"))
+        }
+
+        fn is_running(&self) -> bool {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", &self.0.to_string()])
+                .output()
+                .expect("run ps to check the background process");
+            let state = String::from_utf8_lossy(&output.stdout);
+            let state = state.trim();
+            !state.is_empty() && !state.starts_with('Z')
+        }
+
+        fn exits_within(&self, limit: Duration) -> bool {
+            let deadline = Instant::now() + limit;
+            while self.is_running() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for BackgroundProcess {
+        fn drop(&mut self) {
+            if self.is_running() {
+                // SAFETY: the pid names the process this test started.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_a_redirected_background_process_that_ignores_sigterm() {
+        if !bash_available() {
+            return;
+        }
+        let dir = temp_dir("ignores-sigterm");
+        let pid_file = dir.join("pid");
+        let child = format!(
+            "trap \"\" TERM; echo $$ > {}; exec sleep 40",
+            shell_quote(&shell_path(&pid_file))
+        );
+        let command = format!(
+            "printf before-timeout; bash -c {} >/dev/null 2>&1 & wait",
+            shell_quote(&child)
+        );
+        // Leaves a slow host time to start both shells and write the pid file.
+        let output = call(&command, serde_json::json!({"timeout": 2})).unwrap();
+        let background = BackgroundProcess::from_pid_file(&pid_file);
+        assert!(
+            background.exits_within(Duration::from_secs(1)),
+            "background process survived the timeout"
+        );
+        assert_eq!(output["status"], "timed_out");
+        assert_eq!(output["exit_code"], 124);
+        assert_eq!(output["stdout"], "before-timeout");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_returns_promptly_when_the_group_exits_on_sigterm() {
+        if !bash_available() {
+            return;
+        }
+        let output = call(
+            "sleep 40 >/dev/null 2>&1 & wait",
+            serde_json::json!({"timeout": 1}),
+        )
+        .unwrap();
+        assert_eq!(output["status"], "timed_out");
+        let elapsed = output["wall_time_seconds"].as_f64().unwrap();
+        assert!(elapsed < 2.0, "timed-out call returned late: {elapsed}s");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_exit_leaves_a_redirected_background_process_running() {
+        if !bash_available() {
+            return;
+        }
+        let dir = temp_dir("normal-exit");
+        let pid_file = dir.join("pid");
+        let command = format!(
+            "sleep 40 >/dev/null 2>&1 & echo $! > {}",
+            shell_quote(&shell_path(&pid_file))
+        );
+        let output = call(&command, serde_json::json!({"timeout": 30})).unwrap();
+        let background = BackgroundProcess::from_pid_file(&pid_file);
+        assert_eq!(output["status"], "exited");
+        assert_eq!(output["exit_code"], 0);
+        // Longer than the termination grace period, so a late kill would show.
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            background.is_running(),
+            "background process did not survive a normal exit"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn stops_waiting_after_the_pipe_drain_guard() {
