@@ -229,9 +229,16 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
 
     // MARK: - Terminal sink
 
+    /// Draws guest output and keeps the live screen in view.
+    ///
+    /// hterm stops following the end of its rows when it redraws between a
+    /// layout change and its own resize event, which output during a keyboard
+    /// animation can cause. The host has no scrolling, so nothing else would
+    /// bring the live screen back.
     func write(_ text: String) {
         guard let literal = Self.jsonStringLiteral(text) else { return }
-        webView.evaluateJavaScript("exports.write(\(literal))", completionHandler: nil)
+        webView.evaluateJavaScript("exports.write(\(literal)); exports.scrollToBottom();",
+                                   completionHandler: nil)
     }
 
     /// Reports the size of the terminal to the host.
@@ -315,8 +322,10 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
         }
     }
 
+    /// Sends the grid to the host, with the live screen in view: a guest that
+    /// has nothing to draw after a resize would leave it scrolled away.
     private func sendSize() {
-        webView.evaluateJavaScript("exports.getSize()") { [weak self] result, _ in
+        webView.evaluateJavaScript("exports.scrollToBottom(); exports.getSize()") { [weak self] result, _ in
             guard let size = result as? [NSNumber], size.count == 2 else { return }
             self?.controller?.resize(columns: size[0].intValue, rows: size[1].intValue)
         }

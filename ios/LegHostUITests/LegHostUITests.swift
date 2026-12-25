@@ -47,6 +47,21 @@ final class LegHostUITests: XCTestCase {
     private static let shortcutBridgeScriptBase64 =
         Data(shortcutBridgeScript.utf8).base64EncodedString()
 
+    /// The shell waits for the test to start it, then repeatedly starts and
+    /// reaps short-lived children while a SIGWINCH trap counts host resizes.
+    /// Its exit status reports whether a resize reached the foreground group,
+    /// because the host hides the terminal after the guest exits.
+    private static let resizeExitScript = [
+        #"printf '%s\n' IOS_RESIZE_READY; read start;"#,
+        #"n=0; trap 'n=$((n+1))' WINCH;"#,
+        #"i=0; while [ "$i" -lt 2000 ]; do /bin/true; i=$((i + 1)); done;"#,
+        #"printf '%s\n' IOS_RESIZE_DONE;"#,
+        #"[ "$n" -gt 0 ]"#,
+    ].joined(separator: " ")
+
+    private static let resizeExitScriptBase64 =
+        Data(resizeExitScript.utf8).base64EncodedString()
+
     private var app: XCUIApplication!
 
     override func setUpWithError() throws {
@@ -115,6 +130,38 @@ final class LegHostUITests: XCTestCase {
         waitForExpectations(timeout: 120)
         XCTAssertNotEqual(size.label, landscapeSize,
                           "the rotation back did not change the guest terminal size")
+    }
+
+    /// A host resize must not deadlock with the shell reaping a short-lived
+    /// child. The DEBUG host resize loop makes the lock-order race frequent;
+    /// the trap also proves that SIGWINCH reaches the foreground group.
+    func testResizingWhileTheGuestReapsCommandsDoesNotDeadlock() {
+        app.terminate()
+        app.launchArguments = Self.launchArguments + [
+            "-leghost-reset", "-leghost-program", "/bin/sh",
+            "-leghost-resize-race",
+            "-leghost-program-script-base64", Self.resizeExitScriptBase64,
+        ]
+        app.launch()
+        defer { app.terminate() }
+
+        XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
+                      "the guest terminal is missing")
+        // Opening the keyboard resizes the terminal. Do it before the shell's
+        // barrier so that resize cannot interrupt the barrier read.
+        GuestKeyboard.focus(app)
+        XCTAssertTrue(waitForTerminalText("IOS_RESIZE_READY", timeout: 60),
+                      "the shell did not reach the resize barrier")
+        XCTAssertTrue(app.staticTexts["guest-terminal-size"].waitForExistence(timeout: 60),
+                      "the guest terminal size is missing")
+
+        app.typeText("go\n")
+
+        XCTAssertTrue(app.staticTexts["guest-exited"].waitForExistence(timeout: 60),
+                      "the guest shell did not exit after the resize loop")
+        XCTAssertEqual(app.staticTexts["guest-status-detail"].label,
+                       "The guest program exited.",
+                       "the resize/reap script did not observe SIGWINCH")
     }
 
     /// An interrupt reaches the guest program and ends it.
@@ -1152,13 +1199,18 @@ enum GuestScreen {
         GuestKeyboard.focus(app)
         app.typeText(input)
         var inputReachedDraft = false
+        var screen = ""
         let inputDeadline = Date().addingTimeInterval(30)
         while Date() < inputDeadline {
-            if shows(input, in: text(app)) {
+            screen = text(app)
+            if shows(input, in: screen) {
                 inputReachedDraft = true
                 break
             }
             usleep(1_000_000)
+        }
+        if !inputReachedDraft {
+            print("[GuestScreen] no draft input \"\(input)\"; the terminal last showed:\n\(screen)")
         }
         XCTAssertTrue(inputReachedDraft, "the composer did not accept draft input")
     }
