@@ -809,10 +809,12 @@ variable unset, leg behaves exactly as it did before.
   synchronously; a timeout reports status `timed_out` and exit code `124`,
   retains output captured before termination,
   and terminates the shell and descendants (50 ms graceful period, then force
-  termination; Windows uses a job object). It stops draining inherited output
-  pipes after a 2-second guard. Each output stream is captured separately and
-  capped at 2000 lines or 50 KB, whichever comes first, keeping its head and
-  tail and showing the omitted-byte count. The tool result is JSON with
+  termination; Windows uses a job object). An interrupt terminates them the same
+  way. On Unix, background processes survive a command that exits normally.
+  `bash` stops draining inherited output pipes after a 2-second guard. Each
+  output stream is captured separately and capped at 2000 lines or 50 KB,
+  whichever comes first, keeping its head and tail and showing the omitted-byte
+  count. The tool result is JSON with
   `wall_time_seconds`, `status` (`exited` or `timed_out`), `exit_code`, `stdout`,
   `stderr`, `stdout_omitted_bytes`, and `stderr_omitted_bytes`. Leg's provider
   credential variables are removed from the child environment; login-shell
@@ -835,10 +837,10 @@ tool needs `bash` on `PATH` (Git Bash on Windows).
 provider.
 
 On Unix, SIGINT or SIGTERM during `ask`, `exchange`, or `session` interrupts
-the active turn, terminates a running `bash` process group, records an
-`interrupted` outcome in any enabled trail, writes no further stdout, and
-exits 130 or 143 respectively. A second signal exits immediately. An
-interrupted session trail can be resumed with `leg session --resume`; Windows
+the active turn, terminates a running `bash` command and its descendants as a
+timeout does, records an `interrupted` outcome in any enabled trail, writes no
+further stdout, and exits 130 or 143 respectively. A second signal exits
+immediately. An interrupted session trail can be resumed with `leg session --resume`; Windows
 keeps its default console-control behavior.
 
 ### Sessions
