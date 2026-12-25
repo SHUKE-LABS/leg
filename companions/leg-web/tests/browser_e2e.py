@@ -606,7 +606,8 @@ async def assert_new_content_notice_fits(page) -> None:
     """The visible notice stays whole inside a narrow transcript."""
     viewport = page.viewport_size
     for width in (320, 384):
-        await page.set_viewport_size({"width": width, "height": viewport["height"]})
+        # Tall enough that wrapped text around the transcript leaves it room.
+        await page.set_viewport_size({"width": width, "height": 720})
         layout = await page.evaluate(
             """() => {
               const transcript = document.querySelector('#transcript');
