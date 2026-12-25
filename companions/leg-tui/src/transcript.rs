@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use leg_ui_client::{ContentBlock, ImageSource, StreamEvent};
+use leg_ui_client::{ContentBlock, ImageSource, RouteSwitch, StreamEvent};
 use leg_ui_client::{TrailOutcome, TrailTurn};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -87,6 +87,9 @@ pub enum TranscriptSourceId {
     Outcome,
     Failure,
     Warning,
+    RouteSwitch {
+        index: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +100,7 @@ pub enum TranscriptBlockKind {
     Outcome,
     Error,
     Warning,
+    Notice,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +130,8 @@ pub struct TranscriptTurn {
     outcome: Option<String>,
     failure: Option<String>,
     completion_warning: Option<String>,
+    /// One sanitized line per provider route switch, in order.
+    route_switches: Vec<String>,
     rounds: BTreeMap<u64, TranscriptRound>,
     assistant_sanitizers: BTreeMap<(u64, u64), TerminalSanitizer>,
     authoritative_final: Option<(u64, String)>,
@@ -142,6 +148,7 @@ impl TranscriptTurn {
             outcome: None,
             failure: None,
             completion_warning: None,
+            route_switches: Vec::new(),
             rounds: BTreeMap::new(),
             assistant_sanitizers: BTreeMap::new(),
             authoritative_final: None,
@@ -172,8 +179,14 @@ impl TranscriptTurn {
                 seq: round_index as u64,
                 round_index: round_index as u64,
                 content: content.clone(),
+                model: None,
             });
         }
+        transcript.route_switches = turn
+            .route_switches
+            .iter()
+            .map(route_switch_notice)
+            .collect();
         for tool in &turn.tools {
             let round_index = transcript
                 .rounds
@@ -286,6 +299,16 @@ impl TranscriptTurn {
             kind: TranscriptBlockKind::Prompt,
             text: self.prompt.clone(),
         }];
+        blocks.extend(
+            self.route_switches
+                .iter()
+                .enumerate()
+                .map(|(index, notice)| TranscriptBlock {
+                    source_id: TranscriptSourceId::RouteSwitch { index },
+                    kind: TranscriptBlockKind::Notice,
+                    text: notice.clone(),
+                }),
+        );
 
         for (round_index, round) in &self.rounds {
             let final_text = self
@@ -698,6 +721,10 @@ impl TranscriptTurn {
                 output,
                 ..
             } => self.observe_tool_result(*round_index, tool_use_id, tool_name, status, output),
+            StreamEvent::RouteSwitch { switch, .. } => {
+                self.route_switches.push(route_switch_notice(switch));
+                true
+            }
             _ => false,
         };
         if visible {
@@ -945,6 +972,7 @@ impl TranscriptTurn {
                     compact_summary(&Value::String(block.text))
                 ),
                 TranscriptBlockKind::Warning => format!("Warning: {}", block.text),
+                TranscriptBlockKind::Notice => format!("Notice: {}", block.text),
             })
             .collect()
     }
@@ -1116,6 +1144,13 @@ fn contains_unified_diff(text: &str) -> bool {
     false
 }
 
+fn route_switch_notice(switch: &RouteSwitch) -> String {
+    terminal_safe_text(&format!(
+        "Route switched from {} to {} ({}).",
+        switch.from_model, switch.to_model, switch.reason
+    ))
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1177,10 +1212,10 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use leg_ui_client::{StreamEvent, TrailTurn};
+    use leg_ui_client::{RouteSwitch, StreamEvent, TrailTurn};
     use serde_json::{Value, json};
 
-    use super::{TranscriptSourceId, TranscriptTurn};
+    use super::{TranscriptBlockKind, TranscriptSourceId, TranscriptTurn};
 
     #[test]
     fn reconciles_multiple_tool_rounds_without_repeating_final_text() {
@@ -1670,6 +1705,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_route_switch_is_one_safe_notice_live_and_from_the_trail() {
+        let switch = RouteSwitch {
+            from_model: "primary".to_string(),
+            to_model: "fallback".to_string(),
+            reason: "reason_from_the_future\u{1b}[31m".to_string(),
+            cooldown_until_ms: None,
+        };
+        let expected = "Route switched from primary to fallback (reason_from_the_future).";
+        let notices = |transcript: &TranscriptTurn| {
+            transcript
+                .source_blocks()
+                .into_iter()
+                .filter(|block| block.kind == TranscriptBlockKind::Notice)
+                .map(|block| block.text)
+                .collect::<Vec<_>>()
+        };
+
+        let mut live = TranscriptTurn::new("prompt");
+        assert!(notices(&live).is_empty());
+        assert!(live.observe(&StreamEvent::RouteSwitch {
+            seq: 1,
+            switch: switch.clone(),
+        }));
+        live.observe(&text(0, 0, "answer"));
+        live.set_outcome("succeeded", None);
+        assert_eq!(notices(&live), [expected]);
+
+        let mut turn: TrailTurn = serde_json::from_value(json!({
+            "turn_index": 0,
+            "prompt": "prompt",
+            "outcome": "succeeded",
+        }))
+        .unwrap();
+        assert!(notices(&TranscriptTurn::from_trail(&turn)).is_empty());
+        turn.route_switches.push(switch);
+        assert_eq!(notices(&TranscriptTurn::from_trail(&turn)), [expected]);
+    }
+
     fn text(round_index: u64, block_index: u64, text: &str) -> StreamEvent {
         StreamEvent::TextDelta {
             seq: 0,
@@ -1684,6 +1758,7 @@ mod tests {
             seq: 0,
             round_index,
             content,
+            model: None,
         }
     }
 

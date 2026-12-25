@@ -1,7 +1,37 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 pub const STREAM_SCHEMA: &str = "leg.exchange.stream/v1";
+
+/// One switch from a provider route to another, as leg reports it on the live
+/// stream and in the session trail.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RouteSwitch {
+    pub from_model: String,
+    pub to_model: String,
+    /// Free text: a newer leg may report a reason this client does not know.
+    pub reason: String,
+    /// When the previous route becomes eligible again, if leg named a time.
+    pub cooldown_until_ms: Option<u64>,
+}
+
+impl RouteSwitch {
+    /// Reads a `route_switch` record. `None` means a field is missing or has
+    /// the wrong type.
+    pub(crate) fn from_record(record: &Value) -> Option<Self> {
+        let text = |name: &str| record.get(name)?.as_str().map(str::to_string);
+        Some(Self {
+            from_model: text("from_model")?,
+            to_model: text("to_model")?,
+            reason: text("reason")?,
+            cooldown_until_ms: match record.get("cooldown_until_ms") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_u64()?),
+            },
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamEvent {
@@ -23,6 +53,12 @@ pub enum StreamEvent {
         seq: u64,
         round_index: u64,
         content: Value,
+        /// The model that served the round, when leg names one.
+        model: Option<String>,
+    },
+    RouteSwitch {
+        seq: u64,
+        switch: RouteSwitch,
     },
     ToolCall {
         seq: u64,
@@ -52,6 +88,23 @@ pub enum StreamEvent {
         event: String,
         record: Value,
     },
+}
+
+impl StreamEvent {
+    /// The model this event names as serving the turn. Applied in stream
+    /// order, the last one is the model that answered.
+    pub fn serving_model(&self) -> Option<&str> {
+        match self {
+            Self::TurnStart { model, .. } => Some(model.as_str()),
+            Self::RouteSwitch { switch, .. } => Some(switch.to_model.as_str()),
+            Self::ToolRound { model, .. } => model.as_deref(),
+            Self::TurnEnd { response, .. } => response
+                .pointer("/exchange/exchange/request/model")
+                .and_then(Value::as_str),
+            _ => None,
+        }
+        .filter(|model| !model.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -171,6 +224,10 @@ impl StreamDecoder {
                     seq,
                     round_index: required_u64(object.get("round_index"), "round_index")?,
                     content,
+                    model: object
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 }
             }
             "tool_call" => StreamEvent::ToolCall {
@@ -221,10 +278,18 @@ impl StreamDecoder {
                     turn_index,
                 }
             }
-            unknown => StreamEvent::Unknown {
-                seq,
-                event: unknown.to_string(),
-                record,
+            // A switch only informs the user, so an unusable record is kept as
+            // an unknown event instead of failing the turn.
+            other => match (other == "route_switch")
+                .then(|| RouteSwitch::from_record(&record))
+                .flatten()
+            {
+                Some(switch) => StreamEvent::RouteSwitch { seq, switch },
+                None => StreamEvent::Unknown {
+                    seq,
+                    event: other.to_string(),
+                    record,
+                },
             },
         };
         Ok(parsed)
@@ -306,6 +371,105 @@ mod tests {
                 "conversation_id": "conversation-1"
             }
         })
+    }
+
+    fn accept_after_start(fields: Value) -> Result<StreamEvent, StreamFailure> {
+        let mut decoder = StreamDecoder::default();
+        decoder
+            .accept(&serde_json::to_vec(&turn_start(0)).unwrap())
+            .unwrap();
+        let mut record = json!({"schema": STREAM_SCHEMA, "seq": 1});
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        decoder.accept(&serde_json::to_vec(&record).unwrap())
+    }
+
+    #[test]
+    fn a_route_switch_keeps_any_reason_as_text() {
+        for (reason, cooldown) in [("empty_pool", Some(42)), ("reason_from_the_future", None)] {
+            let event = accept_after_start(json!({
+                "event": "route_switch",
+                "from_model": "primary",
+                "to_model": "fallback",
+                "reason": reason,
+                "cooldown_until_ms": cooldown,
+            }))
+            .unwrap();
+            assert_eq!(event.serving_model(), Some("fallback"));
+            assert_eq!(
+                event,
+                StreamEvent::RouteSwitch {
+                    seq: 1,
+                    switch: RouteSwitch {
+                        from_model: "primary".into(),
+                        to_model: "fallback".into(),
+                        reason: reason.into(),
+                        cooldown_until_ms: cooldown,
+                    },
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unusable_route_switch_does_not_fail_the_turn() {
+        let usable = json!({
+            "event": "route_switch",
+            "from_model": "primary",
+            "to_model": "fallback",
+            "reason": "empty_pool",
+            "cooldown_until_ms": 42,
+        });
+        for (field, value) in [
+            ("from_model", Value::Null),
+            ("to_model", json!(1)),
+            ("reason", json!({"code": 1})),
+            ("cooldown_until_ms", json!("soon")),
+        ] {
+            let mut record = usable.clone();
+            record[field] = value;
+            assert!(
+                matches!(
+                    accept_after_start(record),
+                    Ok(StreamEvent::Unknown { event, .. }) if event == "route_switch"
+                ),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_round_names_its_serving_model_only_when_leg_does() {
+        let round = json!({"event": "tool_round", "round_index": 0, "content": []});
+        assert_eq!(
+            accept_after_start(round.clone()).unwrap().serving_model(),
+            None
+        );
+        let mut served = round;
+        served["model"] = json!("fallback");
+        assert_eq!(
+            accept_after_start(served).unwrap().serving_model(),
+            Some("fallback")
+        );
+    }
+
+    #[test]
+    fn the_final_request_record_names_the_serving_model() {
+        let event = accept_after_start(json!({
+            "event": "turn_end",
+            "capped": false,
+            "response": {
+                "schema": "baton.message/v1",
+                "in_reply_to": "request-1",
+                "conversation_id": "conversation-1",
+                "kind": "response",
+                "exchange": {"exchange": {"request": {"model": "fallback"}}},
+            },
+        }))
+        .unwrap();
+        assert_eq!(event.serving_model(), Some("fallback"));
     }
 
     #[test]

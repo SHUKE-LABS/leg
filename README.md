@@ -318,7 +318,7 @@ The host pins its two inputs by URL and SHA-256:
 
 | Input | URL | SHA-256 |
 | --- | --- | --- |
-| leg ios-mobile bundle `v0.50.4` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.50.4/leg-0.50.4-i686-unknown-linux-musl-mobile.tar.gz` | `0afc1d3e6d791e91e8852fa58639efbe13d09aa3141845ec088704415ccf7e3d` |
+| leg ios-mobile bundle `v0.50.9` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.50.9/leg-0.50.9-i686-unknown-linux-musl-mobile.tar.gz` | `4a095d48fcdc9daa090cd5469c888664230a04a987cfa1c2027909b1eb16cdea` |
 | Alpine i386 root `3.20.3` | `https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-minirootfs-3.20.3-x86.tar.gz` | `4c7ba1c9e6642692dd5cb302e5e58943221901f2e15991af7d5cb4ded80dc7b9` |
 
 Build, install, run and reset it with:
@@ -759,7 +759,9 @@ request; the stored history keeps it.
 Every switch appends one `route_switch` line to the trail, naming the old and
 the new model, the reason, and when the previous route becomes eligible again.
 That line never carries a credential, a provider status, a response body, or
-an error message.
+an error message. `leg-web` and `leg-tui` show each switch as a notice with
+both models and the reason, and name the model that served the turn. They
+replace every fallback credential with `[REDACTED]` in text they display.
 
 An invalid `LEG_FALLBACK_ROUTES` value fails configuration with an error that
 names the variable and the offending field, without echoing the raw value or
@@ -780,15 +782,23 @@ variable unset, leg behaves exactly as it did before.
   the working directory, or absolute) and `content`. Missing parent
   directories are created. A new file can always be written, but an existing
   file can be overwritten only after `read` has read it successfully in the
-  same run; otherwise the call fails and the file is left untouched. On
-  success it returns `Successfully wrote to <path>`.
+  same run; otherwise the call fails and the file is left untouched. A failed
+  write leaves the original file intact, except when it has more than one hard
+  link, is not a regular file, its directory does not allow a new file, or the
+  target cannot be replaced (for example, it is a mount point); those cases
+  use the existing in-place write behavior. On success it returns
+  `Successfully wrote to <path>`.
 - `edit` — replaces an exact string in a UTF-8 file. Args: `path`,
   `oldString`, `newString`, and optional `replaceAll` (default `false`).
   Matching is exact byte-for-byte text: no regex, no fuzzy or
   whitespace-tolerant fallback. The call fails, leaving the file untouched,
   when `oldString` is empty, equals `newString`, is not found, or matches more
-  than once (overlapping occurrences count) without `replaceAll`. On success
-  it returns `Successfully replaced N occurrence(s) in <path>.` followed by a
+  than once (overlapping occurrences count) without `replaceAll`. A failed
+  write leaves the original file intact, except when it has more than one hard
+  link, is not a regular file, its directory does not allow a new file, or the
+  target cannot be replaced (for example, it is a mount point); those cases
+  use the existing in-place write behavior. On success it returns
+  `Successfully replaced N occurrence(s) in <path>.` followed by a
   unified diff (one line of context) capped at 32 rows; a longer diff ends with
   `... [diff truncated: N more lines]`.
 - `bash` — runs `command` using `bash -lc` in the process working directory,

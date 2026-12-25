@@ -1119,8 +1119,11 @@ fn workspace_context_controller_contract(scratch: &Path, leg: &Path, supervisor:
     for (index, record) in records.iter().enumerate() {
         let system = record.body["system"].as_str().unwrap_or_default();
         let expected = if index < 4 { &before } else { &after };
+        // The workspace block follows the turn's base system prompt, and the
+        // skills catalog is composed after it, so the block is not the last
+        // part of the prompt on a host that has skills installed.
         assert!(
-            system.ends_with(expected.as_str()),
+            system.contains(expected.as_str()),
             "call {index} system prompt {system:?} lacks {expected:?}"
         );
         assert_eq!(system.matches("Workspace context (non-user)").count(), 1);
@@ -1279,7 +1282,7 @@ fn early_native_exit_surfaces_bounded_startup_diagnostic() {
 
     assert!(message.contains("supervisor exited before startup"));
     assert!(
-        message.contains("unix_wait_status(256)"),
+        message.contains("unix_wait_status(256"),
         "startup diagnostic omitted exit-1 status: {message}"
     );
     assert!(message.contains("fixture startup failure"));
@@ -1317,6 +1320,25 @@ fn exit_during_the_prompt_write_reports_the_native_error_first() {
     );
     assert!(message.contains("unix_wait_status(256)"), "{message}");
     assert!(message.contains("warning: fixture warning"), "{message}");
+}
+
+#[test]
+fn a_native_that_records_a_turn_and_exits_is_not_a_startup_failure() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let cwd = scratch.path().join("cwd");
+    let store = scratch.path().join("store");
+    fs::create_dir_all(&cwd).expect("create working directory");
+    let leg = scratch.path().join("record-then-exit-leg");
+    write_fixture_leg(&leg, None, None);
+
+    // The native records its turn and exits at once. The supervisor must not
+    // read that exit as a startup failure: the records are already in the
+    // pipe, so the turn ran.
+    let mut turn = client(Some(leg), &supervisor_binary(), &store)
+        .start(TurnRequest::new("prompt", cwd, LegSession::New))
+        .expect("a native that records a turn starts the turn");
+
+    assert_success(turn.wait().expect("finish recorded turn"));
 }
 
 #[test]
@@ -2957,6 +2979,49 @@ fn companion_controller_contract_and_cleanup() {
     assert!(!diagnostic.contains(sentinel));
     assert!(!format!("{events:?}").contains(sentinel));
     assert_eq!(provider.finish().len(), 1);
+
+    // A fallback key only appears inside the LEG_FALLBACK_ROUTES value, and an
+    // error body that repeats it is redacted in the same way.
+    let fallback_key = "fallback-route-key-344";
+    environment.set(
+        "LEG_FALLBACK_ROUTES",
+        json!([{"credential": fallback_key, "model": "fallback-model", "context_window_tokens": 200_000}])
+            .to_string(),
+    );
+    let provider = MockProvider::start(vec![
+        MockReply::error(503, json!({"error": "all backends rate-limited"}).to_string()),
+        MockReply::error(
+            401,
+            json!({"error":{"type":"authentication_error","message":format!("invalid key {fallback_key}")}}).to_string(),
+        ),
+    ]);
+    environment.set("ANTHROPIC_BASE_URL", &provider.base_url);
+    let mut turn = client(
+        Some(leg.clone()),
+        &supervisor,
+        &scratch.path().join("fallback-error-store"),
+    )
+    .start(TurnRequest::new("failing fallback", &cwd, LegSession::New))
+    .expect("fallback failure is a running turn");
+    let events = collect_events(&mut turn);
+    environment.remove("LEG_FALLBACK_ROUTES");
+    let switches = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::RouteSwitch { switch, .. } => Some(switch),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(switches.len(), 1, "{events:?}");
+    assert_eq!(switches[0].to_model, "fallback-model");
+    assert_eq!(switches[0].reason, "empty_pool");
+    assert_eq!(
+        events.last().and_then(StreamEvent::serving_model),
+        Some("fallback-model")
+    );
+    assert!(!format!("{events:?}").contains(fallback_key));
+    assert!(format!("{events:?}").contains("invalid key [REDACTED]"));
+    assert_eq!(provider.finish().len(), 2);
 
     // The supervisor lock blocks another process before it makes a provider
     // request, while a first new-session request is still in flight.

@@ -91,14 +91,15 @@ With `LEG_FALLBACK_ROUTES` configured, one turn may be served by a route other
 than the configured primary model. `turn_start.model` stays the configured
 primary: it announces the run's model, not the one that happened to answer.
 The model that served the turn appears in the nested
-`turn_end.response.exchange.request.model` record, and a round served by
+`turn_end.response.exchange.exchange.request.model` record, and a round served by
 another route names it in the `tool_round` record's `model` field. Without
 fallback routes no `model` field is emitted and the records keep their
 existing shape.
 
 A switch is emitted as one `route_switch` record, after the call that failed
 and before the records of the call the new route serves. `reason` is
-`empty_pool`, `rate_limited`, `cooldown_active`, or `cooldown_expired`, and
+`empty_pool`, `rate_limited`, `cooldown_active`, `cooldown_expired`, or
+`context_unfit` (the skipped route's own window cannot carry the request), and
 `cooldown_until_ms` is the epoch millisecond at which the previous route
 becomes eligible again (`null` when it is eligible immediately). A
 `route_switch` record never carries a credential, a provider status, a

@@ -6,7 +6,77 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  ios-change-detection:
+    runs-on: ubuntu-latest
+    outputs:
+      run_ios: ${{ steps.detect.outputs.run_ios }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Detect iOS-affecting changes
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          run_ios() {
+            echo "run_ios=true" >>"${GITHUB_OUTPUT}"
+          }
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            base="${PR_BASE_SHA}"
+            head="${PR_HEAD_SHA}"
+            range_operator="..."
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            base="${PUSH_BEFORE_SHA}"
+            head="${PUSH_HEAD_SHA}"
+            range_operator=".."
+          else
+            echo "::warning::unexpected event ${EVENT_NAME}; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if [[ -z "${base}" || -z "${head}" || "${base}" =~ ^0+$ || "${head}" =~ ^0+$ ]]; then
+            echo "::warning::missing or zero event SHA; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1 \
+            || ! git rev-parse --verify "${head}^{commit}" >/dev/null 2>&1; then
+            echo "::warning::event SHA is not available locally; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if ! changed_files="$(git diff --no-renames --name-only "${base}${range_operator}${head}")"; then
+            echo "::warning::cannot resolve the event diff; running iOS jobs"
+            run_ios
+            exit 0
+          fi
+
+          if grep -Eq '^(ios/|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
+            echo "iOS-affecting paths changed; running iOS jobs"
+            run_ios
+          else
+            echo "no iOS-affecting paths changed; skipping iOS jobs"
+            echo "run_ios=false" >>"${GITHUB_OUTPUT}"
+          fi
+
   web-trial-artifacts:
     # The report generator records the native/lint gates and prior bundle smoke as passed.
     # Keep this dependency and the smoke step in sync with that report.
@@ -19,11 +89,22 @@ jobs:
           # not newer images. Move only once Playwright supports the new image.
           - runner: ubuntu-24.04
             platform: linux-x86_64
-          - runner: macos-15-intel
+          # The organization's own Macs: the Intel Mac and the arm64 build Mac.
+          - runner: [self-hosted, macOS, X64]
             platform: macos-x86_64
-          - runner: macos-latest
+          - runner: [self-hosted, mac-build]
             platform: macos-aarch64
-    runs-on: ${{ matrix.runner }}
+    # A pull request from another repository keeps the hosted image: a fork can
+    # edit this workflow, so it must not reach the organization's own Macs. The
+    # approval required for every external contributor stays the real guard.
+    runs-on: >-
+      ${{ fromJSON(
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && toJSON(matrix.runner)
+      || (matrix.platform == 'macos-x86_64' && '"macos-15-intel"'
+      || matrix.platform == 'macos-aarch64' && '"macos-latest"'
+      || toJSON(matrix.runner))
+      ) }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -32,14 +113,29 @@ jobs:
         uses: dtolnay/rust-toolchain@1.89.0
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The action's cleanup deletes the binaries under $CARGO_HOME/bin,
+          # which takes rustup off a reused self-hosted Mac. These jobs never
+          # install a cargo binary, so the bin cache buys nothing here.
+          cache-bin: "false"
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - uses: actions/setup-python@v5
+        if: ${{ matrix.platform == 'linux-x86_64' }}
         with:
           python-version: "3.12"
+
+      - name: Resolve Python
+        # The self-hosted Macs cannot use actions/setup-python: every version
+        # of that action pins its macOS tool cache to /Users/runner, which the
+        # runner account cannot create.
+        shell: bash
+        env:
+          PREFERRED_PYTHON: ${{ matrix.platform == 'linux-x86_64' && '3.12' || '' }}
+        run: echo "PYTHON_BIN=$(bash scripts/resolve-python.sh "${PREFERRED_PYTHON}")" >>"${GITHUB_ENV}"
 
       - name: Build experimental Web trial bundle
         run: bash scripts/build-web-trial.sh --output "${RUNNER_TEMP}/web-trial"
@@ -55,7 +151,7 @@ jobs:
           tar -xzf "${archive}" -C "${unpack_dir}"
           bundle_dir="$(find "${unpack_dir}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
           [[ -n "${bundle_dir}" ]]
-          python_bin="$(command -v python3)"
+          python_bin="${PYTHON_BIN}"
           rustc_bin="$(command -v rustc)"
           runtime_path="/usr/bin:/bin:/usr/sbin:/sbin"
           PATH="${runtime_path}" "${python_bin}" \
@@ -120,11 +216,22 @@ jobs:
         include:
           - runner: ubuntu-latest
             platform: linux-x86_64
-          - runner: macos-15-intel
+          # The organization's own Macs: the Intel Mac and the arm64 build Mac.
+          - runner: [self-hosted, macOS, X64]
             platform: macos-x86_64
-          - runner: macos-latest
+          - runner: [self-hosted, mac-build]
             platform: macos-aarch64
-    runs-on: ${{ matrix.runner }}
+    # A pull request from another repository keeps the hosted image: a fork can
+    # edit this workflow, so it must not reach the organization's own Macs. The
+    # approval required for every external contributor stays the real guard.
+    runs-on: >-
+      ${{ fromJSON(
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && toJSON(matrix.runner)
+      || (matrix.platform == 'macos-x86_64' && '"macos-15-intel"'
+      || matrix.platform == 'macos-aarch64' && '"macos-latest"'
+      || toJSON(matrix.runner))
+      ) }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -133,18 +240,33 @@ jobs:
         uses: dtolnay/rust-toolchain@1.89.0
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The action's cleanup deletes the binaries under $CARGO_HOME/bin,
+          # which takes rustup off a reused self-hosted Mac. These jobs never
+          # install a cargo binary, so the bin cache buys nothing here.
+          cache-bin: "false"
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - uses: actions/setup-python@v5
+        if: ${{ matrix.platform == 'linux-x86_64' }}
         with:
           python-version: "3.12"
 
+      - name: Resolve Python
+        # The self-hosted Macs cannot use actions/setup-python: every version
+        # of that action pins its macOS tool cache to /Users/runner, which the
+        # runner account cannot create.
+        shell: bash
+        env:
+          PREFERRED_PYTHON: ${{ matrix.platform == 'linux-x86_64' && '3.12' || '' }}
+        run: echo "PYTHON_BIN=$(bash scripts/resolve-python.sh "${PREFERRED_PYTHON}")" >>"${GITHUB_ENV}"
+
       - name: Install PTY smoke dependency
         run: |
-          python3 -m venv "${RUNNER_TEMP}/leg-tui-trial-venv"
+          "${PYTHON_BIN}" -m venv "${RUNNER_TEMP}/leg-tui-trial-venv"
           "${RUNNER_TEMP}/leg-tui-trial-venv/bin/python" -m pip install \
             --requirement companions/leg-tui/tests/requirements.txt
           echo "TUI_TRIAL_PYTHON=${RUNNER_TEMP}/leg-tui-trial-venv/bin/python" >>"${GITHUB_ENV}"
@@ -244,13 +366,24 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
+          # The organization's own Macs: the Intel Mac and the arm64 build Mac.
+          - runner: [self-hosted, macOS, X64]
             target: x86_64-apple-darwin
-          - runner: macos-latest
+          - runner: [self-hosted, mac-build]
             target: aarch64-apple-darwin
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
+    # A pull request from another repository keeps the hosted image: a fork can
+    # edit this workflow, so it must not reach the organization's own Macs. The
+    # approval required for every external contributor stays the real guard.
+    runs-on: >-
+      ${{ fromJSON(
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && toJSON(matrix.runner)
+      || (matrix.target == 'x86_64-apple-darwin' && '"macos-15-intel"'
+      || matrix.target == 'aarch64-apple-darwin' && '"macos-latest"'
+      || toJSON(matrix.runner))
+      ) }}
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -262,6 +395,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The action's cleanup deletes the binaries under $CARGO_HOME/bin,
+          # which takes rustup off a reused self-hosted Mac. This job never
+          # installs a cargo binary, so the bin cache buys nothing here.
+          cache-bin: "false"
 
       - uses: actions/setup-node@v4
         if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'x86_64-apple-darwin' || matrix.target == 'aarch64-apple-darwin' }}
@@ -443,12 +581,27 @@ jobs:
           test "$("./${binary}" --version)" = "leg ${version}"
 
   ios-shortcut-bridge:
-    runs-on: macos-15-intel
+    needs: [ios-change-detection]
+    if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
+    # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
+    # simulator. A pull request from another repository keeps the hosted image:
+    # a fork can edit this workflow, so it must not reach the organization's
+    # own machines. The approval required for every external contributor stays
+    # the real guard.
+    runs-on: >-
+      ${{ fromJSON(
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && '["self-hosted","ios-sim"]'
+      || '"macos-15-intel"'
+      ) }}
     timeout-minutes: 45
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.1.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@v5
+
+      - name: Pin the hosted Xcode for a fork pull request
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        shell: bash
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_26.1.1.app/Contents/Developer" >>"${GITHUB_ENV}"
 
       - name: Report Xcode version
         run: xcodebuild -version
@@ -509,10 +662,34 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Shut down the booted simulator
+        # The Mac is reused by the next job, so it must not keep a booted
+        # simulator around.
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIMULATOR_UDID:-}" ]]; then
+            xcrun simctl shutdown "${SIMULATOR_UDID}" || true
+          fi
+          xcrun simctl shutdown all || true
+
   ios-bridge-lifecycle:
+    needs: [ios-change-detection]
+    if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
     # The host tests, and the bridge UI tests in shards of one simulator boot
     # per test (see ios/tests/run-fixture-tests.sh).
-    runs-on: macos-15-intel
+    # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
+    # simulator. A pull request from another repository keeps the hosted image:
+    # a fork can edit this workflow, so it must not reach the organization's
+    # own machines. The approval required for every external contributor stays
+    # the real guard.
+    runs-on: >-
+      ${{ fromJSON(
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && '["self-hosted","ios-sim"]'
+      || '"macos-15-intel"'
+      ) }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -544,10 +721,13 @@ jobs:
               testARejectedImageStagesNothing
               testAnInsertedImageReachesTheProviderAsOneOrderedTurn
     name: ios-bridge-lifecycle (${{ matrix.shard }})
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.1.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@v5
+
+      - name: Pin the hosted Xcode for a fork pull request
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        shell: bash
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_26.1.1.app/Contents/Developer" >>"${GITHUB_ENV}"
 
       - name: Report Xcode version
         run: xcodebuild -version
@@ -628,6 +808,18 @@ jobs:
             ~/Library/Logs/DiagnosticReports/LegHost*
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Shut down the booted simulator
+        # The Mac is reused by the next job, so it must not keep a booted
+        # simulator around.
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIMULATOR_UDID:-}" ]]; then
+            xcrun simctl shutdown "${SIMULATOR_UDID}" || true
+          fi
+          xcrun simctl shutdown all || true
 
   cross:
     runs-on: ubuntu-latest

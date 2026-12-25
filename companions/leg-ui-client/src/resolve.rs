@@ -6,7 +6,11 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// The bound a capability check gives a child process.
+///
+/// A cold Node.js start on a loaded Windows runner needs more than the three
+/// seconds the first version allowed.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CHECK_OUTPUT: usize = 1024 * 1024;
 const MAX_NPM_LAUNCHER_BYTES: u64 = 256 * 1024;
 
@@ -384,20 +388,33 @@ fn resolve_npm_binary(launcher: &Path, search: &SearchPath) -> Result<PathBuf, R
     })?;
     let script = r#"const m=require(process.argv[1]);if(!m.platformPackages||typeof m.resolvePlatformBinary!=='function'){process.stderr.write('unrecognized launcher');process.exit(4)}try{process.stdout.write(m.resolvePlatformBinary().binaryPath)}catch(e){process.stderr.write(e.message);process.exit(2)}"#;
     let output = run_node(&node, launcher, script).map_err(ResolveError::NpmResolution)?;
+    let resolved = read_npm_output(&output).map_err(ResolveError::NpmResolution)?;
+    canonicalize_platform_binary(&resolved)
+}
+
+/// Reads the platform binary path from the Node resolver's output.
+///
+/// A failed resolver keeps its own diagnostic: a nonzero exit reports what
+/// Node wrote, and empty stdout reports the stderr detail. Neither is a
+/// capability-check timeout.
+fn read_npm_output(output: &BoundedOutput) -> Result<String, String> {
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(ResolveError::NpmResolution(if message.is_empty() {
+        return Err(if message.is_empty() {
             format!("Node resolver exited with {}", output.status)
         } else {
             message
-        }));
+        });
     }
     let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if resolved.is_empty() {
-        return Err(ResolveError::NpmResolution(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
+    Ok(resolved)
+}
+
+/// Canonicalizes the platform binary path the Node resolver reported.
+fn canonicalize_platform_binary(resolved: &str) -> Result<PathBuf, ResolveError> {
     let path = PathBuf::from(resolved);
     let canonical = fs::canonicalize(&path).map_err(|error| {
         ResolveError::NpmResolution(format!(
@@ -518,7 +535,7 @@ fn wait_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, Stri
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("capability check timed out after 3 seconds".to_string());
+                return Err(timeout_message(timeout));
             }
             Err(error) => {
                 let _ = child.kill();
@@ -527,6 +544,14 @@ fn wait_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, Stri
             }
         }
     }
+}
+
+/// The diagnostic a capability check reports when it exceeds its bound.
+fn timeout_message(timeout: Duration) -> String {
+    format!(
+        "capability check timed out after {} seconds",
+        timeout.as_secs()
+    )
 }
 
 fn read_limited(mut reader: impl Read) -> io::Result<Vec<u8>> {
@@ -578,6 +603,29 @@ mod tests {
         SearchPath {
             value: Some(value),
             extensions: extensions.iter().map(|value| value.to_string()).collect(),
+        }
+    }
+
+    /// A synthetic exit status for a child that exited with `code`.
+    fn exit_status(code: i32) -> ExitStatus {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code as u32)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(code << 8)
+        }
+    }
+
+    /// A bounded output carrying the given status and streams.
+    fn output(status: ExitStatus, stdout: &[u8], stderr: &[u8]) -> BoundedOutput {
+        BoundedOutput {
+            status,
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
         }
     }
 
@@ -817,5 +865,96 @@ mod tests {
 
         let error = resolve_leg_in(Some(&path), &search).expect_err("a wrapper is rejected");
         assert!(matches!(error, ResolveError::UnsupportedWrapper(_)));
+    }
+
+    #[test]
+    fn the_timeout_diagnostic_reports_the_configured_bound() {
+        assert_eq!(
+            timeout_message(CHECK_TIMEOUT),
+            "capability check timed out after 30 seconds"
+        );
+        assert_eq!(
+            timeout_message(Duration::from_secs(3)),
+            "capability check timed out after 3 seconds"
+        );
+    }
+
+    /// The child a timed-out check waits on.
+    ///
+    /// The parent kills it, so the sleep only has to outlive the parent's
+    /// bound.
+    #[test]
+    fn the_timeout_child_sleeps() {
+        if std::env::var_os("LEG_TEST_SLEEP_CHILD").is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_timed_out_check_reports_the_bound_it_was_given() {
+        let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["the_timeout_child_sleeps"])
+            .env("LEG_TEST_SLEEP_CHILD", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the sleeping child");
+
+        let error = wait_timeout(&mut child, Duration::from_secs(2))
+            .expect_err("the sleeping child outlives the bound");
+        assert_eq!(error, "capability check timed out after 2 seconds");
+    }
+
+    #[test]
+    fn a_nonzero_node_exit_keeps_its_own_diagnostic() {
+        let output = output(exit_status(2), b"", b"unrecognized launcher\n");
+
+        let error = read_npm_output(&output).expect_err("a nonzero exit fails the resolution");
+        assert_eq!(error, "unrecognized launcher");
+        assert!(!error.contains("timed out"), "unexpected message: {error}");
+    }
+
+    #[test]
+    fn a_silent_nonzero_node_exit_names_the_exit_status() {
+        let output = output(exit_status(2), b"", b"");
+
+        let error = read_npm_output(&output).expect_err("a nonzero exit fails the resolution");
+        assert!(
+            error.starts_with("Node resolver exited with "),
+            "unexpected message: {error}"
+        );
+        assert!(!error.contains("timed out"), "unexpected message: {error}");
+    }
+
+    #[test]
+    fn a_successful_node_run_reports_the_resolved_path() {
+        let output = output(exit_status(0), b"C:\\tools\\leg.exe\n", b"");
+
+        let resolved = read_npm_output(&output).expect("the run reports the platform binary");
+        assert_eq!(resolved, r"C:\tools\leg.exe");
+    }
+
+    #[test]
+    fn a_missing_platform_path_keeps_the_resolution_diagnostic() {
+        let directory = tempfile::tempdir().expect("scratch directory");
+        let missing = directory.path().join("leg.exe");
+
+        let error = canonicalize_platform_binary(&missing.to_string_lossy())
+            .expect_err("a missing platform binary fails the resolution");
+        match error {
+            ResolveError::NpmResolution(message) => {
+                assert!(
+                    message.contains("cannot be resolved"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    !message.contains("timed out"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

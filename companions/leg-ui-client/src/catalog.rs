@@ -21,7 +21,7 @@ use thiserror::Error;
 
 use crate::client::{
     Client, ClientConfig, ClientError, LegSession, StartError, TurnHandle, TurnOutcome,
-    TurnRequest, TurnStopHandle, new_native_session_id,
+    TurnRequest, TurnStopHandle, new_native_session_id, redact_route_switch,
 };
 use crate::content::{
     AttachmentRef, ContentBlock, ImageSource, MAX_IMAGE_ENCODED_BYTES,
@@ -34,7 +34,7 @@ use crate::draft::{
     validate_image_bytes,
 };
 use crate::process_owner::{OwnerState, ProcessOwner};
-use crate::protocol::StreamEvent;
+use crate::protocol::{RouteSwitch, StreamEvent};
 use crate::supervisor;
 
 const INDEX_NAME: &str = "catalog.json";
@@ -141,6 +141,9 @@ pub struct TrailTurn {
     pub tool_rounds: Vec<Value>,
     #[serde(default)]
     pub tools: Vec<TrailTool>,
+    /// The provider route switches of the turn, in the order they happened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_switches: Vec<RouteSwitch>,
 }
 
 impl fmt::Debug for TrailTurn {
@@ -156,6 +159,7 @@ impl fmt::Debug for TrailTurn {
             .field("failure_message", &self.failure_message)
             .field("tool_rounds", &self.tool_rounds)
             .field("tools", &self.tools)
+            .field("route_switches", &self.route_switches)
             .finish()
     }
 }
@@ -2637,7 +2641,21 @@ fn read_trail(path: &Path, expected_id: &str) -> io::Result<TrailSnapshot> {
             // Unknown events from the current exchange schema are forward
             // compatible and do not hide known history.
             match record.get("schema").and_then(Value::as_str) {
-                Some(EXCHANGE_SCHEMA) => {}
+                Some(EXCHANGE_SCHEMA) => {
+                    // A switch only informs the user: an unusable record is
+                    // skipped like an unknown event, never a read-only trail.
+                    if event == "route_switch"
+                        && record.get("session_id").and_then(Value::as_str) == Some(expected_id)
+                        && let Some(turn) = record
+                            .get("turn_index")
+                            .and_then(Value::as_u64)
+                            .and_then(|index| turn_mut(&mut turns, &positions, index))
+                        && let Some(mut switch) = RouteSwitch::from_record(&record)
+                    {
+                        redact_route_switch(&mut switch);
+                        turn.route_switches.push(switch);
+                    }
+                }
                 Some(_) => {
                     warnings.push(format!(
                         "line {line_number}: unsupported exchange schema; entry is read-only"
@@ -2725,6 +2743,7 @@ fn read_trail(path: &Path, expected_id: &str) -> io::Result<TrailSnapshot> {
                     failure_message: None,
                     tool_rounds: Vec::new(),
                     tools: Vec::new(),
+                    route_switches: Vec::new(),
                 });
             }
             "tool_round" => {
@@ -2986,6 +3005,38 @@ mod tests {
             .into_iter()
             .map(|event| serde_json::to_string(&event).unwrap() + "\n")
             .collect()
+    }
+
+    #[test]
+    fn trail_turns_carry_their_route_switches_and_skip_unusable_ones() {
+        let scratch = tempdir().unwrap();
+        let id = "sess-12-34";
+        let path = scratch.path().join(format!("{id}.jsonl"));
+        let switch = |reason: Value, turn_index: u64| {
+            json!({"schema":EXCHANGE_SCHEMA,"event":"route_switch","ts_ms":9,"from_model":"primary","to_model":"fallback","reason":reason,"cooldown_until_ms":42,"session_id":id,"turn_index":turn_index})
+                .to_string()
+                + "\n"
+        };
+        let trail = sample_trail(id, "request")
+            + &switch(json!("empty_pool"), 1)
+            + &switch(json!("reason_from_the_future"), 1)
+            + &switch(Value::Null, 1)
+            + &switch(json!("empty_pool"), 7);
+        fs::write(&path, trail).unwrap();
+
+        let snapshot = read_trail(&path, id).unwrap();
+        assert!(!snapshot.read_only, "{:?}", snapshot.warnings);
+        assert!(snapshot.turns[0].route_switches.is_empty());
+        let without = serde_json::to_value(&snapshot.turns[0]).unwrap();
+        assert!(without.get("route_switches").is_none());
+        let with = serde_json::to_value(&snapshot.turns[1]).unwrap();
+        assert_eq!(
+            with["route_switches"],
+            json!([
+                {"from_model":"primary","to_model":"fallback","reason":"empty_pool","cooldown_until_ms":42},
+                {"from_model":"primary","to_model":"fallback","reason":"reason_from_the_future","cooldown_until_ms":42},
+            ])
+        );
     }
 
     #[test]

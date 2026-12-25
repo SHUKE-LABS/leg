@@ -826,6 +826,9 @@ export function startController(view) {
   function applyStreamEvent(event) {
     if (!state.active) return;
     if (state.active.status !== "stopping") state.active.status = "running";
+    // An event the host could not interpret carries only its raw `record`,
+    // even when its name is a known one.
+    if (event.record) return;
     if (event.event === "turn_start") {
       state.active.provider = event.provider || null;
       state.active.model = event.model || null;
@@ -840,6 +843,13 @@ export function startController(view) {
         };
         state.snapshot.session.display["web.turn_metadata"] = metadata;
       }
+    } else if (event.event === "route_switch") {
+      state.active.model = event.to_model;
+      state.active.route_switches = [...(state.active.route_switches || []), {
+        from_model: event.from_model,
+        to_model: event.to_model,
+        reason: event.reason,
+      }];
     } else if (event.event === "text_delta") {
       const text = event.text || "";
       state.active.text += text;
@@ -856,6 +866,7 @@ export function startController(view) {
       const roundIndex = Number.isSafeInteger(event.round_index)
         ? event.round_index
         : (state.active.tool_rounds || []).length;
+      if (event.model) state.active.model = event.model;
       state.active.tool_rounds ||= [];
       state.active.tool_rounds[roundIndex] = {
         content: Array.isArray(event.content) ? event.content : [],
@@ -892,6 +903,8 @@ export function startController(view) {
       state.active.active_tool = null;
     } else if (event.event === "turn_end") {
       state.active.capped = Boolean(event.capped);
+      const servingModel = event.response?.exchange?.exchange?.request?.model;
+      if (servingModel) state.active.model = servingModel;
     }
   }
 
@@ -1101,6 +1114,7 @@ export function startController(view) {
         provider: live?.provider || metadata.provider,
         model: live?.model || metadata.model,
         capped: Boolean(live?.capped || metadata.capped),
+        routeSwitches: (live ? live.route_switches : turn.route_switches) || [],
         toolRounds,
         tools: mergeTurnTools({
           sessionId: session.id,
@@ -1135,6 +1149,7 @@ export function startController(view) {
         provider: state.active.provider || metadata?.provider,
         model: state.active.model || metadata?.model,
         capped: Boolean(state.active.capped || metadata?.capped),
+        routeSwitches: state.active.route_switches || [],
         toolRounds,
         tools: mergeTurnTools({
           sessionId: session.id,
