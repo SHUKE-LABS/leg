@@ -76,15 +76,36 @@ Conventional Commit subject of type `feat` bumps the minor version; every
 other subject bumps patch. The first release uses the current Cargo version
 (`0.1.0`) unchanged.
 
-Maintainers: the release workflow publishes all seven npm packages through
-npm trusted publishing (GitHub OIDC). Configure a GitHub Actions trusted
-publisher for each package on npmjs.com with repository `SHUKE-LABS/leg` and
-set the Trusted Publisher's Workflow filename field to `release.yml` (the
-workflow file is `.github/workflows/release.yml`). The workflow's `publish`
-job must retain `id-token: write`. The workflow deliberately has no token
-fallback. An OIDC error stops the publish step and reports how many packages
-were published, so inspect the exact npm error and repair the
-trusted-publisher or workflow configuration before retrying.
+Maintainers: the default workflow publishes all seven npm packages through
+npm trusted publishing (GitHub OIDC), with the root package on npm `latest` and
+a full GitHub Release. Configure a GitHub Actions trusted publisher for each
+package on npmjs.com with repository `SHUKE-LABS/leg` and set the Trusted
+Publisher's Workflow filename field to `release.yml` (the workflow file is
+`.github/workflows/release.yml`). The workflow's `publish` job must retain
+`id-token: write`. The workflow deliberately has no token fallback. An OIDC
+error stops the publish step and reports how many packages were published, so
+inspect the exact npm error and repair the trusted-publisher or workflow
+configuration before retrying.
+
+To enable test builds and daily stable promotion, first tick **Allow npm
+dist-tag** on the root package's trusted publisher at npmjs.com, then set the
+repository variable `RELEASE_CHANNELS=true`. Each merge then publishes all
+seven packages under npm's `beta` tag and creates a GitHub prerelease without
+moving `latest`. Install that channel with:
+
+```
+npm i -g @shukelabs/leg@beta
+```
+
+At 14:00Z each day, the same workflow promotes the newest release for which
+all seven package versions are served by npm. It moves only the root package's
+`latest` tag because the root pins the exact platform versions, and marks that
+GitHub Release as Latest and non-prerelease. A `workflow_dispatch` can promote
+a named version at any time; an incomplete named version fails rather than
+falling back. A deliberate hold-back is temporary: the next daily promotion
+again advances to the newest complete release. Promotion never creates a tag,
+builds binaries, or runs `npm publish`.
+
 After publishing the six platform packages, the workflow waits up to 30
 minutes for npm to serve every platform version before publishing the root
 package. A timeout names the versions still missing, leaves the root

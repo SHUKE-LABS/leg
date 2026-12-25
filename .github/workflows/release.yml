@@ -3,9 +3,17 @@ name: release
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '0 14 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version to promote, with or without the leading v'
+        required: false
+        type: string
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || 'promotion' }}
   cancel-in-progress: false
 
 permissions:
@@ -13,6 +21,7 @@ permissions:
 
 jobs:
   tag:
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -321,6 +330,7 @@ jobs:
       id-token: write
     env:
       RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+      RELEASE_CHANNELS: ${{ vars.RELEASE_CHANNELS }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -434,13 +444,19 @@ jobs:
               echo "Published GitHub Release ${RELEASE_TAG} already exists; reusing it."
               ;;
             10)
-              gh release create "${RELEASE_TAG}" \
-                --repo "${GITHUB_REPOSITORY}" \
-                --verify-tag \
-                --draft \
-                --title "leg ${RELEASE_TAG}" \
-                --notes-file release-notes/release-notes.md \
+              release_create_args=(
+                gh release create "${RELEASE_TAG}"
+                --repo "${GITHUB_REPOSITORY}"
+                --verify-tag
+                --draft
+                --title "leg ${RELEASE_TAG}"
+                --notes-file release-notes/release-notes.md
                 "${upload_paths[@]}"
+              )
+              if [[ "${RELEASE_CHANNELS:-}" == 'true' ]]; then
+                release_create_args+=(--prerelease)
+              fi
+              "${release_create_args[@]}"
               gh release edit "${RELEASE_TAG}" \
                 --repo "${GITHUB_REPOSITORY}" \
                 --draft=false
@@ -525,4 +541,53 @@ jobs:
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          bash scripts/release.sh publish-npm-packages "${version}" npm-tarballs
+          dist_tag=""
+          if [[ "${RELEASE_CHANNELS:-}" == 'true' ]]; then
+            dist_tag='beta'
+          fi
+          bash scripts/release.sh publish-npm-packages "${version}" npm-tarballs \
+            https://registry.npmjs.org 1800 10 "${dist_tag}"
+
+  promote:
+    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.RELEASE_CHANNELS == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PROMOTE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Node.js and npm registry
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Remove npm token auth for trusted publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npmrc="${NPM_CONFIG_USERCONFIG:?}"
+          sed -i '/:_authToken=/d' "${npmrc}"
+          npm_config_json="$(npm config list --json)"
+          if grep -Fq '_authToken' <<<"${npm_config_json}"; then
+            echo '::error::npm config still contains a token auth entry; refusing non-OIDC promotion'
+            exit 1
+          fi
+      - name: Upgrade npm for trusted publishing (OIDC)
+        run: npm install -g npm@11
+      - name: Check npm dist-tag OIDC support
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_version="$(npm --version)"
+          bash scripts/release.sh validate-npm-dist-tag-version "${npm_version}"
+      - name: Promote the complete release
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/release.sh promote-release \
+            "${GITHUB_REPOSITORY}" "${PROMOTE_VERSION:-}" https://registry.npmjs.org
