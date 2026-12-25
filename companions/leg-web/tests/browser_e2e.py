@@ -3376,6 +3376,176 @@ async def run_session_navigation(
             stop_process(provider, graceful=False)
 
 
+def write_switch_spoiling_supervisor(path: Path, supervisor_bin: Path, flag: Path) -> None:
+    """Write a supervisor that spoils leg's route switch while `flag` exists.
+
+    It also holds back the end of that turn until the flag is removed, so the
+    page can be checked while the turn is live. Otherwise it is the real one.
+    """
+    path.write_text(
+        f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+
+SUPERVISOR, FLAG = {str(supervisor_bin)!r}, {str(flag)!r}
+command = [SUPERVISOR, *sys.argv[1:]]
+if not os.path.exists(FLAG):
+    os.execv(SUPERVISOR, command)
+child = subprocess.Popen(command, stdout=subprocess.PIPE)
+for line in child.stdout:
+    record = json.loads(line)
+    if record.get("event") == "route_switch":
+        record["to_model"] = None
+        line = json.dumps(record).encode() + b"\\n"
+    while record.get("event") == "turn_end" and os.path.exists(FLAG):
+        time.sleep(0.05)
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+sys.exit(child.wait())
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+async def run_fallback_routes(
+    web_bin: Path, leg_bin: Path, supervisor_bin: Path, browser_name: str
+) -> None:
+    """The page names the fallback model that answered, and never its key."""
+    fallback_key = "trial-fallback-not-a-secret"
+    with tempfile.TemporaryDirectory(prefix="leg-web-fallback-e2e-") as root_string:
+        root = Path(root_string)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        unusable_switch = root / "unusable-switch"
+        supervisor_wrapper = root / "supervisor-wrapper"
+        write_switch_spoiling_supervisor(supervisor_wrapper, supervisor_bin, unusable_switch)
+        provider, provider_lines = start_process(
+            [sys.executable, str(FAKE_PROVIDER), "--scenario", "fallback-routes"]
+        )
+        host = None
+        try:
+            provider_line = read_until(provider, provider_lines, "Listening:")
+            provider_url = provider_line.split()[1].removesuffix("/v1/messages")
+            host_env = os.environ.copy()
+            host_env.update(
+                {
+                    "LEG_PROVIDER": "anthropic",
+                    "ANTHROPIC_BASE_URL": provider_url,
+                    "ANTHROPIC_API_KEY": "trial-only-not-a-secret",
+                    "LEG_MODEL": "trial-fixture",
+                    "LEG_MAX_RETRIES": "0",
+                    "LEG_FALLBACK_ROUTES": json.dumps(
+                        [
+                            {
+                                "credential": fallback_key,
+                                "model": "trial-fallback",
+                                "context_window_tokens": 200000,
+                            }
+                        ]
+                    ),
+                }
+            )
+            host, host_lines = start_process(
+                [
+                    str(web_bin),
+                    "--no-open",
+                    "--bind",
+                    "127.0.0.1:0",
+                    "--state-dir",
+                    str(root / "state"),
+                    "--leg-bin",
+                    str(leg_bin),
+                    "--supervisor-bin",
+                    str(supervisor_wrapper),
+                ],
+                cwd=workspace,
+                env=host_env,
+            )
+            launch_line = read_until(host, host_lines, "Open this one-time launch URL:")
+            launch_url = launch_line.split(": ", 1)[1]
+            authority = urlsplit(launch_url).netloc
+
+            async with async_playwright() as playwright:
+                browser, context, persistent_context = await launch_test_browser_context(
+                    playwright, browser_name, root / "browser-profile"
+                )
+                page = await context.new_page()
+                page_errors: list[str] = []
+                page.on("pageerror", lambda error: page_errors.append(str(error)))
+                await page.goto(launch_url, wait_until="load")
+                await page.locator("#workspace-input").fill(str(workspace))
+                await page.get_by_role("button", name="Start conversation").click()
+                await wait_for_keyboard_send_ready(page)
+
+                async def assert_serving_model(turns: int) -> None:
+                    engine = "anthropic · trial-fallback"
+                    notice = "Route switched from trial-fixture to trial-fallback (empty_pool)."
+                    assert await page.locator("#provider-model").inner_text() == engine
+                    replies = page.locator("#messages .message-assistant")
+                    assert await replies.locator(".message-engine").all_inner_texts() == [engine] * turns
+                    for index in range(turns):
+                        notices = replies.nth(index).locator(".route-switch-notice")
+                        assert await notices.all_inner_texts() == [notice]
+
+                async def send(prompt: str, status: str) -> dict[str, object]:
+                    await page.locator("#prompt").fill(prompt)
+                    await send_with_keyboard(page)
+                    await wait_status(page, status)
+                    session_id = await page.evaluate(
+                        "sessionStorage.getItem('leg-web-current-session')"
+                    )
+                    token = await page.evaluate("sessionStorage.getItem('leg-web-launch-token')")
+                    snapshot = host_snapshot(authority, token, session_id)
+                    metadata = snapshot["session"]["display"]["web.turn_metadata"]
+                    assert all(
+                        turn["model"] == "trial-fallback" for turn in metadata.values()
+                    ), metadata
+                    return snapshot
+
+                await send("TRIAL-FALLBACK", "Succeeded")
+                await page.get_by_text("The fallback route answered.", exact=True).wait_for()
+                await assert_serving_model(1)
+                await page.reload(wait_until="load")
+                await wait_for_keyboard_send_ready(page)
+                await page.get_by_text("The fallback route answered.", exact=True).wait_for()
+                await assert_serving_model(1)
+
+                snapshot = await send("TRIAL-FALLBACK-ERROR", "Failed")
+                rejected = page.get_by_text("the fallback route rejected key [REDACTED]")
+                await rejected.first.wait_for()
+                await assert_serving_model(2)
+                assert fallback_key not in await page.content()
+                assert fallback_key not in json.dumps(snapshot)
+
+                # A switch record without a usable model changes nothing live;
+                # the final record still names the model that answered.
+                unusable_switch.touch()
+                await page.locator("#prompt").fill("TRIAL-FALLBACK")
+                await send_with_keyboard(page)
+                live_reply = page.locator("#messages .message-assistant").nth(2)
+                await live_reply.get_by_text("The fallback route answered.", exact=True).wait_for()
+                primary = "anthropic · trial-fixture"
+                assert await page.locator("#provider-model").inner_text() == primary
+                assert await live_reply.locator(".message-engine").inner_text() == primary
+                assert await live_reply.locator(".route-switch-notice").count() == 0
+                unusable_switch.unlink()
+                await wait_status(page, "Succeeded")
+                assert (
+                    await page.locator("#provider-model").inner_text()
+                    == "anthropic · trial-fallback"
+                )
+                assert not page_errors, page_errors
+                status = fixture_status(urlsplit(provider_url).netloc)
+                assert status["input_checks"]["fallback_credential_received"] is True, status
+
+                await context.close()
+                if not persistent_context:
+                    await browser.close()
+        finally:
+            stop_process(host, graceful=True)
+            stop_process(provider, graceful=False)
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", choices=("chromium", "firefox"), default="chromium")
@@ -3390,6 +3560,7 @@ async def main() -> int:
     await run(*binaries, args.browser)
     await run_session_navigation(*binaries, args.browser)
     await run_workspace_browser(*binaries, args.browser)
+    await run_fallback_routes(*binaries, args.browser)
     print(f"leg-web {args.browser} browser E2E passed")
     return 0
 

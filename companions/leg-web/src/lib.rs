@@ -24,7 +24,7 @@ use axum::{Json, Router};
 use fs2::FileExt;
 use leg_ui_client::{
     AttachmentRef, CatalogError, CatalogRunState, CatalogSession, CatalogTurn, ContentBlock,
-    SessionCatalog, SessionCatalogConfig, SessionInterface, StreamEvent, TurnOutcome,
+    RouteSwitch, SessionCatalog, SessionCatalogConfig, SessionInterface, StreamEvent, TurnOutcome,
     TurnStopHandle, turn_fingerprint,
 };
 use serde::{Deserialize, Serialize};
@@ -351,9 +351,13 @@ struct LiveSnapshot {
     status: String,
     started_at_ms: u64,
     provider: Option<String>,
+    /// The model that serves the turn: the configured one until leg reports
+    /// that another route took over.
     model: Option<String>,
     active_tool: Option<Value>,
     tools: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    route_switches: Vec<RouteSwitch>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1888,6 +1892,7 @@ impl HostState {
                 model: None,
                 active_tool: None,
                 tools: Vec::new(),
+                route_switches: Vec::new(),
             });
         }
         let _ = self.append_event(
@@ -2316,6 +2321,8 @@ impl HostState {
         if let Some(observed_at_ms) = observed_at_ms {
             value["observed_at_ms"] = json!(observed_at_ms);
         }
+        let serving_model = event.serving_model();
+        let mut serving_model_changed = false;
         let active_turn_index = {
             let mut runtime = lock(&self.inner.runtime);
             let key = runtime_id(&runtime, ledger_id);
@@ -2327,16 +2334,23 @@ impl HostState {
                 if live.status != "stopping" {
                     live.status = "running".into();
                 }
+                if let Some(model) = serving_model
+                    && live.model.as_deref() != Some(model)
+                {
+                    live.model = Some(model.to_string());
+                    serving_model_changed = true;
+                }
                 match &event {
                     StreamEvent::TurnStart {
                         provider,
-                        model,
                         turn_index,
                         ..
                     } => {
                         live.provider = Some(provider.clone());
-                        live.model = Some(model.clone());
                         live.turn_index = *turn_index;
+                    }
+                    StreamEvent::RouteSwitch { switch, .. } => {
+                        live.route_switches.push(switch.clone());
                     }
                     StreamEvent::TextDelta { text, .. } => live.text.push_str(text),
                     StreamEvent::ToolCall {
@@ -2382,26 +2396,22 @@ impl HostState {
             ..
         } = &event
         {
-            let mut metadata = self
-                .inner
-                .catalog
-                .get(session_id)
-                .ok()
-                .and_then(|session| session.display.get("web.turn_metadata").cloned())
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            metadata[turn_index.to_string()] = json!({
-                "provider": provider,
-                "model": model,
-                "started_at_ms": now_millis(),
+            update_turn_metadata(&self.inner.catalog, session_id, *turn_index, |entry| {
+                *entry = json!({
+                    "provider": provider,
+                    "model": model,
+                    "started_at_ms": now_millis(),
+                });
             });
-            let _ = self.inner.catalog.save_display_metadata(
-                session_id,
-                "web.turn_metadata".into(),
-                metadata,
-            );
         }
         match &event {
+            StreamEvent::RouteSwitch { .. } | StreamEvent::ToolRound { .. } => {
+                if serving_model_changed && let Some(turn_index) = active_turn_index {
+                    update_turn_metadata(&self.inner.catalog, session_id, turn_index, |entry| {
+                        entry["model"] = json!(serving_model);
+                    });
+                }
+            }
             StreamEvent::ToolCall { tool_use_id, .. } => {
                 if let (Some(turn_index), Some(observed_at_ms)) =
                     (active_turn_index, observed_at_ms)
@@ -2435,28 +2445,12 @@ impl HostState {
                 turn_index: Some(turn_index),
                 ..
             } => {
-                let mut metadata = self
-                    .inner
-                    .catalog
-                    .get(session_id)
-                    .ok()
-                    .and_then(|session| session.display.get("web.turn_metadata").cloned())
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
-                let entry = metadata
-                    .as_object_mut()
-                    .expect("turn metadata is an object")
-                    .entry(turn_index.to_string())
-                    .or_insert_with(|| json!({}));
-                if !entry.is_object() {
-                    *entry = json!({});
-                }
-                entry["capped"] = json!(capped);
-                let _ = self.inner.catalog.save_display_metadata(
-                    session_id,
-                    "web.turn_metadata".into(),
-                    metadata,
-                );
+                update_turn_metadata(&self.inner.catalog, session_id, *turn_index, |entry| {
+                    entry["capped"] = json!(capped);
+                    if let Some(model) = serving_model {
+                        entry["model"] = json!(model);
+                    }
+                });
             }
             _ => {}
         }
@@ -2735,7 +2729,16 @@ fn stream_event_value(event: &StreamEvent) -> Value {
             seq,
             round_index,
             content,
-        } => json!({"event":"tool_round","seq":seq,"round_index":round_index,"content":content}),
+            model,
+        } => {
+            json!({"event":"tool_round","seq":seq,"round_index":round_index,"content":content,"model":model})
+        }
+        StreamEvent::RouteSwitch { seq, switch } => {
+            let mut value = json!(switch);
+            value["event"] = json!("route_switch");
+            value["seq"] = json!(seq);
+            value
+        }
         StreamEvent::ToolCall {
             seq,
             round_index,
@@ -2768,6 +2771,27 @@ fn stream_event_value(event: &StreamEvent) -> Value {
             json!({"event":event,"seq":seq,"record":record})
         }
     }
+}
+
+/// Changes one turn's entry in the saved `web.turn_metadata` record.
+fn update_turn_metadata(
+    catalog: &SessionCatalog,
+    session_id: &str,
+    turn_index: u64,
+    update: impl FnOnce(&mut Value),
+) {
+    let mut metadata = catalog
+        .get(session_id)
+        .ok()
+        .and_then(|session| session.display.get("web.turn_metadata").cloned())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let entry = &mut metadata[turn_index.to_string()];
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    update(entry);
+    let _ = catalog.save_display_metadata(session_id, "web.turn_metadata".into(), metadata);
 }
 
 fn save_tool_observation(
@@ -3918,6 +3942,98 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_and_live_model_follow_the_route_that_serves_the_turn() {
+        let (host, _temp) = test_host();
+        let id = host
+            .state
+            .inner
+            .catalog
+            .create_draft(SessionInterface::Web, Some("serving-model".into()), None)
+            .unwrap()
+            .id;
+        host.state.ensure_runtime(&id);
+        lock(&host.state.inner.runtime)
+            .sessions
+            .get_mut(&id)
+            .unwrap()
+            .live = Some(LiveSnapshot {
+            turn_id: "turn-switch".into(),
+            turn_index: None,
+            prompt: "hello".into(),
+            text: String::new(),
+            status: "starting".into(),
+            started_at_ms: now_millis(),
+            provider: None,
+            model: None,
+            active_tool: None,
+            tools: Vec::new(),
+            route_switches: Vec::new(),
+        });
+        let record = |event| {
+            host.state
+                .record_stream_event(&id, &id, "turn-switch", event)
+                .unwrap();
+            let snapshot = host.state.snapshot(&id).unwrap();
+            let live = snapshot.active.unwrap();
+            let saved = &snapshot.session.display["web.turn_metadata"]["3"];
+            assert_eq!(saved["provider"], "anthropic");
+            assert_eq!(saved["model"].as_str(), live.model.as_deref());
+            (live.model.unwrap(), live.route_switches)
+        };
+
+        let (model, switches) = record(StreamEvent::TurnStart {
+            seq: 0,
+            request: json!({"schema": "baton.message/v1"}),
+            provider: "anthropic".into(),
+            model: "primary".into(),
+            session_id: Some(id.clone()),
+            turn_index: Some(3),
+        });
+        assert_eq!((model.as_str(), switches.len()), ("primary", 0));
+
+        let switch = RouteSwitch {
+            from_model: "primary".into(),
+            to_model: "fallback".into(),
+            reason: "reason_from_the_future".into(),
+            cooldown_until_ms: None,
+        };
+        let event = StreamEvent::RouteSwitch {
+            seq: 1,
+            switch: switch.clone(),
+        };
+        assert_eq!(
+            stream_event_value(&event),
+            json!({
+                "event": "route_switch",
+                "seq": 1,
+                "from_model": "primary",
+                "to_model": "fallback",
+                "reason": "reason_from_the_future",
+                "cooldown_until_ms": null,
+            })
+        );
+        let (model, switches) = record(event);
+        assert_eq!((model.as_str(), switches), ("fallback", vec![switch]));
+
+        let (model, _) = record(StreamEvent::ToolRound {
+            seq: 2,
+            round_index: 0,
+            content: json!([]),
+            model: Some("round-model".into()),
+        });
+        assert_eq!(model, "round-model");
+
+        let (model, switches) = record(StreamEvent::TurnEnd {
+            seq: 3,
+            response: json!({"exchange": {"exchange": {"request": {"model": "final-model"}}}}),
+            capped: false,
+            session_id: Some(id.clone()),
+            turn_index: Some(3),
+        });
+        assert_eq!((model.as_str(), switches.len()), ("final-model", 1));
+    }
+
+    #[test]
     fn turn_start_metadata_is_kept_in_the_live_and_session_snapshots() {
         let (host, _temp) = test_host();
         let draft = host
@@ -3941,6 +4057,7 @@ mod tests {
                 model: None,
                 active_tool: None,
                 tools: Vec::new(),
+                route_switches: Vec::new(),
             });
         }
 
