@@ -576,6 +576,20 @@ fn main() {
         .expect("make early-exit fixture executable");
 }
 
+/// Writes a supervisor that waits up to 30 s for the native's first output or
+/// exit. The variable reaches only this supervisor, not the parallel tests.
+fn write_patient_supervisor(path: &Path, supervisor: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = format!(
+        "#!/bin/sh\nLEG_UI_TEST_STARTUP_GRACE_MS=30000 exec {} \"$@\"\n",
+        shell_quote(supervisor)
+    );
+    fs::write(path, script).expect("write patient supervisor");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .expect("make patient supervisor executable");
+}
+
 fn write_supervisor_wrapper(path: &Path, supervisor: &Path, started_file: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1267,8 +1281,10 @@ fn early_native_exit_surfaces_bounded_startup_diagnostic() {
     fs::create_dir_all(&cwd).expect("create working directory");
     let leg = scratch.path().join("early-exit-leg");
     write_early_exit_leg(&leg);
+    let supervisor = scratch.path().join("patient-supervisor");
+    write_patient_supervisor(&supervisor, &supervisor_binary());
 
-    let error = match client(Some(leg), &supervisor_binary(), &store).start(TurnRequest::new(
+    let error = match client(Some(leg), &supervisor, &store).start(TurnRequest::new(
         "prompt",
         cwd,
         LegSession::New,
