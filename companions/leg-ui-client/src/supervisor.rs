@@ -238,9 +238,26 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
     let prompt_write = write_turn_input(&mut child_stdin, &request);
     drop(child_stdin);
     if let Err(error) = prompt_write {
+        // Leg usually closed stdin because it already exited, so its own
+        // stderr explains the failure better than the broken pipe does.
         let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("could not send the prompt to leg stdin: {error}"));
+        let status = child
+            .wait()
+            .map_err(|_| format!("could not send the prompt to leg stdin: {error}"))?;
+        let stderr = stderr_thread
+            .take()
+            .map(|thread| thread.join().unwrap_or_default())
+            .unwrap_or_default();
+        if stderr.is_empty() {
+            return Err(format!("could not send the prompt to leg stdin: {error}"));
+        }
+        let (child_code, message) = startup_exit_diagnostic(status, &stderr);
+        write_control(&json!({
+            "_supervisor":"error",
+            "message":message
+        }))
+        .map_err(|error| error.to_string())?;
+        return Ok(child_code);
     }
     // A native that dies at startup must surface a bounded startup
     // diagnostic, not a turn that starts and then fails. The identity
@@ -1102,13 +1119,9 @@ fn drain_capped(mut reader: impl Read, limit: usize) -> Vec<u8> {
     }
 }
 
-fn startup_exit_diagnostic(child: &mut Child, status: std::process::ExitStatus) -> (i32, String) {
+fn startup_exit_diagnostic(status: std::process::ExitStatus, stderr: &[u8]) -> (i32, String) {
     let child_code = exit_code(&status).unwrap_or(1);
-    let stderr = child.stderr.take().expect("leg stderr is piped");
-    let stderr = drain_capped(stderr, crate::client::MAX_DIAGNOSTIC_BYTES);
-    let stderr = redact_credentials(&String::from_utf8_lossy(&stderr));
-    let status = Some(status);
-    let message = crate::client::supervisor_startup_failure_message(&status, stderr.as_bytes());
+    let message = crate::client::supervisor_startup_failure_message(&Some(status), stderr);
     (child_code, message)
 }
 
@@ -1144,17 +1157,17 @@ fn startup_failure(
         .take()
         .map(|thread| thread.join().unwrap_or_default())
         .unwrap_or_default();
-    let stderr = redact_credentials(&String::from_utf8_lossy(&stderr));
-    let message =
-        crate::client::supervisor_startup_failure_message(&Some(status), stderr.as_bytes());
+    let (child_code, message) = startup_exit_diagnostic(status, &stderr);
     write_control(&json!({"_supervisor":"error","message":message}))
         .map_err(|error| error.to_string())?;
-    Ok(exit_code(&status).unwrap_or(1))
+    Ok(child_code)
 }
 
 fn identity_capture_failure(child: &mut Child) -> (i32, String) {
     if let Ok(Some(status)) = child.try_wait() {
-        return startup_exit_diagnostic(child, status);
+        let stderr = child.stderr.take().expect("leg stderr is piped");
+        let stderr = drain_capped(stderr, crate::client::MAX_DIAGNOSTIC_BYTES);
+        return startup_exit_diagnostic(status, &stderr);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1352,7 +1365,12 @@ mod tests {
         let status = child.wait().expect("wait for early-exit fixture");
         let expected_status = format!("Some({status:?})");
 
-        let (code, message) = startup_exit_diagnostic(&mut child, status);
+        let stderr = drain_capped(
+            child.stderr.take().expect("fixture stderr is piped"),
+            crate::client::MAX_DIAGNOSTIC_BYTES,
+        );
+
+        let (code, message) = startup_exit_diagnostic(status, &stderr);
 
         assert_eq!(code, 1);
         assert!(message.contains(&format!(

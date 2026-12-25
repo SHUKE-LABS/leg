@@ -116,7 +116,9 @@ and returns no path, upload token, or image bytes.
 The fixed limits are 10,000,000 base64 bytes per image, 32,000,000 encoded
 image bytes per request, and the equivalent 7,500,000 raw-byte upload bound.
 Staged files expire after 24 hours and are removed on terminal cleanup,
-rejected sends, restart recovery, or session disappearance. Upload and submit
+rejected sends, restart recovery, or session disappearance. A turn that leg
+could not start keeps its staged files, so the next send can use them. Upload
+and submit
 errors use bounded codes such as `attachment_mime_invalid`,
 `attachment_too_large`, `attachment_expired`, and `attachment_missing`; an
 invalid or expired image is shown to the user and is never silently stripped
@@ -162,6 +164,13 @@ while native session creation is serialized. Stop reaches a run during startup
 or binding, and a late binding cannot restart a stopped run. A failed start or
 host restart leaves an incomplete receipt for snapshot and event recovery; the
 host never silently resubmits it.
+
+A startup failure means that leg ended before it sent its first event, for
+example because `LEG_CONTEXT_WINDOW_TOKENS` is not set. The receipt then has
+the reason `startup_failed` and a `message` with leg's own explanation. The
+message puts leg's `error:` line before any warnings, hides credential values,
+and is limited to 600 characters. A run that you stop is not a startup
+failure, nor is one that ends after its first event.
 
 Each accepted run receives a host turn ID. Host event cursors increase
 monotonically per session and are persisted before an event is published. The
@@ -209,6 +218,13 @@ resubmitting the prompt. A send whose HTTP response is lost is reconciled with
 its saved request ID and prompt hash. If the host proves it did not accept the
 send, **Retry same send** reuses that ID and exact text; it never creates a new
 turn automatically.
+
+If leg cannot start a turn, the page shows the reason and puts your prompt and
+its images back in the composer. Fix the problem, then send again. A setting in
+the environment that launched `leg-web` needs a restart of `leg-web`; after a
+restart, attach the images again. If you typed a new draft before the failure
+arrived, the page keeps that draft instead of the earlier prompt. A failed
+**Retry turn** also leaves your draft as it is.
 
 Earlier replies keep their document nodes while a later turn streams, so you
 can keep a link focused and select or copy history as new text arrives. Each
@@ -440,7 +456,8 @@ without prompt replay. CI runs these checks on Linux and macOS; Windows runs
 the Web package tests and builds the host binary. The Chromium browser E2E
 covers exact multiline input and one-submission counts across IME, Enter,
 repeated clicks, network and provider retries, and refresh; live tool activity
-and Stop; safe Markdown output; large tool summaries; history scroll anchoring;
+and Stop; startup failures that return the prompt, its image, and the reason;
+safe Markdown output; large tool summaries; history scroll anchoring;
 and the required viewport sizes. Browser E2E runs with the Playwright-pinned
 Chromium and Firefox builds on Linux; CI also runs the native host checks on
 Linux and macOS. Its unauthenticated and hostile-origin POST attempts must be

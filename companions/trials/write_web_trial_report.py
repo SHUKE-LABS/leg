@@ -27,6 +27,10 @@ BROWSER_E2E_WORKFLOWS = [
         "coverage": "Provisional streamed text, stopping a stalled tool and its child process, host restart during a turn, and retry of an interrupted prompt with the expected request ID.",
     },
     {
+        "name": "Startup failure",
+        "coverage": "A turn that leg cannot start shows leg's reason and restores the prompt and image for a resend, keeps a newer draft, and leaves the draft alone after Retry turn.",
+    },
+    {
         "name": "Provider and tool behavior",
         "coverage": "Provider authentication failure and transient retry, tool-round execution, large tool summaries, and status or timeout handling.",
     },
