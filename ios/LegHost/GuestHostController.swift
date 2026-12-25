@@ -586,7 +586,6 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 #if DEBUG
     /// The bounded DEBUG-only host resize loop used by the tty lock regression.
     private var resizeRaceTask: Task<Void, Never>?
-    private static let resizeRaceIterations = 100_000
 #endif
     private var terminalReady = false
     /// The output the guest produced before the terminal was ready. It is
@@ -1058,13 +1057,15 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// Starts the DEBUG-only resize loop away from the main actor.
     private func startResizeRaceIfRequested() {
         guard options.resizeRace, resizeRaceTask == nil else { return }
-        let iterations = Self.resizeRaceIterations
+        let deadline = Date().addingTimeInterval(45)
         resizeRaceTask = Task.detached(priority: .userInitiated) {
-            for index in 0..<iterations {
-                if Task.isCancelled { return }
+            var index = 0
+            while !Task.isCancelled && Date() < deadline {
                 let columns: Int32 = index.isMultiple(of: 2) ? 80 : 81
                 let rows: Int32 = index.isMultiple(of: 2) ? 24 : 25
                 _ = guest_runtime_resize(columns, rows)
+                index += 1
+                try? await Task.sleep(nanoseconds: 100_000)
             }
         }
     }
@@ -1979,9 +1980,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// Sends text to the guest, the way the software keyboard does.
     func sendInput(_ text: String) {
 #if DEBUG
-        // Start at the first input so the bounded loop overlaps the test's
-        // shell barrier release and its child-reaping loop.
-        startResizeRaceIfRequested()
+        // Start when the barrier input is submitted, so the loop overlaps the
+        // shell's child-reaping loop instead of running while it is in read().
+        if text.contains("\n") || text.contains("\r") {
+            startResizeRaceIfRequested()
+        }
 #endif
         var normalized = text.replacingOccurrences(of: "\n", with: "\r")
         if normalized.isEmpty { return }
