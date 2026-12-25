@@ -994,7 +994,7 @@ release_github_latest_release_tag() {
 
     case "${http_status}" in
         200)
-            tag="$(awk 'BEGIN { body = 0 } body { print; next } /^$/ { body = 1 }' "${response_path}" \
+            tag="$(awk 'BEGIN { body = 0 } body { print; next } /^\r?$/ { body = 1 }' "${response_path}" \
                 | node -e 'const fs = require("node:fs"); const body = fs.readFileSync(0, "utf8"); try { const tag = JSON.parse(body).tag_name; if (tag) process.stdout.write(tag); } catch (_) {}')" || {
                     rm -f -- "${response_path}" "${error_path}"
                     return 2
@@ -1033,6 +1033,25 @@ release_npm_latest_version() {
     version="$(tr -d '[:space:]' <<< "${version}")"
     release_validate_version "${version}" || return 2
     printf '%s\n' "${version}"
+}
+
+release_validate_npm_dist_tag_version() {
+    local npm_version="${1:-}" major="" minor="" patch=""
+
+    [[ "${npm_version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || {
+        printf "release: npm %s is too old for trusted dist-tag promotion; use npm >= 11.21.0 or >= 12.2.0\n" \
+            "${npm_version}" >&2
+        return 1
+    }
+    major="${BASH_REMATCH[1]}"
+    minor="${BASH_REMATCH[2]}"
+    patch="${BASH_REMATCH[3]}"
+    if (( major > 12 || (major == 12 && minor >= 2) || (major == 11 && minor >= 21) )); then
+        return 0
+    fi
+    printf "release: npm %s is too old for trusted dist-tag promotion; use npm >= 11.21.0 or >= 12.2.0\n" \
+        "${npm_version}" >&2
+    return 1
 }
 
 release_npm_package_set_available_strict() {
@@ -1155,12 +1174,12 @@ release_promote_release() {
     if [[ "${npm_latest}" == "${version}" ]]; then
         printf "npm latest is already %s; skipping dist-tag update\n" "${version}"
     else
-        npm dist-tag add "@shukelabs/leg@${version}" latest --registry "${registry_url}"
+        npm dist-tag add "@shukelabs/leg@${version}" latest --registry "${registry_url}" || return 2
     fi
     if [[ "${github_latest}" == "${tag}" ]]; then
         printf "GitHub Latest is already %s; skipping release update\n" "${tag}"
     else
-        gh release edit "${tag}" --repo "${repository}" --prerelease=false --latest
+        gh release edit "${tag}" --repo "${repository}" --prerelease=false --latest || return 2
     fi
 }
 
@@ -2374,6 +2393,7 @@ usage:
   scripts/release.sh npm-checksums <tarball-dir> <checksum-path>
   scripts/release.sh publish-npm-packages <version> <tarball-dir> [registry-url] [wait-seconds] [poll-seconds] [dist-tag]
   scripts/release.sh prepare-github-release <repository> <tag>
+  scripts/release.sh validate-npm-dist-tag-version <npm-version>
   scripts/release.sh select-promotion-version <repository> [version] [registry-url]
   scripts/release.sh promote-release <repository> [version] [registry-url]
   scripts/release.sh ish-bundle <version> <binaries-dir> <archive-path>
@@ -2440,6 +2460,9 @@ release_main() {
             ;;
         prepare-github-release)
             release_github_prepare_release "${1:-}" "${2:-}"
+            ;;
+        validate-npm-dist-tag-version)
+            release_validate_npm_dist_tag_version "${1:-}"
             ;;
         select-promotion-version)
             release_select_promotion_version "${1:-}" "${2:-}" "${3:-}"

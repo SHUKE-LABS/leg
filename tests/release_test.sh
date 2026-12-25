@@ -308,22 +308,17 @@ make_fake_promotion_github_cli() {
         '[[ "${1:-}" == api ]] || exit 0' \
         'if [[ "$*" == *"/releases/latest"* ]]; then' \
         '    if [[ -n "${FAKE_GH_LATEST_ERROR:-}" ]]; then' \
-        '        echo "HTTP/2 500 Internal Server Error"' \
-        '        echo' \
-        '        echo "{}"' \
+        '        printf "HTTP/2 500 Internal Server Error\\r\\n\\r\\n{}\\r\\n"' \
         '        exit 1' \
         '    fi' \
         '    latest="${FAKE_GH_LATEST_TAG:-}"' \
         '    [[ -z "${FAKE_GH_STATE:-}" || ! -f "${FAKE_GH_STATE}" ]] || latest="$(<"${FAKE_GH_STATE}")"' \
         '    if [[ -z "${latest}" ]]; then' \
-        '        echo "HTTP/2 404 Not Found"' \
-        '        echo' \
-        '        echo "{}"' \
+        '        printf "HTTP/2 404 Not Found\\r\\n\\r\\n{}\\r\\n"' \
         '        exit 1' \
         '    fi' \
-        '    echo "HTTP/2 200 OK"' \
-        '    echo' \
-        '    echo "{\"tag_name\":\"${latest}\"}"' \
+        '    printf "HTTP/2 200 OK\\r\\n\\r\\n"' \
+        '    printf "%s\\r\\n" "{\"tag_name\":\"${latest}\"}"' \
         '    exit 0' \
         'fi' \
         'if [[ "$*" == *"/releases?per_page=100"* ]]; then' \
@@ -1627,7 +1622,7 @@ test_promotion_selects_newest_complete_release() (
     local repo selected
     repo="$(mktemp -d)"
     trap 'rm -rf "${repo}"' EXIT
-    setup_promotion_fixture "${repo}" 0.4.23 v0.4.24 $'v0.4.26\nv0.4.25\nv0.4.24'
+    setup_promotion_fixture "${repo}" 0.4.23 v0.4.24 $'v0.4.9\nv0.4.24\nv0.4.26'
     make_fake_registry_available "${repo}/available" 0.4.26 0.4.24
 
     selected="$(release_select_promotion_version owner/repo '' https://fake.registry)"
@@ -1644,6 +1639,56 @@ test_promotion_falls_back_from_incomplete_newest_release() (
 
     selected="$(release_select_promotion_version owner/repo '' https://fake.registry)"
     assert_eq 0.4.24 "${selected}" "promotion falls back to the current complete release"
+)
+
+test_promotion_skips_incomplete_newest_to_intermediate_complete_release() (
+    set -euo pipefail
+    local repo selected
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.23 v0.4.24 $'v0.4.26\nv0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.25 0.4.24
+
+    selected="$(release_select_promotion_version owner/repo '' https://fake.registry)"
+    assert_eq 0.4.25 "${selected}" \
+        "promotion skips an incomplete newest release and chooses the intermediate complete one"
+)
+
+test_promotion_promotes_explicit_holdback_version() (
+    set -euo pipefail
+    local repo repo_with_v
+    repo="$(mktemp -d)"
+    repo_with_v="$(mktemp -d)"
+    trap 'rm -rf "${repo}" "${repo_with_v}"' EXIT
+
+    setup_promotion_fixture "${repo}" 0.4.25 v0.4.25 $'v0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.24
+    release_promote_release owner/repo 0.4.24 https://fake.registry >/dev/null
+    grep -F '@shukelabs/leg@0.4.24 latest' "${repo}/state/dist-tag.log" >/dev/null || \
+        fail "a named older version moves npm latest"
+    grep -F 'release edit v0.4.24' "${repo}/gh.log" | \
+        grep -F -- '--prerelease=false --latest' >/dev/null || \
+        fail "a named older version moves GitHub Latest"
+
+    setup_promotion_fixture "${repo_with_v}" 0.4.25 v0.4.25 $'v0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo_with_v}/available" 0.4.24
+    assert_eq 0.4.24 \
+        "$(release_select_promotion_version owner/repo v0.4.24 https://fake.registry)" \
+        "a named version accepts the leading v"
+)
+
+test_npm_dist_tag_version_floor() (
+    set -euo pipefail
+    local version status
+
+    for version in 11.20.0 12.1.9 10.99.0; do
+        status=0
+        release_validate_npm_dist_tag_version "${version}" >/dev/null 2>&1 || status="$?"
+        assert_rc_nonzero "${status}"
+    done
+    for version in 11.21.0 11.22.4 12.2.0 13.0.0; do
+        release_validate_npm_dist_tag_version "${version}" >/dev/null
+    done
 )
 
 test_promotion_repairs_npm_when_github_is_already_latest() (
@@ -1970,6 +2015,9 @@ tests=(
     test_npm_publish_wait_retries_transient_registry_error
     test_promotion_selects_newest_complete_release
     test_promotion_falls_back_from_incomplete_newest_release
+    test_promotion_skips_incomplete_newest_to_intermediate_complete_release
+    test_promotion_promotes_explicit_holdback_version
+    test_npm_dist_tag_version_floor
     test_promotion_repairs_npm_when_github_is_already_latest
     test_promotion_repairs_github_when_npm_is_already_latest
     test_promotion_is_idempotent_after_the_target_is_latest

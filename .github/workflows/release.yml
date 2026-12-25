@@ -584,18 +584,7 @@ jobs:
         run: |
           set -euo pipefail
           npm_version="$(npm --version)"
-          if ! node - "${npm_version}" <<'NODE'
-          const [version] = process.argv.slice(2);
-          const parts = version.split('.').map(Number);
-          const supported = parts[0] > 12 ||
-            (parts[0] === 12 && parts[1] >= 2) ||
-            (parts[0] === 11 && parts[1] >= 21);
-          process.exit(supported ? 0 : 1);
-          NODE
-          then
-            echo "::error::npm ${npm_version} is too old for trusted dist-tag promotion; use npm >= 11.21.0 or >= 12.2.0"
-            exit 1
-          fi
+          bash scripts/release.sh validate-npm-dist-tag-version "${npm_version}"
       - name: Promote the complete release
         shell: bash
         run: |
