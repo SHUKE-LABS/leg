@@ -133,11 +133,13 @@ final class LegHostUITests: XCTestCase {
     }
 
     /// A host resize must not deadlock with the shell reaping a short-lived
-    /// child. The trap also proves that SIGWINCH reaches the foreground group.
+    /// child. The DEBUG host resize loop makes the lock-order race frequent;
+    /// the trap also proves that SIGWINCH reaches the foreground group.
     func testResizingWhileTheGuestReapsCommandsDoesNotDeadlock() {
         app.terminate()
         app.launchArguments = Self.launchArguments + [
             "-leghost-reset", "-leghost-program", "/bin/sh",
+            "-leghost-resize-race",
             "-leghost-program-script-base64", Self.resizeExitScriptBase64,
         ]
         app.launch()
@@ -154,10 +156,6 @@ final class LegHostUITests: XCTestCase {
                       "the guest terminal size is missing")
 
         app.typeText("go\n")
-        for index in 0..<20 {
-            XCUIDevice.shared.orientation = index.isMultiple(of: 2) ? .landscapeLeft : .portrait
-            usleep(300_000)
-        }
 
         XCTAssertTrue(app.staticTexts["guest-exited"].waitForExistence(timeout: 60),
                       "the guest shell did not exit after the resize loop")
