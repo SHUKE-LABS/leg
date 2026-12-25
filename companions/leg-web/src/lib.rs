@@ -6797,7 +6797,10 @@ fn main() {
         let path = fixture_dir.join(format!("{prompt}.id"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if let Ok(id) = fs::read_to_string(&path) {
+            // The fixture creates the file before it writes the ID.
+            if let Ok(id) = fs::read_to_string(&path)
+                && !id.is_empty()
+            {
                 return id;
             }
             assert!(
