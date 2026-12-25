@@ -6841,10 +6841,104 @@ fn main() {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "receipt did not finish: status={status} snapshot={snapshot}"
+                "{}",
+                receipt_timeout_message(host, session_id, request_id, status, &snapshot)
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(unix)]
+    fn receipt_timeout_message(
+        host: &Host,
+        session_id: &str,
+        request_id: u64,
+        status: StatusCode,
+        snapshot: &Value,
+    ) -> String {
+        format!(
+            "receipt did not finish: session={session_id:?} request={request_id} \
+             status={status} snapshot={snapshot}\n{}",
+            fixture_logs(host)
+        )
+    }
+
+    /// The logs that the native fixtures write, labelled by file name.
+    #[cfg(unix)]
+    fn fixture_logs(host: &Host) -> String {
+        let fixture_dir = host.inner_state_dir().join("workspace").join("fixture");
+        let logs = [
+            "turns.log",
+            "input.log",
+            "image-input.log",
+            "retry-input.json",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            let bytes = fs::read(fixture_dir.join(name)).ok()?;
+            Some(format!("{name}:\n{}", String::from_utf8_lossy(&bytes)))
+        })
+        .collect::<Vec<_>>();
+        if logs.is_empty() {
+            return format!("no fixture log in {}", fixture_dir.display());
+        }
+        logs.join("\n")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_timeout_names_the_session_the_request_and_each_fixture_log() {
+        let (host, _temp) = test_host();
+        let message = || {
+            receipt_timeout_message(
+                &host,
+                "",
+                7,
+                StatusCode::NOT_FOUND,
+                &json!({"error": "session_not_found"}),
+            )
+        };
+        let fixture_dir = host.inner_state_dir().join("workspace").join("fixture");
+        let without_logs = message();
+        for part in [
+            "session=\"\"",
+            "request=7",
+            "status=404",
+            "session_not_found",
+            &format!("no fixture log in {}", fixture_dir.display()),
+        ] {
+            assert!(without_logs.contains(part), "{part}: {without_logs}");
+        }
+
+        fs::create_dir_all(&fixture_dir).unwrap();
+        let logs = [
+            "turns.log",
+            "input.log",
+            "image-input.log",
+            "retry-input.json",
+        ];
+        for name in logs {
+            fs::write(fixture_dir.join(name), format!("content of {name}")).unwrap();
+        }
+        let with_logs = message();
+        for name in logs {
+            let part = format!("\n{name}:\ncontent of {name}");
+            assert!(with_logs.contains(&part), "{part}: {with_logs}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixture_id_wait_ignores_a_file_that_is_still_empty() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("SLOW.id");
+        fs::write(&path, "").unwrap();
+        let writer = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(50));
+            fs::write(path, "sess-1-2-3").unwrap();
+        });
+        assert_eq!(wait_for_fixture_id(temp.path(), "SLOW").await, "sess-1-2-3");
+        writer.join().unwrap();
     }
 
     impl Host {
