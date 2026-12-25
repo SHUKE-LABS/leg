@@ -85,6 +85,12 @@ job must retain `id-token: write`. The workflow deliberately has no token
 fallback. An OIDC error stops the publish step and reports how many packages
 were published, so inspect the exact npm error and repair the
 trusted-publisher or workflow configuration before retrying.
+After publishing the six platform packages, the workflow waits up to 30
+minutes for npm to serve every platform version before publishing the root
+package. A timeout names the versions still missing, leaves the root
+unpublished, and fails the job. Once the named versions are visible, rerun the
+publish job; it skips versions npm already serves and publishes the missing
+packages and root. An already-published GitHub Release is reused on reruns.
 
 Every published npm package includes `THIRD_PARTY_NOTICES.txt` with the
 licenses of the bundled third-party Rust crates and vendored material.
