@@ -33,6 +33,10 @@ const STARTUP_POLL: Duration = Duration::from_millis(5);
 /// How long the supervisor waits for the output reader to reach the end of
 /// the native's stdout after that native exited inside the startup grace.
 const OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
+/// How many times the supervisor reads the process table before it accepts an
+/// empty one.
+const PROCESS_TABLE_READS: usize = 10;
+const PROCESS_TABLE_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Deserialize)]
 struct StartRequest {
@@ -895,9 +899,32 @@ fn begin_stop(
     *deadline = Some(Instant::now() + STOP_GRACE);
 }
 
+fn process_table() -> System {
+    process_table_from(|| {
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        system
+    })
+}
+
+/// An empty table is a failed read, because this process is always running.
+/// `sysinfo` reports no error for it: on macOS the read fails when many
+/// processes start between its count and its list. Without a retry, a live
+/// native looks absent, and the supervisor kills it before it gets the prompt.
+fn process_table_from(mut read: impl FnMut() -> System) -> System {
+    let mut system = read();
+    for _ in 1..PROCESS_TABLE_READS {
+        if !system.processes().is_empty() {
+            break;
+        }
+        thread::sleep(PROCESS_TABLE_RETRY_DELAY);
+        system = read();
+    }
+    system
+}
+
 fn capture_process_identity(pid: u32) -> Option<ProcessIdentity> {
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    let system = process_table();
     system
         .processes()
         .iter()
@@ -906,8 +933,7 @@ fn capture_process_identity(pid: u32) -> Option<ProcessIdentity> {
 }
 
 fn snapshot_owned_processes(root: &ProcessIdentity) -> HashSet<ProcessIdentity> {
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    let system = process_table();
     let Some((_, process)) = system
         .processes()
         .iter()
@@ -983,8 +1009,7 @@ fn current_identity(identity: &ProcessIdentity) -> bool {
     if identity.owner.inspect() != OwnerState::Alive {
         return false;
     }
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    let system = process_table();
     system.processes().iter().any(|(pid, process)| {
         pid.as_u32() == identity.owner.pid
             && process.status() != ProcessStatus::Zombie
@@ -1346,6 +1371,37 @@ mod tests {
             });
         assert_eq!(result, None);
         assert!(!terminated);
+    }
+
+    #[test]
+    fn an_empty_process_table_is_read_again() {
+        let mut reads = 0;
+        let system = process_table_from(|| {
+            reads += 1;
+            let mut system = System::new();
+            if reads == 3 {
+                system.refresh_processes(ProcessesToUpdate::All, true);
+            }
+            system
+        });
+        assert_eq!(reads, 3);
+        assert!(
+            system
+                .processes()
+                .keys()
+                .any(|pid| pid.as_u32() == std::process::id())
+        );
+    }
+
+    #[test]
+    fn a_process_table_that_stays_empty_stops_at_the_bound() {
+        let mut reads = 0;
+        let system = process_table_from(|| {
+            reads += 1;
+            System::new()
+        });
+        assert_eq!(reads, PROCESS_TABLE_READS);
+        assert!(system.processes().is_empty());
     }
 
     #[cfg(unix)]
