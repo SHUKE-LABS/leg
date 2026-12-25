@@ -205,6 +205,7 @@ make_fake_npm_registry() {
         'state_dir="${FAKE_REGISTRY_STATE:?}"' \
         'version="${FAKE_REGISTRY_VERSION:?}"' \
         'tarball="${@: -1}"' \
+        'case "${tarball}" in /*|./*|../*) ;; *) printf "ambiguous tarball path: %s\\n" "${tarball}" >&2; exit 64 ;; esac' \
         'name="${tarball##*/}"' \
         'printf "%s\\n" "${name}" >>"${state_dir}/publish.log"' \
         'if [[ "${name}" == "shukelabs-leg-${version}.tgz" ]]; then' \
@@ -853,7 +854,7 @@ test_release_github_release_guard_reuses_published_and_cleans_drafts() (
     export FAKE_GH_MODE=draft
     status=0
     release_github_prepare_release owner/repo v0.1.0 || status="$?"
-    assert_eq 1 "${status}" "an incomplete draft requests a fresh release"
+    assert_eq 10 "${status}" "an incomplete draft requests a fresh release"
     grep -F -- '--method DELETE repos/owner/repo/releases/42' "${repo}/gh.log" >/dev/null || \
         fail "the matching incomplete draft is deleted"
 
@@ -1366,8 +1367,10 @@ test_npm_publish_waits_for_registry_visibility() (
     export FAKE_REGISTRY_VERSION="${version}"
     export FAKE_REGISTRY_DELAY_PACKAGE='@shukelabs/leg-linux-x64'
 
-    release_npm_publish_tarballs "${version}" "${repo}/npm-tarballs" \
-        https://fake.registry 5 1 >/dev/null
+    (
+        cd "${repo}"
+        release_npm_publish_tarballs "${version}" npm-tarballs https://fake.registry 5 1
+    ) >/dev/null
     [[ -f "${repo}/state/@shukelabs_leg-linux-x64.visible" ]] || \
         fail "the delayed platform package is eventually observed as served"
     assert_eq "shukelabs-leg-${version}.tgz" "$(tail -n 1 "${repo}/state/publish.log")" \
@@ -1390,7 +1393,7 @@ test_npm_publish_fails_without_publishing_root_when_platform_never_appears() (
     export FAKE_REGISTRY_NEVER_PACKAGE='@shukelabs/leg-linux-arm64'
 
     status=0
-    output="$(release_npm_publish_tarballs "${version}" "${repo}/npm-tarballs" \
+    output="$(cd "${repo}" && release_npm_publish_tarballs "${version}" npm-tarballs \
         https://fake.registry 2 1 2>&1)" || status="$?"
     assert_rc_nonzero "${status}"
     [[ "${output}" == *'@shukelabs/leg-linux-arm64'* ]] || \
@@ -1413,7 +1416,7 @@ test_npm_publish_rerun_skips_served_packages() (
     export FAKE_REGISTRY_STATE="${repo}/state"
     export FAKE_REGISTRY_VERSION="${version}"
 
-    output="$(release_npm_publish_tarballs "${version}" "${repo}/npm-tarballs" \
+    output="$(cd "${repo}" && release_npm_publish_tarballs "${version}" npm-tarballs \
         https://fake.registry 5 1)"
     [[ "${output}" == *'@shukelabs/leg-linux-x64@0.4.25 is already served'* ]] || \
         fail "a served platform package is skipped on rerun"

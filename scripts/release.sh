@@ -699,7 +699,7 @@ release_github_delete_tag_drafts() {
     done <<< "${draft_ids}"
 }
 
-# Return 0 when a published release exists, 1 when a fresh release should be
+# Return 0 when a published release exists, 10 when a fresh release should be
 # created, and 2 for an API failure. Drafts are safe to remove only after the
 # published-tag lookup has returned 404.
 release_github_prepare_release() {
@@ -712,7 +712,7 @@ release_github_prepare_release() {
             ;;
         1)
             release_github_delete_tag_drafts "${repository}" "${tag}" || return 2
-            return 1
+            return 10
             ;;
         *)
             return "${state}"
@@ -757,6 +757,30 @@ release_npm_package_available() {
         --location --silent --show-error --output /dev/null --write-out '%{http_code}' \
         "${registry_url%/}/${package_name}/${version}")" || status='000'
     [[ "${status}" == '200' ]]
+}
+
+# Return 0 when a package version is already served, 1 after a successful
+# publish, and 2 or 3 for a publish or registry-helper failure respectively.
+release_npm_publish_one() {
+    local package_name="${1:-}" version="${2:-}" tarball_path="${3:-}"
+    local registry_url="${4:-https://registry.npmjs.org}" status=0
+
+    status=0
+    release_npm_package_available "${package_name}" "${version}" "${registry_url}" || status="$?"
+    case "${status}" in
+        0)
+            printf "npm package %s@%s is already served; skipping %s\n" \
+                "${package_name}" "${version}" "${tarball_path##*/}"
+            return 0
+            ;;
+        1)
+            npm publish --access public --ignore-scripts "${tarball_path}" && return 1
+            return 2
+            ;;
+        *)
+            return 3
+            ;;
+    esac
 }
 
 release_npm_wait_for_platform_packages() {
@@ -807,7 +831,7 @@ release_npm_publish_tarballs() {
     local version="${1:-}" tarball_dir="${2:-}"
     local registry_url="${3:-https://registry.npmjs.org}"
     local wait_limit_seconds="${4:-1800}" poll_interval_seconds="${5:-10}"
-    local package_key tarball package_name tarball_path status=0
+    local package_key tarball package_name tarball_path status=0 index package_count
     local -a platform_packages=() platform_tarballs=() published=() skipped=()
 
     release_validate_version "${version}" || return 1
@@ -815,6 +839,7 @@ release_npm_publish_tarballs() {
         printf "release: npm tarball directory not found '%s'\n" "${tarball_dir}" >&2
         return 1
     }
+    tarball_dir="$(cd -- "${tarball_dir}" && pwd)" || return 1
     while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
         platform_packages+=("@shukelabs/leg-${package_key}")
         platform_tarballs+=("shukelabs-leg-${package_key}-${version}.tgz")
@@ -829,25 +854,21 @@ release_npm_publish_tarballs() {
             return 1
         }
         status=0
-        release_npm_package_available "${package_name}" "${version}" "${registry_url}" || status="$?"
+        release_npm_publish_one "${package_name}" "${version}" "${tarball_path}" \
+            "${registry_url}" || status="$?"
         case "${status}" in
             0)
                 skipped+=("${tarball}")
-                printf "npm package %s@%s is already served; skipping %s\n" \
-                    "${package_name}" "${version}" "${tarball}"
                 ;;
             1)
-                if npm publish --access public --ignore-scripts "${tarball_path}"; then
-                    published+=("${tarball}")
-                else
-                    echo "::error::npm publish failed after ${#published[@]} of 7 packages"
-                    printf 'published before failure: %s\n' "${published[*]:-none}"
-                    printf 'skipped before failure: %s\n' "${skipped[*]:-none}"
-                    return 1
-                fi
+                published+=("${tarball}")
                 ;;
             *)
-                return "${status}"
+                package_count=$(( ${#platform_tarballs[@]} + 1 ))
+                echo "::error::npm publish failed after ${#published[@]} of ${package_count} packages"
+                printf 'published before failure: %s\n' "${published[*]:-none}"
+                printf 'skipped before failure: %s\n' "${skipped[*]:-none}"
+                return 1
                 ;;
         esac
     done
@@ -862,25 +883,21 @@ release_npm_publish_tarballs() {
         printf "release: npm tarball not found '%s'\n" "${tarball_path}" >&2
         return 1
     }
+    package_count=$(( ${#platform_tarballs[@]} + 1 ))
     status=0
-    release_npm_package_available "${package_name}" "${version}" "${registry_url}" || status="$?"
+    release_npm_publish_one "${package_name}" "${version}" "${tarball_path}" \
+        "${registry_url}" || status="$?"
     case "${status}" in
         0)
-            printf "npm package %s@%s is already served; skipping %s\n" \
-                "${package_name}" "${version}" "${tarball}"
             ;;
         1)
-            if npm publish --access public --ignore-scripts "${tarball_path}"; then
-                published+=("${tarball}")
-            else
-                echo "::error::npm publish failed after ${#published[@]} of 7 packages"
-                printf 'published before failure: %s\n' "${published[*]:-none}"
-                printf 'skipped before failure: %s\n' "${skipped[*]:-none}"
-                return 1
-            fi
+            published+=("${tarball}")
             ;;
         *)
-            return "${status}"
+            echo "::error::npm publish failed after ${#published[@]} of ${package_count} packages"
+            printf 'published before failure: %s\n' "${published[*]:-none}"
+            printf 'skipped before failure: %s\n' "${skipped[*]:-none}"
+            return 1
             ;;
     esac
 }

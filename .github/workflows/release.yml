@@ -433,7 +433,7 @@ jobs:
             0)
               echo "Published GitHub Release ${RELEASE_TAG} already exists; reusing it."
               ;;
-            1)
+            10)
               gh release create "${RELEASE_TAG}" \
                 --repo "${GITHUB_REPOSITORY}" \
                 --verify-tag \
