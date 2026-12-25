@@ -24,11 +24,12 @@ user turn. The registered tools are `read`, `write`, `edit`, and `bash`.
 caller's working directory and OS identity. Its timeout defaults to 120 seconds
 and can be configured with the positive-integer `LEG_BASH_TIMEOUT_SECS`
 environment variable; an explicit per-call timeout overrides that default.
-Timeout results retain partial stdout/stderr, report exit code 124, and
-terminate the shell and descendants after a 50 ms graceful period (Windows
-uses a job object). It stops draining inherited output pipes after a 2-second
-guard. Each output stream is capped at 2000 lines or 50 KB with head/tail
-truncation and an omitted-byte count. The JSON tool result includes wall time,
+Timeout results retain partial stdout/stderr and report exit code 124. A
+timeout or interrupt terminates the shell and descendants, by force after a
+50 ms graceful period (Windows uses a job object); on Unix, background
+processes survive a normal exit. The tool stops draining inherited output pipes
+after a 2-second guard. Each output stream is capped at 2000 lines or 50 KB with
+head/tail truncation and an omitted-byte count. The JSON tool result includes wall time,
 status, exit code, and separate stdout/stderr fields. The tool loop persists
 each dispatched round on the trail
 as a `tool_round` line (the `tool_use` reply's blocks), then per

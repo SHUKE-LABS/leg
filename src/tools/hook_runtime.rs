@@ -830,14 +830,12 @@ printf '{"decision":"allow","extra":"\377"}'
         #[test]
         fn cancellation_stops_and_reaps_the_hook_child() {
             let dir = TempDir::new();
-            let started = dir.0.join("started");
             let finished = dir.0.join("finished");
             let child_pid = dir.0.join("hook-pid");
             let hook = dir.executable(
                 "hanging-hook",
                 &format!(
-                    "printf '%s' started > {}\nprintf '%s' \"$$\" > {}\nsleep 30\nprintf '%s' finished > {}",
-                    quote(&started),
+                    "printf '%s' \"$$\" > {}\nsleep 30\nprintf '%s' finished > {}",
                     quote(&child_pid),
                     quote(&finished)
                 ),
@@ -857,18 +855,22 @@ printf '{"decision":"allow","extra":"\377"}'
                 .expect("start isolated cancellation test process");
 
             let deadline = Instant::now() + Duration::from_secs(5);
-            while (!started.exists() || !child_pid.exists()) && Instant::now() < deadline {
+            // The shell creates the file before it writes the pid, so wait for
+            // the pid and not only for the file.
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&child_pid)
+                    .ok()
+                    .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+                {
+                    break pid;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("hook child did not start");
+                }
                 thread::sleep(Duration::from_millis(10));
-            }
-            if !started.exists() || !child_pid.exists() {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("hook child did not start");
-            }
-            let pid = std::fs::read_to_string(child_pid)
-                .expect("hook pid file")
-                .parse::<libc::pid_t>()
-                .expect("hook pid");
+            };
             if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) } != 0 {
                 let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
                 let _ = child.kill();

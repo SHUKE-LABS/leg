@@ -65,6 +65,16 @@ const SLEEP_TOOL_ROUNDS: [&str; 1] = [
 ];
 
 #[cfg(unix)]
+const SIGTERM_IGNORING_BACKGROUND_ROUNDS: [&str; 1] = [
+    r#"{"content":[{"type":"tool_use","id":"toolu_background","name":"bash","input":{"command":"echo $$ > shell.pid; bash -c 'trap \"\" TERM; echo $$ > sleep.pid; exec sleep 60' >/dev/null 2>&1 & wait","timeout":60}}],"stop_reason":"tool_use"}"#,
+];
+
+#[cfg(unix)]
+const PIPE_HOLDING_BACKGROUND_ROUNDS: [&str; 1] = [
+    r#"{"content":[{"type":"tool_use","id":"toolu_pipes","name":"bash","input":{"command":"echo $$ > shell.pid; bash -c 'trap \"\" TERM; echo $$ > sleep.pid; exec sleep 60' & until [ -s sleep.pid ]; do sleep 0.01; done","timeout":60}}],"stop_reason":"tool_use"}"#,
+];
+
+#[cfg(unix)]
 const SECOND_SIGNAL_ROUNDS: [&str; 1] = [
     r#"{"content":[{"type":"tool_use","id":"toolu_second_signal","name":"bash","input":{"command":"trap '' TERM; echo $$ > shell.pid; echo $$ > sleep.pid; exec sleep 60","timeout":60}}],"stop_reason":"tool_use"}"#,
 ];
@@ -1434,12 +1444,32 @@ fn read_pid_file(path: &Path) -> Option<libc::pid_t> {
 }
 
 #[cfg(unix)]
+fn send_signal(pid: libc::pid_t, signal: libc::c_int) {
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "send signal to leg");
+}
+
+#[cfg(unix)]
 fn run_until_bash_signal(
-    mut command: Command,
+    command: Command,
     cwd: &Path,
     input: Option<&str>,
     keep_stdin_open: bool,
     signal: libc::c_int,
+) -> Output {
+    run_until_bash_interrupt(command, cwd, input, keep_stdin_open, |leg_pid| {
+        send_signal(leg_pid, signal);
+    })
+}
+
+/// Runs leg until its bash command has started, then calls `interrupt` with
+/// leg's pid and checks that leg and the command's processes stop in time.
+#[cfg(unix)]
+fn run_until_bash_interrupt(
+    mut command: Command,
+    cwd: &Path,
+    input: Option<&str>,
+    keep_stdin_open: bool,
+    interrupt: impl FnOnce(libc::pid_t),
 ) -> Output {
     let mut child = command
         .stdin(Stdio::piped())
@@ -1480,12 +1510,8 @@ fn run_until_bash_signal(
         thread::sleep(Duration::from_millis(10));
     };
 
+    interrupt(leg_pid);
     let started = Instant::now();
-    assert_eq!(
-        unsafe { libc::kill(leg_pid, signal) },
-        0,
-        "send signal to leg"
-    );
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -1496,7 +1522,7 @@ fn run_until_bash_signal(
         .expect("wait for leg");
     drop(stdin);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(1);
     while process_is_running(sleep_pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -2569,6 +2595,68 @@ fn exchange_event_log_write_failure_warns_without_changing_the_reply() {
     std::fs::remove_dir_all(&cwd).ok();
 }
 
+/// Runs `ask` with the event log on `device`, which `redirect` points at a file
+/// that already ends in an unterminated line, and checks that leg only appends.
+#[cfg(unix)]
+fn assert_redirected_stream_keeps_its_bytes(
+    device: &str,
+    tag: &str,
+    redirect: fn(&mut Command, std::fs::File),
+) {
+    const EXISTING: &[u8] = b"build step 1 ok\nrunning leg... ";
+    let (base_url, _) = spawn_sequence_server(&ONE_TEXT_REPLY);
+    let cwd = fixture_dir(tag);
+    let redirected = cwd.join("redirected.log");
+    std::fs::write(&redirected, EXISTING).expect("write the existing log");
+    let append = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&redirected)
+        .expect("open the redirect target for appending");
+
+    let mut cmd = leg(&cwd, &base_url);
+    cmd.env("LEG_EVENT_LOG", device)
+        .args(["ask", "hi"])
+        .stdin(Stdio::null());
+    redirect(&mut cmd, append);
+    let output = cmd.output().expect("run leg");
+
+    let written = std::fs::read(&redirected).expect("read the redirected log");
+    let shown = String::from_utf8_lossy(&written);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "leg ask failed: {stderr}\n{shown}");
+    let appended = written
+        .strip_prefix(EXISTING)
+        .unwrap_or_else(|| panic!("text leg did not write was lost:\n{shown}"));
+    let appended = String::from_utf8_lossy(appended);
+    for event in ["request", "response_ok"] {
+        assert!(
+            appended.contains(&format!("\"event\":\"{event}\"")),
+            "the {event} event must be appended:\n{shown}"
+        );
+    }
+    for text in [&stderr, &shown] {
+        assert!(!text.contains("repair"), "unexpected repair: {text}");
+    }
+
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_event_log_on_a_redirected_stderr_keeps_the_existing_bytes() {
+    assert_redirected_stream_keeps_its_bytes("/dev/stderr", "log-on-stderr", |cmd, file| {
+        cmd.stderr(file);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_event_log_on_a_redirected_stdout_keeps_the_existing_bytes() {
+    assert_redirected_stream_keeps_its_bytes("/dev/stdout", "log-on-stdout", |cmd, file| {
+        cmd.stdout(file);
+    });
+}
+
 #[cfg(unix)]
 fn assert_exchange_interrupt(signal: libc::c_int, exit_code: i32, signal_name: &str, tag: &str) {
     let (base_url, requests) = spawn_sequence_server(&SLEEP_TOOL_ROUNDS);
@@ -2633,6 +2721,51 @@ fn sigterm_stops_bash_and_records_interrupted_outcome() {
 #[test]
 fn sigint_stops_bash_and_records_interrupted_outcome() {
     assert_exchange_interrupt(libc::SIGINT, 130, "SIGINT", "exchange-sigint");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_ask_kills_a_background_process_that_ignores_sigterm() {
+    let (base_url, requests) = spawn_sequence_server(&SIGTERM_IGNORING_BACKGROUND_ROUNDS);
+    let cwd = fixture_dir("ask-sigint-background");
+    let mut cmd = leg(&cwd, &base_url);
+    cmd.args(["ask", "start the server"]);
+
+    let output = run_until_bash_signal(cmd, &cwd, None, false, libc::SIGINT);
+
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+/// The shell has exited and a background process holds its pipes, so leg is
+/// draining them. Stopping leg until the 2-second drain guard has passed makes
+/// the guard and the interrupt fall in the same pass of the run loop.
+#[cfg(unix)]
+#[test]
+fn sigint_at_the_pipe_drain_guard_kills_the_background_process() {
+    let (base_url, requests) = spawn_sequence_server(&PIPE_HOLDING_BACKGROUND_ROUNDS);
+    let cwd = fixture_dir("ask-sigint-drain-guard");
+    let mut cmd = leg(&cwd, &base_url);
+    cmd.args(["ask", "start the server"]);
+
+    let output = run_until_bash_interrupt(cmd, &cwd, None, false, |leg_pid| {
+        let shell_pid = read_pid_file(&cwd.join("shell.pid")).expect("shell pid");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // The pid stays valid until leg reaps the shell.
+        while unsafe { libc::kill(shell_pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "leg did not reap the shell");
+            thread::sleep(Duration::from_millis(5));
+        }
+        send_signal(leg_pid, libc::SIGSTOP);
+        thread::sleep(Duration::from_millis(2100));
+        send_signal(leg_pid, libc::SIGINT);
+        send_signal(leg_pid, libc::SIGCONT);
+    });
+
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(&cwd).ok();
 }
 
 #[cfg(unix)]
