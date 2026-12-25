@@ -14,6 +14,15 @@ jobs:
       - name: Report Xcode version
         run: xcodebuild -version
 
+      - name: Configure the ELF linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm_prefix="$(brew --prefix llvm@18)"
+          test -x "${llvm_prefix}/bin/ld.lld"
+          echo "${llvm_prefix}/bin" >>"${GITHUB_PATH}"
+          "${llvm_prefix}/bin/ld.lld" --version
+
       - name: Boot an iPhone simulator
         shell: bash
         run: |
@@ -37,16 +46,29 @@ jobs:
           xcrun simctl bootstatus "${udid}" -b
           echo "SIMULATOR_UDID=${udid}" >>"${GITHUB_ENV}"
 
+      - name: Build the UI tests once
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild build-for-testing \
+            -project ios/LegHost.xcodeproj \
+            -scheme LegHost \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath "${RUNNER_TEMP}/issue-367-derived-data" \
+            -parallel-testing-enabled NO
+
       - name: Repeat the resize/reap regression
         shell: bash
         run: |
           set -uo pipefail
           resize_failures=0
+          infra_failures=0
           for run in 1 2 3; do
             log="${RUNNER_TEMP}/issue-367-resize-${run}.log"
             result="${RUNNER_TEMP}/issue-367-resize-${run}.xcresult"
             rm -rf "${result}"
-            if xcodebuild test \
+            if xcodebuild test-without-building \
                 -project ios/LegHost.xcodeproj \
                 -scheme LegHost \
                 -sdk iphonesimulator \
@@ -59,20 +81,26 @@ jobs:
               echo "resize/reap run ${run}: PASS"
             else
               status=$?
-              resize_failures=$((resize_failures + 1))
-              echo "resize/reap run ${run}: FAIL (exit ${status})"
-              tail -n 160 "${log}"
+              if grep -q "testResizingWhileTheGuestReapsCommandsDoesNotDeadlock" "${log}"; then
+                resize_failures=$((resize_failures + 1))
+                echo "resize/reap run ${run}: FAIL (exit ${status})"
+                tail -n 160 "${log}"
+              else
+                infra_failures=$((infra_failures + 1))
+                echo "resize/reap run ${run}: INFRASTRUCTURE FAILURE; test did not start"
+                tail -n 160 "${log}"
+              fi
             fi
           done
           echo "resize/reap failures: ${resize_failures}/3"
 
-          if rg -q "tty_set_winsize_locked" ios/vendor/ish/fs/tty.c; then
+          if grep -q "tty_set_winsize_locked" ios/vendor/ish/fs/tty.c; then
             shortcut_failures=0
             for run in 1 2 3 4 5 6 7 8 9 10; do
               log="${RUNNER_TEMP}/issue-367-shortcut-${run}.log"
               result="${RUNNER_TEMP}/issue-367-shortcut-${run}.xcresult"
               rm -rf "${result}"
-              if xcodebuild test \
+              if xcodebuild test-without-building \
                   -project ios/LegHost.xcodeproj \
                   -scheme LegHost \
                   -sdk iphonesimulator \
@@ -86,9 +114,15 @@ jobs:
                 echo "Shortcut run ${run}: PASS"
               else
                 status=$?
-                shortcut_failures=$((shortcut_failures + 1))
-                echo "Shortcut run ${run}: FAIL (exit ${status})"
-                tail -n 160 "${log}"
+                if grep -q "testARealShortcutJSONResultCrossesTheHostAndGuestBoundary" "${log}"; then
+                  shortcut_failures=$((shortcut_failures + 1))
+                  echo "Shortcut run ${run}: FAIL (exit ${status})"
+                  tail -n 160 "${log}"
+                else
+                  infra_failures=$((infra_failures + 1))
+                  echo "Shortcut run ${run}: INFRASTRUCTURE FAILURE; test did not start"
+                  tail -n 160 "${log}"
+                fi
               fi
             done
             echo "Shortcut failures: ${shortcut_failures}/10"
@@ -97,7 +131,7 @@ jobs:
             echo "unfixed tty.c detected; skipping the fixed-code Shortcut repeat"
           fi
 
-          if [[ "${resize_failures}" -ne 0 || "${shortcut_failures}" -ne 0 ]]; then
+          if [[ "${resize_failures}" -ne 0 || "${shortcut_failures}" -ne 0 || "${infra_failures}" -ne 0 ]]; then
             exit 1
           fi
 
