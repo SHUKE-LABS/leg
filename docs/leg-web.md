@@ -215,7 +215,8 @@ example `Route switched from claude-opus-4-1 to claude-sonnet-4-5
 replaces its provisional text. Stop interrupts the host-owned run. If the
 browser reloads or the host connection drops, the page reconnects to a snapshot and event cursor without
 resubmitting the prompt. A send whose HTTP response is lost is reconciled with
-its saved request ID and prompt hash. If the host proves it did not accept the
+its saved request ID and prompt hash. If that status check fails, the page
+repeats it until the host answers. If the host proves it did not accept the
 send, **Retry same send** reuses that ID and exact text; it never creates a new
 turn automatically.
 

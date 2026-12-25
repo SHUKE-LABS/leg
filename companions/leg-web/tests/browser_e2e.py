@@ -1839,6 +1839,37 @@ async def run_startup_failure(
                 page = await context.new_page()
                 page_errors: list[str] = []
                 page.on("pageerror", lambda error: page_errors.append(str(error)))
+
+                # This route stays for the whole test. Removing the only route
+                # turns off Playwright's request interception, and a request the
+                # page sends at that moment can hang without reaching the host.
+                drop_next_response = False
+                dropped_statuses: list[int] = []
+
+                async def submit_route(route) -> None:
+                    nonlocal drop_next_response
+                    if not drop_next_response:
+                        await route.continue_()
+                        return
+                    drop_next_response = False
+                    dropped_statuses.append((await route.fetch()).status)
+                    await route.abort()
+
+                await page.route("**/submit", submit_route)
+                open_snapshots: list[object] = []
+
+                def snapshot_ended(request) -> None:
+                    if request in open_snapshots:
+                        open_snapshots.remove(request)
+
+                page.on(
+                    "request",
+                    lambda request: open_snapshots.append(request)
+                    if request.url.endswith("/snapshot")
+                    else None,
+                )
+                page.on("requestfinished", snapshot_ended)
+                page.on("requestfailed", snapshot_ended)
                 await page.goto(launch_url, wait_until="load")
 
                 prompt_box = page.locator("#prompt")
@@ -1869,14 +1900,60 @@ async def run_startup_failure(
                 def provider_requests() -> int:
                     return int(fixture_status(provider_authority)["requests"])
 
+                async def lose_response() -> None:
+                    nonlocal drop_next_response
+                    drop_next_response = True
+                    open_snapshots.clear()
+                    async with page.expect_event(
+                        "requestfailed", lambda request: request.url.endswith("/submit")
+                    ):
+                        await send_with_keyboard(page)
+                    assert dropped_statuses.pop() == 202
+
+                async def expect_send_confirmed() -> None:
+                    """The page found out that the host accepted the send."""
+                    try:
+                        await page.wait_for_function(
+                            "() => document.querySelector('#prompt').value === '' && "
+                            "!Object.keys(sessionStorage).some(key => key.startsWith('leg-web-pending:'))",
+                            timeout=15000,
+                        )
+                    except PlaywrightTimeoutError as error:
+                        state = await page.evaluate(
+                            """() => ({
+                              pending: Object.entries(sessionStorage)
+                                .filter(([key]) => key.startsWith('leg-web-pending:'))
+                                .map(([key, value]) => {
+                                  const { phase, request_id } = JSON.parse(value);
+                                  return { key, phase, request_id };
+                                }),
+                              connection: document.querySelector('#connection-state').textContent,
+                              sendError: document.querySelector('#send-error').textContent,
+                            })"""
+                        )
+                        snapshot = await asyncio.to_thread(
+                            host_snapshot, authority, token, await current_session()
+                        )
+                        host_state = {
+                            key: snapshot.get(key)
+                            for key in ("high_water", "next_request_id", "last_submission")
+                        }
+                        raise AssertionError(
+                            f"the page did not confirm an accepted send: page={state}; host={host_state}; "
+                            f"unfinished snapshot requests={[request.url for request in open_snapshots]}"
+                        ) from error
+
+                async def new_conversation() -> None:
+                    await page.get_by_role("button", name="New", exact=True).click()
+                    await page.locator("#workspace-input").fill(str(workspace))
+                    await page.get_by_role("button", name="Start conversation").click()
+                    await page.locator("#conversation").wait_for(state="visible")
+
                 restored = "Your message is back in the composer"
 
                 # The first prompt of a new conversation.
                 broken.touch()
-                await page.get_by_role("button", name="New", exact=True).click()
-                await page.locator("#workspace-input").fill(str(workspace))
-                await page.get_by_role("button", name="Start conversation").click()
-                await page.locator("#conversation").wait_for(state="visible")
+                await new_conversation()
                 first_prompt = "TRIAL-NAV-SEED: first line\n  second line"
                 await prompt_box.fill(first_prompt)
                 await send_with_keyboard(page)
@@ -1922,23 +1999,6 @@ async def run_startup_failure(
 
                 # The response is lost while the accepted turn is still starting, and
                 # the page reloads before that turn fails.
-                async def send_and_lose_response() -> None:
-                    async def drop_response(route) -> None:
-                        await route.fetch()
-                        await route.abort()
-
-                    await page.route("**/submit", drop_response, times=1)
-                    async with page.expect_event(
-                        "requestfailed", lambda request: request.url.endswith("/submit")
-                    ):
-                        await send_with_keyboard(page)
-                    # The page confirmed that the host accepted the send.
-                    await page.wait_for_function(
-                        "() => document.querySelector('#prompt').value === '' && "
-                        "!Object.keys(sessionStorage).some(key => key.startsWith('leg-web-pending:'))",
-                        timeout=15000,
-                    )
-
                 broken.touch()
                 held.touch()
                 await page.locator("#attachment-input").set_input_files(
@@ -1946,7 +2006,8 @@ async def run_startup_failure(
                 )
                 await attachments.wait_for()
                 await prompt_box.fill(image_prompt)
-                await send_and_lose_response()
+                await lose_response()
+                await expect_send_confirmed()
                 await page.reload(wait_until="load")
                 await page.locator("#stop-turn").wait_for(state="visible")
                 held.unlink()
@@ -1987,14 +2048,69 @@ async def run_startup_failure(
 
                 # A lost response for the first prompt of a new conversation.
                 held.touch()
-                await page.get_by_role("button", name="New", exact=True).click()
-                await page.locator("#workspace-input").fill(str(workspace))
-                await page.get_by_role("button", name="Start conversation").click()
-                await page.locator("#conversation").wait_for(state="visible")
+                await new_conversation()
                 await prompt_box.fill(first_prompt)
-                await send_and_lose_response()
+                await lose_response()
+                await expect_send_confirmed()
                 held.unlink()
                 await expect_startup_failure(first_prompt, restored)
+
+                # The first status check after a lost response fails.
+                broken.unlink()
+                held.touch()
+                snapshot_requests = 0
+                second_check = asyncio.Event()
+                release_check = asyncio.Event()
+
+                async def fail_first_check(route) -> None:
+                    nonlocal snapshot_requests
+                    snapshot_requests += 1
+                    if snapshot_requests == 1:
+                        await route.abort()
+                        return
+                    second_check.set()
+                    await release_check.wait()
+                    await route.continue_()
+
+                await wait_for_keyboard_send_ready(page)
+                await page.route("**/snapshot", fail_first_check)
+                await lose_response()
+                # The host gives up on a held turn after 10 s, and that outcome also
+                # makes the page ask for a snapshot.
+                await asyncio.wait_for(second_check.wait(), timeout=5)
+                assert "Checking again" in await send_error.inner_text()
+                release_check.set()
+                await expect_send_confirmed()
+                assert await send_error.is_hidden()
+                await page.unroute("**/snapshot", fail_first_check)
+                held.unlink()
+                await wait_status(page, "Succeeded")
+
+                # The turn starts, and its conversation gets its final ID, while
+                # the first status check is still open.
+                held.touch()
+                await new_conversation()
+                await prompt_box.fill(first_prompt)
+                check_open = asyncio.Event()
+                release_draft_check = asyncio.Event()
+
+                async def hold_draft_check(route) -> None:
+                    check_open.set()
+                    await release_draft_check.wait()
+                    await route.continue_()
+
+                await wait_for_keyboard_send_ready(page)
+                await page.route("**/sessions/draft-*/snapshot", hold_draft_check)
+                await lose_response()
+                await asyncio.wait_for(check_open.wait(), timeout=15)
+                held.unlink()
+                await page.wait_for_function(
+                    "() => sessionStorage.getItem('leg-web-current-session').startsWith('sess-')",
+                    timeout=30000,
+                )
+                release_draft_check.set()
+                await expect_send_confirmed()
+                await wait_status(page, "Succeeded")
 
                 assert not page_errors, page_errors
                 await context.close()

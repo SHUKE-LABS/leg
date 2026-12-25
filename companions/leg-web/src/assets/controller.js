@@ -38,6 +38,8 @@ export function startController(view) {
     switchGeneration: 0,
     reconnecting: false,
     pending: null,
+    // The AbortController of the one scheduled status check, or null.
+    reconcileRetry: null,
     attachments: [],
     attachmentBusy: false,
     attachmentError: "",
@@ -237,7 +239,13 @@ export function startController(view) {
     window.sessionStorage.setItem(storageKey(draftPrefix, state.sessionId), state.draft);
   }
 
+  function cancelReconcileRetry() {
+    state.reconcileRetry?.abort();
+    state.reconcileRetry = null;
+  }
+
   function savePending() {
+    if (!state.pending) cancelReconcileRetry();
     if (!state.sessionId) return;
     if (state.pending) {
       window.sessionStorage.setItem(storageKey(pendingPrefix, state.sessionId), JSON.stringify(state.pending));
@@ -527,6 +535,7 @@ export function startController(view) {
       for (const attachment of state.attachments) revokeAttachmentPreview(attachment);
     }
     const switchGeneration = ++state.switchGeneration;
+    cancelReconcileRetry();
     state.streamGeneration += 1;
     state.streamAbort?.abort();
     state.sessionId = sessionId;
@@ -569,6 +578,7 @@ export function startController(view) {
     } catch (error) {
       if (state.switchGeneration !== switchGeneration || state.sessionId !== sessionId) return;
       if (error.status === 404) {
+        cancelReconcileRetry();
         window.sessionStorage.removeItem(sessionKey);
         window.sessionStorage.removeItem(storageKey(pendingPrefix, sessionId));
         state.sessionId = null;
@@ -583,6 +593,7 @@ export function startController(view) {
       state.loadingSession = false;
       renderAll();
       connectEvents(state.cursor);
+      if (state.pending) void reconcilePending({ sessionId, switchGeneration });
     }
   }
 
@@ -769,8 +780,13 @@ export function startController(view) {
       : null;
     if (sessionId.startsWith("draft-") && boundSessionId && !boundSessionId.startsWith("draft-")) {
       adoptBoundSession(sessionId, boundSessionId, switchGeneration);
-      void refreshSnapshot({ eventsArrived: true, sessionId: boundSessionId, switchGeneration })
-        .catch(() => {});
+      if (state.pending) {
+        // A check still running under the draft ID stops at the new ID.
+        void reconcilePending({ sessionId: boundSessionId, switchGeneration });
+      } else {
+        void refreshSnapshot({ eventsArrived: true, sessionId: boundSessionId, switchGeneration })
+          .catch(() => {});
+      }
     }
     if (!state.active && event.kind === "accepted") {
       const requestId = Number(event.data?.request_id);
@@ -1369,7 +1385,8 @@ export function startController(view) {
       if (!isCurrentSession(sessionId, switchGeneration)) return;
       await acceptSubmission(receipt, pending, { sessionId, switchGeneration });
     } catch (error) {
-      if (!isCurrentSession(sessionId, switchGeneration)) return;
+      // A reset event may already have settled this send.
+      if (state.pending !== pending || !isCurrentSession(sessionId, switchGeneration)) return;
       if (error instanceof HostError) {
         if (error.code === "session_busy") {
           state.pending = null;
@@ -1397,7 +1414,9 @@ export function startController(view) {
         savePending();
         setConnection("Checking send status…", true);
         await reconcilePending({ sessionId, switchGeneration });
-        if (state.pending) showSendError("The send response was lost. The host status was checked; use Retry same send only if it was not accepted.");
+        if (state.pending === pending && !state.reconcileRetry && isCurrentSession(sessionId, switchGeneration)) {
+          showSendError("The send response was lost. The host status was checked; use Retry same send only if it was not accepted.");
+        }
       }
     } finally {
       state.submitting = false;
@@ -1450,14 +1469,31 @@ export function startController(view) {
     if (currentPending?.request_id !== pending.request_id) return;
   }
 
-  async function reconcilePending({ sessionId = state.sessionId, switchGeneration = state.switchGeneration } = {}) {
+  // Makes one attempt. A failed snapshot request schedules the next one, so
+  // no caller waits for the backoff.
+  async function reconcilePending({
+    sessionId = state.sessionId,
+    switchGeneration = state.switchGeneration,
+    retryDelayMs = 400,
+  } = {}) {
     if (!state.pending || !sessionId || !isCurrentSession(sessionId, switchGeneration)) return;
     const pending = state.pending;
+    const isCurrent = () => state.pending === pending && isCurrentSession(sessionId, switchGeneration);
+    cancelReconcileRetry();
     try {
       const snapshot = await refreshSnapshot({ sessionId, switchGeneration });
-      if (!snapshot || !isCurrentSession(sessionId, switchGeneration)) return;
+      if (!snapshot || !isCurrent()) return;
     } catch {
+      if (!isCurrent()) return;
       setConnection("Reconnecting…", true);
+      showSendError("The send response was lost and the host status check failed. Checking again…");
+      cancelReconcileRetry();
+      const retry = new AbortController();
+      state.reconcileRetry = retry;
+      void wait(retryDelayMs, retry.signal).then(() => {
+        if (retry.signal.aborted || !isCurrent()) return;
+        void reconcilePending({ sessionId, switchGeneration, retryDelayMs: Math.min(retryDelayMs * 2, 5000) });
+      });
       return;
     }
     const snapshot = state.snapshot;
@@ -1467,7 +1503,7 @@ export function startController(view) {
         const expectedHash = Number.isSafeInteger(pending.retry_turn_index)
           ? null
           : await promptHash(pending.prompt, pending.content ?? null);
-        if (!isCurrentSession(sessionId, switchGeneration) || state.pending !== pending) return;
+        if (!isCurrent()) return;
         if (expectedHash !== null && receipt.prompt_sha256 !== expectedHash) {
           pending.phase = "conflict";
           pending.retryAllowed = false;
@@ -1578,6 +1614,7 @@ export function startController(view) {
     state.attachmentError = "";
     state.attachmentBusy = false;
     state.switchGeneration += 1;
+    cancelReconcileRetry();
     state.streamGeneration += 1;
     state.streamAbort?.abort();
     state.sessionId = null;
