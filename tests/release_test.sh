@@ -182,8 +182,21 @@ make_fake_npm_registry() {
         'package="${path%/${version}}"' \
         'key="${package//\//_}"' \
         'printf "%s\\n" "${package}" >>"${state_dir}/requests.log"' \
+        'if [[ "${package}" == "${FAKE_REGISTRY_ERROR_ONCE_PACKAGE:-}" && -f "${state_dir}/${key}.published" && ! -f "${state_dir}/${key}.http-error-seen" ]]; then' \
+        '    : >"${state_dir}/${key}.http-error-seen"' \
+        '    printf "500"' \
+        '    exit 0' \
+        'fi' \
+        'if [[ "${package}" == "${FAKE_REGISTRY_ERROR_PACKAGE:-}" ]]; then' \
+        '    printf "500"' \
+        '    exit 0' \
+        'fi' \
         'if [[ -n "${FAKE_REGISTRY_NEVER_PACKAGE:-}" && "${package}" == "${FAKE_REGISTRY_NEVER_PACKAGE}" ]]; then' \
         '    printf "404"' \
+        '    exit 0' \
+        'fi' \
+        'if [[ -n "${FAKE_REGISTRY_AVAILABLE_FILE:-}" && -f "${FAKE_REGISTRY_AVAILABLE_FILE}" ]] && grep -Fqx "${package}|${version}" "${FAKE_REGISTRY_AVAILABLE_FILE}"; then' \
+        '    printf "200"' \
         '    exit 0' \
         'fi' \
         'if [[ ! -f "${state_dir}/${key}.published" ]]; then' \
@@ -203,6 +216,19 @@ make_fake_npm_registry() {
         '#!/usr/bin/env bash' \
         'set -euo pipefail' \
         'state_dir="${FAKE_REGISTRY_STATE:?}"' \
+        'printf "%s\\n" "$*" >>"${state_dir}/npm-commands.log"' \
+        'if [[ "${1:-}" == view ]]; then' \
+        '    latest="${FAKE_NPM_LATEST_VERSION:?}"' \
+        '    [[ ! -f "${state_dir}/npm-latest" ]] || latest="$(<"${state_dir}/npm-latest")"' \
+        '    printf "%s\\n" "${latest}"' \
+        '    exit 0' \
+        'fi' \
+        'if [[ "${1:-}" == dist-tag ]]; then' \
+        '    printf "%s\\n" "$*" >>"${state_dir}/dist-tag.log"' \
+        '    spec="${3:?}"' \
+        '    printf "%s\\n" "${spec##*@}" >"${state_dir}/npm-latest"' \
+        '    exit 0' \
+        'fi' \
         'version="${FAKE_REGISTRY_VERSION:?}"' \
         'tarball="${@: -1}"' \
         'case "${tarball}" in /*|./*|../*) ;; *) printf "ambiguous tarball path: %s\\n" "${tarball}" >&2; exit 64 ;; esac' \
@@ -219,6 +245,19 @@ make_fake_npm_registry() {
         ': >"${state_dir}/${key}.published"' \
         >"${bin}/npm"
     chmod +x "${bin}/npm"
+}
+
+make_fake_registry_available() {
+    local file="${1}" version package_key
+    shift
+
+    : >"${file}"
+    for version in "$@"; do
+        printf '@shukelabs/leg|%s\n' "${version}" >>"${file}"
+        while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
+            printf '@shukelabs/leg-%s|%s\n' "${package_key}" "${version}" >>"${file}"
+        done < <(release_npm_platform_rows)
+    done
 }
 
 make_fake_github_cli() {
@@ -247,6 +286,48 @@ make_fake_github_cli() {
         'fi' \
         'if [[ "${FAKE_GH_MODE}" == draft && "$*" == *"/releases?per_page=100"* ]]; then' \
         '    printf "42\\n"' \
+        '    exit 0' \
+        'fi' \
+        'exit 1' \
+        >"${bin}/gh"
+    chmod +x "${bin}/gh"
+}
+
+make_fake_promotion_github_cli() {
+    local repo="${1}" bin="${1}/bin"
+
+    mkdir -p "${bin}"
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'set -euo pipefail' \
+        'printf "%s\\n" "$*" >>"${FAKE_GH_LOG:?}"' \
+        'if [[ "${1:-}" == release && "${2:-}" == edit ]]; then' \
+        '    [[ -z "${FAKE_GH_STATE:-}" ]] || printf "%s\\n" "${2:?}" >"${FAKE_GH_STATE}"' \
+        '    exit 0' \
+        'fi' \
+        '[[ "${1:-}" == api ]] || exit 0' \
+        'if [[ "$*" == *"/releases/latest"* ]]; then' \
+        '    if [[ -n "${FAKE_GH_LATEST_ERROR:-}" ]]; then' \
+        '        echo "HTTP/2 500 Internal Server Error"' \
+        '        echo' \
+        '        echo "{}"' \
+        '        exit 1' \
+        '    fi' \
+        '    latest="${FAKE_GH_LATEST_TAG:-}"' \
+        '    [[ -z "${FAKE_GH_STATE:-}" || ! -f "${FAKE_GH_STATE}" ]] || latest="$(<"${FAKE_GH_STATE}")"' \
+        '    if [[ -z "${latest}" ]]; then' \
+        '        echo "HTTP/2 404 Not Found"' \
+        '        echo' \
+        '        echo "{}"' \
+        '        exit 1' \
+        '    fi' \
+        '    echo "HTTP/2 200 OK"' \
+        '    echo' \
+        '    echo "{\"tag_name\":\"${latest}\"}"' \
+        '    exit 0' \
+        'fi' \
+        'if [[ "$*" == *"/releases?per_page=100"* ]]; then' \
+        '    echo "${FAKE_GH_RELEASE_TAGS:?}"' \
         '    exit 0' \
         'fi' \
         'exit 1' \
@@ -820,6 +901,10 @@ test_release_workflow_uses_registry_and_release_guards() (
         fail "the workflow calls the shared npm publish helper"
     grep -F 'release_state' "${workflow}" >/dev/null || \
         fail "the workflow handles the release guard result"
+    grep -F "dist_tag='beta'" "${workflow}" >/dev/null || \
+        fail "the workflow selects the beta dist-tag when channels are enabled"
+    grep -F 'release_create_args+=(--prerelease)' "${workflow}" >/dev/null || \
+        fail "the workflow marks beta GitHub Releases as prereleases"
 )
 
 test_release_readme_documents_registry_recovery() (
@@ -831,6 +916,34 @@ test_release_readme_documents_registry_recovery() (
         fail "README documents that timeout leaves the root unpublished"
     grep -F 'skips versions npm already serves' "${ROOT}/README.md" >/dev/null || \
         fail "README documents rerun skipping"
+    grep -F 'Allow npm' "${ROOT}/README.md" >/dev/null || \
+        fail "README documents the npm dist-tag setting"
+    grep -F 'RELEASE_CHANNELS=true' "${ROOT}/README.md" >/dev/null || \
+        fail "README documents the release channel switch"
+    grep -F 'npm i -g @shukelabs/leg@beta' "${ROOT}/README.md" >/dev/null || \
+        fail "README documents beta installation"
+    grep -F '14:00Z' "${ROOT}/README.md" >/dev/null || \
+        fail "README documents the promotion schedule"
+)
+
+test_release_workflow_separates_promotion_triggers() (
+    set -euo pipefail
+    local workflow="${ROOT}/.github/workflows/release.yml" promotion
+
+    grep -F "cron: '0 14 * * *'" "${workflow}" >/dev/null || \
+        fail "release workflow has the daily promotion schedule"
+    grep -F 'workflow_dispatch:' "${workflow}" >/dev/null || \
+        fail "release workflow supports manual promotion"
+    grep -F 'if: ${{ github.event_name == '\''push'\'' }}' "${workflow}" >/dev/null || \
+        fail "tag job runs only for merges"
+    grep -F "group: release-\${{ github.event_name == 'push' && github.ref_name || 'promotion' }}" "${workflow}" >/dev/null || \
+        fail "promotion runs have a separate concurrency group"
+    grep -F 'PROMOTE_VERSION: ${{ inputs.version }}' "${workflow}" >/dev/null || \
+        fail "dispatch input is passed through the promotion environment"
+    promotion="$(sed -n '/^  promote:/,$p' "${workflow}")"
+    [[ "${promotion}" != *'npm publish'* ]] || fail "promotion job does not run npm publish"
+    [[ "${promotion}" != *'create-tag'* ]] || fail "promotion job does not create a tag"
+    [[ "${promotion}" != *'cargo build'* ]] || fail "promotion job does not build binaries"
 )
 
 test_release_github_release_guard_reuses_published_and_cleans_drafts() (
@@ -1432,6 +1545,185 @@ test_npm_publish_rerun_skips_served_packages() (
         fail "the served darwin-arm64 package is not republished"
 )
 
+test_npm_publish_uses_beta_dist_tag() (
+    set -euo pipefail
+    local repo version beta_count
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    version="0.4.25"
+    make_npm_publish_tarballs_fixture "${repo}" "${version}"
+    make_fake_npm_registry "${repo}"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_REGISTRY_STATE="${repo}/state"
+    export FAKE_REGISTRY_VERSION="${version}"
+
+    (
+        cd "${repo}"
+        release_npm_publish_tarballs "${version}" npm-tarballs https://fake.registry 2 0 beta
+    ) >/dev/null
+    beta_count="$(grep -c -- '--tag beta' "${repo}/state/npm-commands.log")"
+    assert_eq 7 "${beta_count}" "every package is published with the beta dist-tag"
+)
+
+test_npm_publish_default_has_no_dist_tag() (
+    set -euo pipefail
+    local repo version status
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    version="0.4.25"
+    make_fake_npm_registry "${repo}"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_REGISTRY_STATE="${repo}/state"
+    export FAKE_REGISTRY_VERSION="${version}"
+
+    status=0
+    release_npm_publish_one '@shukelabs/leg' "${version}" "${repo}/package.tgz" https://fake.registry >/dev/null || status="$?"
+    assert_eq 1 "${status}" "a successful single-package publish keeps its existing return code"
+    ! grep -F -- '--tag' "${repo}/state/npm-commands.log" || \
+        fail "the default publish path does not add a dist-tag"
+)
+
+test_npm_publish_wait_retries_transient_registry_error() (
+    set -euo pipefail
+    local repo version
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    version="0.4.25"
+    make_npm_publish_tarballs_fixture "${repo}" "${version}"
+    make_fake_npm_registry "${repo}"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_REGISTRY_STATE="${repo}/state"
+    export FAKE_REGISTRY_VERSION="${version}"
+    export FAKE_REGISTRY_ERROR_ONCE_PACKAGE='@shukelabs/leg-linux-x64'
+
+    (
+        cd "${repo}"
+        release_npm_publish_tarballs "${version}" npm-tarballs https://fake.registry 3 0
+    ) >/dev/null
+    assert_eq "shukelabs-leg-${version}.tgz" "$(tail -n 1 "${repo}/state/publish.log")" \
+        "a transient registry error during the wait still allows the root publish"
+)
+
+setup_promotion_fixture() {
+    local repo="${1}" npm_latest="${2}" github_latest="${3}" releases="${4}"
+
+    make_fake_npm_registry "${repo}"
+    make_fake_promotion_github_cli "${repo}"
+    : >"${repo}/gh.log"
+    export PATH="${repo}/bin:${PATH}"
+    export FAKE_REGISTRY_STATE="${repo}/state"
+    export FAKE_REGISTRY_VERSION='0.4.25'
+    export FAKE_NPM_LATEST_VERSION="${npm_latest}"
+    export FAKE_GH_LOG="${repo}/gh.log"
+    export FAKE_GH_LATEST_TAG="${github_latest}"
+    export FAKE_GH_RELEASE_TAGS="${releases}"
+    export FAKE_GH_STATE="${repo}/gh-latest"
+    rm -f "${FAKE_GH_STATE}"
+    export FAKE_REGISTRY_AVAILABLE_FILE="${repo}/available"
+}
+
+test_promotion_selects_newest_complete_release() (
+    set -euo pipefail
+    local repo selected
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.23 v0.4.24 $'v0.4.26\nv0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.26 0.4.24
+
+    selected="$(release_select_promotion_version owner/repo '' https://fake.registry)"
+    assert_eq 0.4.26 "${selected}" "promotion selects the newest complete release"
+)
+
+test_promotion_falls_back_from_incomplete_newest_release() (
+    set -euo pipefail
+    local repo selected
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.23 v0.4.24 $'v0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.24
+
+    selected="$(release_select_promotion_version owner/repo '' https://fake.registry)"
+    assert_eq 0.4.24 "${selected}" "promotion falls back to the current complete release"
+)
+
+test_promotion_repairs_npm_when_github_is_already_latest() (
+    set -euo pipefail
+    local repo
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.23 v0.4.24 $'v0.4.24\nv0.4.23'
+    make_fake_registry_available "${repo}/available" 0.4.24
+
+    release_promote_release owner/repo '' https://fake.registry >/dev/null
+    grep -F '@shukelabs/leg@0.4.24 latest' "${repo}/state/dist-tag.log" >/dev/null || \
+        fail "promotion moves npm latest to the selected version"
+    ! grep -F 'release edit' "${repo}/gh.log" || \
+        fail "promotion does not rewrite an already-Latest GitHub release"
+)
+
+test_promotion_repairs_github_when_npm_is_already_latest() (
+    set -euo pipefail
+    local repo
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.25 v0.4.24 $'v0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.25
+
+    release_promote_release owner/repo '' https://fake.registry >/dev/null
+    [[ ! -s "${repo}/state/dist-tag.log" ]] || \
+        fail "promotion does not republish an npm version already on latest"
+    grep -F 'release edit v0.4.25' "${repo}/gh.log" | \
+        grep -F -- '--prerelease=false --latest' >/dev/null || \
+        fail "promotion repairs the GitHub Latest release independently"
+)
+
+test_promotion_is_idempotent_after_the_target_is_latest() (
+    set -euo pipefail
+    local repo edit_count dist_tag_count
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.24 v0.4.25 $'v0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.25 0.4.24
+
+    release_promote_release owner/repo '' https://fake.registry >/dev/null
+    release_promote_release owner/repo '' https://fake.registry >/dev/null
+    dist_tag_count="$(grep -c . "${repo}/state/dist-tag.log" || true)"
+    edit_count="$(grep -c 'release edit' "${repo}/gh.log" || true)"
+    assert_eq 1 "${dist_tag_count}" "repeated promotion does not repeat npm writes"
+    assert_eq 0 "${edit_count}" "repeated promotion does not repeat GitHub writes"
+)
+
+test_promotion_registry_error_is_safe() (
+    set -euo pipefail
+    local repo status
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.23 v0.4.24 $'v0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.24
+    export FAKE_REGISTRY_ERROR_PACKAGE='@shukelabs/leg'
+
+    status=0
+    release_promote_release owner/repo '' https://fake.registry >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+    [[ ! -e "${repo}/state/dist-tag.log" ]] || fail "registry lookup errors do not move npm latest"
+    ! grep -F 'release edit' "${repo}/gh.log" || fail "registry lookup errors do not edit GitHub"
+)
+
+test_promotion_explicit_incomplete_version_fails() (
+    set -euo pipefail
+    local repo status
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    setup_promotion_fixture "${repo}" 0.4.24 v0.4.24 $'v0.4.25\nv0.4.24'
+    make_fake_registry_available "${repo}/available" 0.4.24
+
+    status=0
+    release_promote_release owner/repo v0.4.25 https://fake.registry >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+    [[ ! -e "${repo}/state/dist-tag.log" ]] || fail "an incomplete explicit version is not promoted"
+    ! grep -F 'release edit' "${repo}/gh.log" || fail "an incomplete explicit version is not edited"
+)
+
 # Writes cargo-metadata-shaped JSON for a root crate with one normal, one build,
 # and one dev-only dependency. `alpha` takes the license expression under test.
 make_notice_fixture() {
@@ -1657,6 +1949,7 @@ tests=(
     test_patch_release_updates_manifest_and_lockfile
     test_release_workflow_pushes_the_branch_and_the_tag_atomically
     test_release_workflow_uses_registry_and_release_guards
+    test_release_workflow_separates_promotion_triggers
     test_release_readme_documents_registry_recovery
     test_release_github_release_guard_reuses_published_and_cleans_drafts
     test_atomic_push_leaves_neither_the_commit_nor_the_tag
@@ -1672,6 +1965,16 @@ tests=(
     test_npm_publish_waits_for_registry_visibility
     test_npm_publish_fails_without_publishing_root_when_platform_never_appears
     test_npm_publish_rerun_skips_served_packages
+    test_npm_publish_uses_beta_dist_tag
+    test_npm_publish_default_has_no_dist_tag
+    test_npm_publish_wait_retries_transient_registry_error
+    test_promotion_selects_newest_complete_release
+    test_promotion_falls_back_from_incomplete_newest_release
+    test_promotion_repairs_npm_when_github_is_already_latest
+    test_promotion_repairs_github_when_npm_is_already_latest
+    test_promotion_is_idempotent_after_the_target_is_latest
+    test_promotion_registry_error_is_safe
+    test_promotion_explicit_incomplete_version_fails
     test_third_party_notices_fixture_rendering
     test_third_party_notices_cover_release_graph
     test_web_trial_notices_cover_companion_graph
