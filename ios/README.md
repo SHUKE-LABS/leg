@@ -42,6 +42,14 @@ resize. A second launch verifies the guest bundle marker
 and the four fixed program paths and reuses the root instead of importing it
 again.
 
+The terminal input is not written to the device log: no `NSLog` or `os_log`
+call in `ios/LegHost` takes the text or the bytes of the input, in any build
+configuration. A write that went through whole is not logged at all, a short
+write is logged with the two counts of the bytes, and a write that failed is
+logged with the error code of the runtime. The transcript of a fixture run is
+another thing: it records what the terminal showed, so an input the guest
+echoes back is in it.
+
 ## The state of a session
 
 The guest workspace and the session trail live in the app container, so they

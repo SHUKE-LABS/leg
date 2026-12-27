@@ -37,7 +37,7 @@ done
 expect AA11AA11AA11AA11AA110034 LegHost skills Resources
 expect AA11AA11AA11AA11AA110034 LegHost BridgeSkills Resources
 for file in BridgeCanonicalJSONTests.swift BridgeListenerTests.swift PhotosAdapterTests.swift FilesAdapterTests.swift \
-    GuestSkillInstallerTests.swift ImageAttachmentsTests.swift; do
+    GuestSkillInstallerTests.swift ImageAttachmentsTests.swift GuestInputLogTests.swift; do
     expect EE11EE11EE11EE11EE110041 LegHostTests "${file}" Sources
 done
 for file in BridgeCapabilityUITests.swift SkillRelaunchUITests.swift ImageAttachmentUITests.swift; do
