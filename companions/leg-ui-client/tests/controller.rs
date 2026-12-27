@@ -1651,7 +1651,7 @@ fn catalog_display_process_loops_over_starts_and_probes() {
             }
         }
         iterations += 1;
-        fs::write(&progress, iterations.to_string()).expect("write display progress");
+        write_file_atomically(&progress, &iterations.to_string());
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -1849,7 +1849,7 @@ fn controller_child_entrypoint() {
             ..
         } = event
         {
-            fs::write(pid_dir.join("session.id"), id).expect("record session id");
+            write_file_atomically(&pid_dir.join("session.id"), &id);
         }
     }
     let _ = turn.wait();
@@ -3242,6 +3242,21 @@ fn companion_controller_contract_and_cleanup() {
 #[track_caller]
 fn wait_for_file(path: &Path, timeout: Duration) {
     wait_until(timeout, || path.is_file());
+}
+
+/// Publishes `contents` at `path` in one step, so a reader never observes the
+/// file before its content is complete.
+#[track_caller]
+fn write_file_atomically(path: &Path, contents: &str) {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).expect("create temporary file");
+    temporary
+        .write_all(contents.as_bytes())
+        .expect("write temporary file");
+    temporary.persist(path).expect("publish file");
 }
 
 #[track_caller]
