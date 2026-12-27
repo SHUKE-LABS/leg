@@ -457,6 +457,21 @@ def wait_fixture_count(authority: str, expected: int):
         raise AssertionError(f"{error}; fixture status: {fixture_status(authority)}") from error
 
 
+async def wait_theme_mounted(page, theme_id: str = "default", timeout: int = 15000) -> None:
+    """Wait until the theme fills #theme-root.
+
+    The page's load event does not wait for the theme: the module import and
+    the theme HTML fetch both happen after it, so the page content is empty
+    until the theme mounts.
+    """
+    await page.wait_for_function(
+        "id => { const root = document.querySelector('#theme-root');"
+        "return root?.dataset.themeId === id && root.children.length > 0; }",
+        arg=theme_id,
+        timeout=timeout,
+    )
+
+
 async def wait_status(page, expected: str, timeout: int = 30000) -> None:
     await page.wait_for_function(
         "expected => document.querySelector('#turn-status')?.textContent === expected",
@@ -741,8 +756,19 @@ async def run(
                         await route.continue_()
 
                 await page.route("**/*", local_only)
+
+                # The theme HTML arrives after the page's load event, so delay
+                # it once to keep the mount race deterministic.
+                async def delay_first_theme_html(route):
+                    if not hasattr(delay_first_theme_html, "delayed"):
+                        delay_first_theme_html.delayed = True
+                        await asyncio.sleep(2)
+                    await route.fallback()
+
+                await page.route("**/themes/default.html", delay_first_theme_html)
                 await page.goto(launch_url, wait_until="load")
                 assert await page.title() == "Leg Web"
+                await wait_theme_mounted(page)
                 assert await page.locator(".topbar").count() == 0
                 assert await page.locator(".brand").count() == 0
                 assert await page.locator("select[aria-label='Interface theme']").count() == 0

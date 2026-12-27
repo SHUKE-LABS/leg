@@ -24,11 +24,10 @@ ONE_PIXEL_PNG = base64.b64decode(
 
 
 async def wait_theme(page, theme_id: str) -> None:
+    await common.wait_theme_mounted(page, theme_id)
     await page.wait_for_function(
-        "id => { const root = document.querySelector('#theme-root'); "
-        "const selector = document.querySelector('select[aria-label=\"Interface theme\"]'); "
-        "return root?.dataset.themeId === id && root.children.length > 0 && selector && !selector.disabled; }",
-        arg=theme_id,
+        "() => { const selector = document.querySelector('select[aria-label=\"Interface theme\"]'); "
+        "return selector && !selector.disabled; }",
         timeout=15000,
     )
 
