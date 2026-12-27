@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -121,6 +122,29 @@ class TrialFixtureChecks(unittest.TestCase):
 
         self.assertEqual((request, occurrence), (1, 1))
         self.assertEqual(fixture.status()["pause_gates"], {"1": "waiting"})
+
+    def test_first_chunk_delay_holds_back_the_first_streamed_chunk(self) -> None:
+        fixture = Fixture("paused-live-text", None, first_chunk_delay_ms=400)
+        body = json.dumps(
+            {"stream": True, "messages": [{"role": "user", "content": "paused-live-text"}]}
+        ).encode("utf-8")
+        with running_fixture(fixture) as base_url:
+            request = Request(
+                f"{base_url}/v1/messages",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            started = time.monotonic()
+            with urlopen(request, timeout=30) as response:
+                first_chunk_at = None
+                for raw in response:
+                    line = raw.decode("utf-8")
+                    if "content_block_delta" in line:
+                        first_chunk_at = time.monotonic()
+                        break
+        self.assertIsNotNone(first_chunk_at, "the fixture sent no streamed chunk")
+        self.assertGreaterEqual(first_chunk_at - started, 0.4)
 
 
 if __name__ == "__main__":
