@@ -65,9 +65,10 @@ request.
 
 ## Keyboard guide
 
-Enter inserts a newline; Ctrl-S sends. F3 opens session actions at every size.
-The rail stays hidden at 80 columns and appears from 105 columns; F8 toggles it
-when available. The composer grows with the draft, up to four content rows.
+Enter sends; Alt-Enter or Ctrl-J inserts a newline. F3 opens session actions at
+every size. The rail stays hidden at 80 columns and appears from 105 columns; F8
+toggles it when available. The composer grows with the draft, up to four content
+rows.
 Ctrl-Up/Down focuses the previous or next tool row without editing the draft.
 F4 inspects that call; with no focused tool row, it toggles the latest turn
 inspector. Esc returns from tool details to the same focused row. The inspector

@@ -3351,6 +3351,9 @@ def normalized_workbench_capture(screen: str) -> str:
     lines = []
     for line in screen.splitlines():
         line = re.sub(r"(workspace: ).*?( · catalog: )", r"\1<workspace>\2", line)
+        # A narrow header gives the workspace a row of its own.
+        if " · catalog: " not in line:
+            line = re.sub(r"^(workspace: ).*$", r"\1<workspace>", line)
         line = re.sub(r"(catalog: [^·]+ · )[^ ]+", r"\1<elapsed>", line)
         lines.append(line.rstrip())
     return "\n".join(lines).rstrip() + "\n"
@@ -3651,6 +3654,30 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             assert "Browse/switch sessions" in output.text(), output.text()
             os.write(master_fd, b"\x1b")
             drain_for(master_fd, output, 0.1, child)
+
+            resize_pty(slave_fd, 24, 48)
+            drain_for(master_fd, output, 0.2, child)
+            screen_48 = terminal_screen_text(bytes(output.raw), 24, 48)
+            assert "Alpha draft survives session changes" in screen_48, screen_48
+            assert "bash · exit 7 · check nonzero status" in screen_48, screen_48
+            compare_workbench_capture(
+                "tool-summary-48x24.txt",
+                screen_48,
+                getattr(args, "update_workbench_captures", False),
+            )
+            os.write(master_fd, b"\x1bOQ")
+            read_until(master_fd, child, output, "Command palette")
+            drain_for(master_fd, output, 0.1, child)
+            palette_48 = terminal_screen_text(bytes(output.raw), 24, 48)
+            assert "Exit and save drafts  [Ctrl-C]" in palette_48, palette_48
+            compare_workbench_capture(
+                "command-palette-48x24.txt",
+                palette_48,
+                getattr(args, "update_workbench_captures", False),
+            )
+            os.write(master_fd, b"\x1b")
+            drain_for(master_fd, output, 0.1, child)
+
             resize_pty(slave_fd, 40, 120)
             drain_for(master_fd, output, 0.2, child)
             screen_120 = terminal_screen_text(bytes(output.raw), 40, 120)
@@ -3938,7 +3965,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 columns=79,
             )
             small_screen = terminal_screen_text(bytes(output), 23, 79)
-            assert "Minimum supported size: 80 columns x 24 rows" in small_screen, small_screen
+            assert "Minimum supported size: 48 columns x 24 rows" in small_screen, small_screen
             os.write(master_fd, b"\r")
             read_until_screen_text(
                 master_fd,
@@ -4038,6 +4065,45 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             assert "Sessions" in inspector_screen, inspector_screen
             os.write(master_fd, b"\x1bOS")
             drain_for(master_fd, output, 0.1)
+
+            narrow_prompt = "a prompt from a phone"
+            os.write(master_fd, narrow_prompt.encode())
+            resize_pty(slave_fd, 24, 47)
+            read_until_screen_text(
+                master_fd, child, output, "Terminal too small", rows=24, columns=47
+            )
+            os.write(master_fd, b"\r")
+            read_until_screen_text(
+                master_fd, child, output, "Send rejected", rows=24, columns=47
+            )
+            assert request_status(status_url)["requests"] == 1, (
+                "a send at 47 columns invoked the provider"
+            )
+            resize_pty(slave_fd, 24, 48)
+            read_until_screen_text(
+                master_fd, child, output, narrow_prompt, rows=24, columns=48
+            )
+            os.write(master_fd, b"\r")
+            deadline = time.monotonic() + 8.0
+            while True:
+                drain_for(master_fd, output, 0.1, child)
+                narrow_screen = terminal_screen_text(bytes(output), 24, 48)
+                if (
+                    narrow_screen.count("Outcome: succeeded") == 2
+                    or time.monotonic() >= deadline
+                ):
+                    break
+            assert request_status(status_url)["requests"] == 2, narrow_screen
+            narrow_screen = wait_for_settled_workbench_screen(
+                master_fd, child, output, rows=24, columns=48
+            )
+            assert f"You: {narrow_prompt}" in narrow_screen, narrow_screen
+            assert narrow_screen.count("Outcome: succeeded") == 2, narrow_screen
+            compare_workbench_capture(
+                "workbench-48x24.txt",
+                narrow_screen,
+                getattr(args, "update_workbench_captures", False),
+            )
             os.write(master_fd, b"\x03")
             status = drain_until_exit(master_fd, child, output)
             assert status == 0, f"TUI exit status was {status}"
@@ -4098,7 +4164,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 assert termios.tcgetattr(tty_slave) == original
                 os.close(tty_master)
                 os.close(tty_slave)
-            assert request_status(status_url)["requests"] == 1
+            assert request_status(status_url)["requests"] == 2
         finally:
             if child is not None and child.poll() is None:
                 child.kill()
@@ -4303,7 +4369,7 @@ def main() -> None:
     parser.add_argument(
         "--update-workbench-captures",
         action="store_true",
-        help="rewrite the checked-in 80x24 and 120x40 screen captures",
+        help="rewrite the checked-in 48x24, 80x24, and 120x40 screen captures",
     )
     parser.add_argument(
         "--first-chunk-delay-ms",
