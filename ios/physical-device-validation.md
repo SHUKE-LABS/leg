@@ -108,7 +108,7 @@ the following outcomes:
 | Confirmation and JSON result | The host alert names the registered Shortcut and input summary; approving a deterministic JSON-returning Shortcut gives the same structured object back to the guest |
 | Missing input and refusal | The Skill asks for missing input; denying the alert returns `denied` and no Shortcut run occurs |
 | Callback outcomes | A normal callback, missing result, cancellation, timeout, unknown Shortcut, and unavailable Shortcuts app produce the documented `ok`, `error`, `cancelled`, or `unavailable` mappings |
-| Foreground/background | The host may foreground Shortcuts for the run; backgrounding the host cancels the pending approval or callback |
+| Foreground/background | An approved run opens Shortcuts and its callback reaches the guest in the same session; a run that times out while LegHost is in the background is answered and then shows `IOS_SESSION_INTERRUPTED`; a pending approval does not hold the session |
 
 ### Current-head follow-up attempt
 

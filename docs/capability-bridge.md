@@ -113,8 +113,14 @@ The host limits text and JSON input to 32 KiB, callback results to 32 KiB, and
 callback waits to 30 s. File input is out of scope for this slice because
 Apple's public URL scheme defines no file parameter; the follow-up is tracked
 in [issue #312](https://github.com/SHUKE-LABS/leg/issues/312).
-The host may need to foreground Apple's Shortcuts app; backgrounding the iOS
-host cancels the pending callback.
+A run brings Apple's Shortcuts app to the front, so LegHost goes to the
+background. The host keeps the guest session up there while an approved run
+waits for its callback, for at most the callback wait and the background time
+iOS grants. A callback brings LegHost forward and the session goes on. When the
+last pending run times out or is cancelled by the guest in the background, the
+host answers the guest and then interrupts the session. When iOS ends the
+background time first, the host interrupts the session at once and the run gets
+no answer. A pending confirmation does not hold the session.
 
 There is no private Shortcuts database entitlement and no automatic permission
 grant. The host confirmation is required for every run, and individual
