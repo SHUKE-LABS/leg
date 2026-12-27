@@ -1482,20 +1482,19 @@ fn main() {
 
     // An unrelated session must start while the new session holds its own
     // lock, so this start answers before the release file exists.
-    let mut other_turn = match client(Some(leg.clone()), &supervisor, &store).start(
-        TurnRequest::new(
+    let mut other_turn =
+        match client(Some(leg.clone()), &supervisor, &store).start(TurnRequest::new(
             "unrelated existing session",
             cwd.clone(),
             LegSession::Existing("sess-unrelated-99".into()),
-        ),
-    ) {
-        Ok(turn) => turn,
-        Err(error) => {
-            fs::write(cwd.join("release-preallocated"), "release").unwrap();
-            let _ = new_turn.wait();
-            panic!("unrelated Existing start did not proceed: {error}");
-        }
-    };
+        )) {
+            Ok(turn) => turn,
+            Err(error) => {
+                fs::write(cwd.join("release-preallocated"), "release").unwrap();
+                let _ = new_turn.wait();
+                panic!("unrelated Existing start did not proceed: {error}");
+            }
+        };
     assert_success(
         other_turn
             .wait()
@@ -2570,9 +2569,7 @@ fn delayed_stale_supervisor_and_controller_leave_new_pending_attempt_untouched()
         !old_outcome.contains("Succeeded"),
         "superseded attempt unexpectedly succeeded: {old_outcome}"
     );
-    wait_until(EVENT_WAIT, || {
-        !process_is_running(old_supervisor_pid)
-    });
+    wait_until(EVENT_WAIT, || !process_is_running(old_supervisor_pid));
 
     let pending_index: Value = serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
     let new_attempt = &pending_index["sessions"][&draft_id]["pending_attempt"];
