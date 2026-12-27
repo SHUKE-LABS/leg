@@ -32,8 +32,10 @@
 #include "fs/tty.h"
 #include "kernel/calls.h"
 #include "kernel/fs.h"
+#include "kernel/futex.h"
 #include "kernel/init.h"
 #include "kernel/task.h"
+#include "kernel/time.h"
 #include "util/sync.h"
 
 #if DEBUG
@@ -870,5 +872,119 @@ int guest_runtime_check_exit_walk_race(int rounds, int tasks) {
     }
     free(check.tasks);
     return rounds;
+}
+
+/* The guest page of the futex check: the futex word, the deadline and the
+ * time the guest clock shows. */
+#define FUTEX_CHECK_PAGE 0x10000
+#define FUTEX_CHECK_WORD (FUTEX_CHECK_PAGE << PAGE_BITS)
+#define FUTEX_CHECK_DEADLINE (FUTEX_CHECK_WORD + 16)
+#define FUTEX_CHECK_NOW (FUTEX_CHECK_WORD + 32)
+
+#define FUTEX_CHECK_WAIT_BITSET_PRIVATE (9 | 128)
+#define FUTEX_CHECK_CLOCK_REALTIME 256
+
+/* Longer than every deadline the check is used with. */
+#define FUTEX_CHECK_LIMIT_MS 10000
+
+/* The call runs on a thread of its own, so a wait that never ends fails the
+ * check instead of blocking the host. */
+struct futex_check_call {
+    struct task *task;
+    dword_t op;
+    dword_t value;
+    dword_t bitset;
+    dword_t clock;
+    int64_t start;
+    int result;
+    int64_t elapsed_ns;
+    atomic_bool done;
+};
+
+static int64_t futex_check_now(dword_t clock) {
+    struct timespec_ now = {0};
+    sys_clock_gettime(clock, FUTEX_CHECK_NOW);
+    (void) user_get(FUTEX_CHECK_NOW, now);
+    return (int64_t) now.sec * 1000000000 + now.nsec;
+}
+
+static void *futex_check_run(void *context) {
+    struct futex_check_call *call = context;
+    current = call->task;
+    call->result = (int) sys_futex(FUTEX_CHECK_WORD, call->op, call->value, FUTEX_CHECK_DEADLINE, 0, call->bitset);
+    call->elapsed_ns = futex_check_now(call->clock) - call->start;
+    current = NULL;
+    atomic_store(&call->done, true);
+    return NULL;
+}
+
+int guest_runtime_check_futex_wait_bitset(struct guest_futex_wait_check check, int64_t *elapsed_ns) {
+    int result = 1;
+    struct task *previous = current;
+    struct futex_check_call *call = calloc(1, sizeof(*call));
+    if (call == NULL)
+        return result;
+    struct task *task = task_create_(NULL);
+    if (task == NULL) {
+        free(call);
+        return result;
+    }
+    task_set_mm(task, mm_new());
+    task->sighand = sighand_new();
+    current = task;
+
+    write_wrlock(&task->mem->lock);
+    int err = pt_map_nothing(task->mem, FUTEX_CHECK_PAGE, 1, P_READ | P_WRITE);
+    write_wrunlock(&task->mem->lock);
+    if (err < 0)
+        goto out;
+
+    call->task = task;
+    call->op = FUTEX_CHECK_WAIT_BITSET_PRIVATE | (check.realtime ? FUTEX_CHECK_CLOCK_REALTIME : 0);
+    call->value = check.value;
+    call->bitset = check.bitset;
+    call->clock = check.realtime ? CLOCK_REALTIME_ : CLOCK_MONOTONIC_;
+    call->start = futex_check_now(call->clock);
+    int64_t deadline_ns = call->start + (int64_t) check.deadline_ms * 1000000;
+    struct timespec_ deadline = {
+        .sec = (dword_t) (deadline_ns / 1000000000),
+        .nsec = (dword_t) (deadline_ns % 1000000000),
+    };
+    if (check.raw_deadline)
+        deadline = (struct timespec_) {.sec = check.raw_sec, .nsec = check.raw_nsec};
+    if (user_put(FUTEX_CHECK_DEADLINE, deadline))
+        goto out;
+
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, futex_check_run, call) != 0)
+        goto out;
+
+    /* A wake counts the waiters it ended, so it is repeated until the call
+     * is the one it ended. */
+    bool wake = check.wake;
+    for (int waited_ms = 0; !atomic_load(&call->done); waited_ms++) {
+        if (waited_ms == FUTEX_CHECK_LIMIT_MS) {
+            /* The thread still uses the task and the call, so both stay. */
+            pthread_detach(thread);
+            current = previous;
+            return result;
+        }
+        if (wake && futex_wake(FUTEX_CHECK_WORD, 1) == 1)
+            wake = false;
+        usleep(1000);
+    }
+    pthread_join(thread, NULL);
+    result = call->result;
+    *elapsed_ns = call->elapsed_ns;
+
+out:
+    current = previous;
+    mm_release(task->mm);
+    sighand_release(task->sighand);
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
+    free(call);
+    return result;
 }
 #endif

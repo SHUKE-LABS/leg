@@ -278,3 +278,25 @@ order.
 
 `app/Terminal.m` calls `tty_set_winsize` without taking `tty->lock`; the helper
 owns that lock and delivers `SIGWINCH` after releasing it.
+
+## `kernel/futex.c`: `FUTEX_WAIT_BITSET`
+
+Upstream answers `ENOSYS` to `FUTEX_WAIT_BITSET`. Rust's standard library uses
+it for every timed wait, so a timed wait of the guest returned at once and its
+caller spun until the timeout, with one line in the device log per call.
+
+`sys_futex` implements the operation now:
+
+- The timeout is an absolute deadline on the guest's `CLOCK_MONOTONIC`, or on
+  its `CLOCK_REALTIME` with `FUTEX_CLOCK_REALTIME`. The wait does not report
+  `ETIMEDOUT` before that clock reaches the deadline. A deadline that is not a
+  valid time gets `EINVAL`.
+- Only the match-any bitset (`0xffffffff`) is supported. A zero bitset gets
+  `EINVAL`, any other still gets `ENOSYS`.
+- A realtime clock that is set forward during a wait does not end the wait
+  early: the kernel reads the clock again only when the wait it computed ends.
+
+Two changes reach `FUTEX_WAIT` as well. A waiter that a wake already took off
+the queue returns 0, not `ETIMEDOUT`. The condition of the wait is made with
+`cond_init`, as `util/sync.h` asks; without it a timed wait ends at once when
+the kernel is built on Linux.
