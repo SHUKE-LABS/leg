@@ -55,8 +55,12 @@ use unicode_width::UnicodeWidthStr;
 
 const WARNING: &str = "Leg can run shell commands and modify files as your OS user. The workspace is its working directory, not a sandbox.";
 const WARNING_ACK_KEY: &str = "tui_first_run_warning_acknowledged";
-const MIN_TERMINAL_COLUMNS: u16 = 80;
+const MIN_TERMINAL_COLUMNS: u16 = 48;
 const MIN_TERMINAL_ROWS: u16 = 24;
+/// Narrower frames use the one-column layout with full-frame dialogs.
+const WIDE_LAYOUT_MIN_COLUMNS: u16 = 80;
+const MAX_NARROW_FOOTER_ROWS: usize = 3;
+const NARROW_PALETTE_NOTICE_ROWS: usize = 2;
 const SESSION_RAIL_WIDTH: u16 = 25;
 const SESSION_RAIL_MIN_COLUMNS: u16 = 105;
 const MIN_DOCKED_CONVERSATION_WIDTH: u16 = 60;
@@ -66,7 +70,6 @@ const MAX_TURN_MESSAGES_PER_CYCLE: usize = 64;
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(30);
 const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(34);
 const ACTIVE_CLOCK_INTERVAL: Duration = Duration::from_secs(1);
-const SMALL_TERMINAL_REJECTION: &str = "Send rejected: terminal must be at least 80x24.";
 const ADD_DIR_COMMAND: &str = "/add-dir";
 const ADD_DIR_USAGE: &str =
     "Usage: /add-dir <path> (relative paths start at the primary workspace)";
@@ -1944,9 +1947,9 @@ impl App {
             PaletteAction::Exit if inputs.has_unverified_session_owner => {
                 Some("Session ownership could not be verified.".to_string())
             }
-            PaletteAction::Send if self.terminal_too_small() => {
-                Some("Terminal must be at least 80x24.".to_string())
-            }
+            PaletteAction::Send if self.terminal_too_small() => Some(format!(
+                "Terminal must be at least {MIN_TERMINAL_COLUMNS}x{MIN_TERMINAL_ROWS}."
+            )),
             PaletteAction::Send if inputs.current_busy => {
                 Some("Session has an active turn.".to_string())
             }
@@ -2105,10 +2108,18 @@ impl App {
             self.action_disabled_reason_with_inputs(action, &inputs)
                 .is_none()
         };
-        let mut hints = vec!["F2/Ctrl-P actions".to_string()];
+        let narrow = is_narrow(width.min(u16::MAX as usize) as u16);
+        let actions = if narrow {
+            "F2 actions"
+        } else {
+            "F2/Ctrl-P actions"
+        };
+        let mut hints = vec![actions.to_string()];
         if enabled(PaletteAction::Send) {
             hints.push("Enter send".to_string());
-            hints.push("Alt-Enter/Ctrl-J newline".to_string());
+            if !narrow {
+                hints.push("Alt-Enter/Ctrl-J newline".to_string());
+            }
         }
         hints.push("F1 help".to_string());
         if enabled(PaletteAction::Stop) {
@@ -2150,6 +2161,28 @@ impl App {
             }
         }
         hints.join(" · ")
+    }
+
+    fn footer_text(&self, width: usize) -> String {
+        if self.stop_chooser_open {
+            return "↑/↓ choose background session · Enter stop selected · Esc cancel".to_string();
+        }
+        let detail = self
+            .terminal_detail
+            .as_deref()
+            .or_else(|| (!self.status.is_empty()).then_some(self.status.as_str()))
+            .unwrap_or_default();
+        let blocked_reason = self.terminal_detail.is_some() || self.status_is_blocking();
+        let background = self.background_activity_text();
+        if blocked_reason {
+            detail.to_string()
+        } else if !background.is_empty() {
+            format!("Background: {background} · Ctrl-C choose Stop · F3 sessions")
+        } else if !detail.is_empty() && detail != "Ready" {
+            detail.to_string()
+        } else {
+            self.idle_footer_text(width)
+        }
     }
 
     fn move_palette_selection(&mut self, direction: isize) {
@@ -3154,7 +3187,8 @@ impl App {
         let was_too_small = self.terminal_too_small();
         self.terminal_columns = columns;
         self.terminal_rows = rows;
-        if was_too_small && !self.terminal_too_small() && self.status == SMALL_TERMINAL_REJECTION {
+        if was_too_small && !self.terminal_too_small() && self.status == small_terminal_rejection()
+        {
             self.status = "Ready".to_string();
         }
     }
@@ -3197,7 +3231,7 @@ impl App {
 
     fn submit(&mut self) {
         if self.terminal_too_small() {
-            self.set_blocking_status(SMALL_TERMINAL_REJECTION);
+            self.set_blocking_status(small_terminal_rejection());
             return;
         }
         // `/add-dir` is handled locally, and also while a turn runs: the
@@ -4720,26 +4754,39 @@ fn draw(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 fn draw_workspace(frame: &mut Frame<'_>, app: &App) {
-    let area = centered_rect(88, 42, frame.area());
-    let lines = vec![
-        Line::from("Select an existing workspace directory before starting a turn."),
-        Line::from("Enter a path and press Enter to select it."),
-        Line::from(""),
-        Line::from(format!("Path: {}", app.workspace_input)),
-        Line::from(""),
-        Line::from(sanitize::terminal_safe_text(&app.status)),
+    let area = dialog_rect(88, 42, frame.area());
+    let intro = [
+        "Select an existing workspace directory before starting a turn.",
+        "Enter a path and press Enter to select it.",
     ];
+    let path = format!("Path: {}", app.workspace_input);
+    let mut lines = Vec::new();
+    let (path_row, path_column) = if is_narrow(frame.area().width) {
+        let width = area.width.saturating_sub(2) as usize;
+        for text in intro {
+            lines.extend(wrap_phrases(text, width).into_iter().map(Line::from));
+        }
+        lines.push(Line::from(""));
+        lines.extend(wrap_transcript(&path, width));
+        let column = lines.last().map(Line::width).unwrap_or_default();
+        (lines.len(), column + 1)
+    } else {
+        lines.extend(intro.map(Line::from));
+        lines.push(Line::from(""));
+        lines.push(Line::from(path));
+        (lines.len(), 8 + app.workspace_input.chars().count())
+    };
+    lines.push(Line::from(""));
+    lines.push(Line::from(sanitize::terminal_safe_text(&app.status)));
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title("Workspace"))
+            .block(titled_block(frame.area(), area, "Workspace"))
             .wrap(Wrap { trim: false }),
         area,
     );
-    let x = area
-        .x
-        .saturating_add(8 + app.workspace_input.chars().count() as u16);
-    let y = area.y.saturating_add(4);
+    let x = area.x.saturating_add(path_column as u16);
+    let y = area.y.saturating_add(path_row as u16);
     frame.set_cursor_position((
         x.min(area.right().saturating_sub(2)),
         y.min(area.bottom().saturating_sub(2)),
@@ -4749,9 +4796,9 @@ fn draw_workspace(frame: &mut Frame<'_>, app: &App) {
 fn draw_warning(frame: &mut Frame<'_>, use_color: bool) {
     let terminal_area = frame.area();
     let area = if terminal_area.height < 32 {
-        centered_rect(96, 92, terminal_area)
+        dialog_rect(96, 92, terminal_area)
     } else {
-        centered_rect(96, 46, terminal_area)
+        dialog_rect(96, 46, terminal_area)
     };
     let lines = vec![
         warning_line(use_color),
@@ -4800,10 +4847,12 @@ fn warning_line(use_color: bool) -> Line<'static> {
 fn draw_small_terminal(frame: &mut Frame<'_>, app: &App) {
     let mut lines = vec![
         Line::from("Terminal too small"),
-        Line::from("Minimum supported size: 80 columns x 24 rows."),
+        Line::from(format!(
+            "Minimum supported size: {MIN_TERMINAL_COLUMNS} columns x {MIN_TERMINAL_ROWS} rows."
+        )),
         Line::from("Resize to continue. Draft and active-turn state are preserved."),
     ];
-    if app.status == SMALL_TERMINAL_REJECTION {
+    if app.status == small_terminal_rejection() {
         lines.push(Line::from(app.status.clone()));
     }
     frame.render_widget(
@@ -4818,7 +4867,155 @@ fn draw_small_terminal(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
+const SESSION_PICKER_TITLE: &str = "Sessions · title · workspace · recent · status";
+
+/// One-column session picker: the selected session is shown in full, the others
+/// take two elided rows, and the key hints stay on screen.
+fn draw_narrow_session_picker(frame: &mut Frame<'_>, app: &App) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(2) as usize;
+    let detail_width = width.saturating_sub(4);
+    let visible = app.visible_session_indices();
+    let cursor = if app.picker_searching { "▏" } else { "" };
+    let mut lines = wrap_transcript(&format!("Filter: {}{cursor}", app.session_filter), width);
+    let hints = [
+        "/ filter · ↑/↓ select · Enter reopen · N new · R rename · W workspace",
+        "S search transcript · F3/Esc back · browse is read-only and never sends",
+    ]
+    .iter()
+    .flat_map(|text| wrap_phrases(text, width))
+    .map(Line::from)
+    .collect::<Vec<_>>();
+    if visible.is_empty() {
+        let text = if app.sessions.is_empty() {
+            "No sessions yet. Press N to create one."
+        } else {
+            "No titles match. Press / to edit the filter or Esc to return."
+        };
+        lines.extend(wrap_phrases(text, width).into_iter().map(Line::from));
+    }
+
+    let active_id = app.session_id.as_deref().or(app.draft_id.as_deref());
+    let session_rows = |position: usize| {
+        let session = &app.sessions[visible[position]];
+        let title = sanitize::terminal_safe_text(
+            session
+                .name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("Untitled conversation"),
+        );
+        let current = active_id == Some(session.id.as_str());
+        let state = format!(
+            "[{}]  {}",
+            session_state_label(session),
+            relative_time(session.updated_at_ms)
+        );
+        let workspace = sanitize::terminal_safe_text(
+            &session
+                .cwd
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(workspace not set)".to_string()),
+        );
+        let additions = match session.additional_directories.len() {
+            0 => String::new(),
+            1 => " +1 dir".to_string(),
+            count => format!(" +{count} dirs"),
+        };
+        let turns = format!("{additions} · {} turns", session.turns.len());
+        if position != app.picker_index {
+            let marker = if current { "*" } else { " " };
+            let title_width = width.saturating_sub(4 + UnicodeWidthStr::width(state.as_str()));
+            let path_width = detail_width.saturating_sub(UnicodeWidthStr::width(turns.as_str()));
+            return vec![
+                format!(
+                    "{marker} {}  {state}",
+                    truncate_to_width(&title, title_width)
+                ),
+                format!("    {}{turns}", truncate_to_width(&workspace, path_width)),
+            ];
+        }
+        let mut details = vec![
+            state,
+            format!("{workspace}{turns}"),
+            sanitize::terminal_safe_text(&session.id),
+        ];
+        if current {
+            details.push(format!(
+                "model: {}",
+                sanitize::terminal_safe_text(&app.model)
+            ));
+        }
+        for directory in &session.additional_directories {
+            let missing = if directory.is_dir() { "" } else { " (missing)" };
+            details.push(sanitize::terminal_safe_text(&format!(
+                "also: {}{missing}",
+                directory.display()
+            )));
+        }
+        wrap_phrases(&title, width.saturating_sub(2))
+            .into_iter()
+            .enumerate()
+            .map(|(row, text)| format!("{} {text}", if row == 0 { ">" } else { " " }))
+            .chain(
+                details
+                    .iter()
+                    .flat_map(|detail| wrap_phrases(detail, detail_width))
+                    .map(|text| format!("    {text}")),
+            )
+            .collect::<Vec<_>>()
+    };
+
+    let mut room = (area.height as usize).saturating_sub(2 + lines.len() + 1 + hints.len());
+    if app.picker_index < visible.len() {
+        let selected = elide_rows(session_rows(app.picker_index), room, width);
+        room -= selected.len();
+        let mut before = Vec::new();
+        for position in (0..app.picker_index).rev() {
+            let rows = session_rows(position);
+            if rows.len() > room {
+                break;
+            }
+            room -= rows.len();
+            before.push(rows);
+        }
+        lines.extend(before.into_iter().rev().flatten().map(Line::from));
+        for row in selected {
+            let line = Line::from(row);
+            lines.push(if app.use_color {
+                line.style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                line
+            });
+        }
+        for position in app.picker_index + 1..visible.len() {
+            let rows = session_rows(position);
+            if rows.len() > room {
+                break;
+            }
+            room -= rows.len();
+            lines.extend(rows.into_iter().map(Line::from));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.extend(hints);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(titled_block(area, area, SESSION_PICKER_TITLE)),
+        area,
+    );
+}
+
 fn draw_session_picker(frame: &mut Frame<'_>, app: &App) {
+    if is_narrow(frame.area().width) {
+        draw_narrow_session_picker(frame, app);
+        return;
+    }
     let area = centered_rect(94, 90, frame.area());
     let visible = app.visible_session_indices();
     let selected_has_directories = visible
@@ -4930,7 +5127,7 @@ fn draw_session_picker(frame: &mut Frame<'_>, app: &App) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Sessions · title · workspace · recent · status"),
+                    .title(SESSION_PICKER_TITLE),
             )
             .wrap(Wrap { trim: false }),
         area,
@@ -4938,8 +5135,15 @@ fn draw_session_picker(frame: &mut Frame<'_>, app: &App) {
 }
 
 fn draw_search(frame: &mut Frame<'_>, app: &App) {
-    let area = centered_rect(90, 82, frame.area());
-    let mut lines = vec![Line::from(format!("Search: {}▏", app.search_query))];
+    let area = dialog_rect(90, 82, frame.area());
+    let narrow = is_narrow(frame.area().width);
+    let width = area.width.saturating_sub(2) as usize;
+    let query = format!("Search: {}▏", app.search_query);
+    let mut lines = if narrow {
+        wrap_transcript(&query, width)
+    } else {
+        vec![Line::from(query)]
+    };
     if app.search_query.is_empty() {
         lines.push(Line::from(
             "Search titles and complete sanitized transcript source.",
@@ -4952,13 +5156,22 @@ fn draw_search(frame: &mut Frame<'_>, app: &App) {
             "No matches. Backspace edits the query; Ctrl-U clears it.",
         ));
     } else {
-        lines.push(Line::from(format!(
+        let hint = format!(
             "Match {} of {} · Up/Down select · Enter opens · Ctrl-U clears · Esc closes",
             app.search_index + 1,
             app.search_hits.len()
-        )));
+        );
+        if narrow {
+            lines.extend(wrap_phrases(&hint, width).into_iter().map(Line::from));
+        } else {
+            lines.push(Line::from(hint));
+        }
         lines.push(Line::from(""));
-        let page_size = area.height.saturating_sub(8) as usize;
+        let page_size = if narrow {
+            ((area.height as usize).saturating_sub(2 + lines.len()) / 2).max(1)
+        } else {
+            area.height.saturating_sub(8) as usize
+        };
         let start = app.search_index.saturating_sub(page_size.saturating_sub(1));
         for (index, hit) in app
             .search_hits
@@ -4972,14 +5185,15 @@ fn draw_search(frame: &mut Frame<'_>, app: &App) {
             } else {
                 "  "
             };
-            lines.push(Line::from(format!(
-                "{prefix}{}",
-                sanitize::terminal_safe_text(&hit.label)
-            )));
-            lines.push(Line::from(format!(
-                "    {}",
-                sanitize::terminal_safe_text(&hit.excerpt)
-            )));
+            let label = format!("{prefix}{}", sanitize::terminal_safe_text(&hit.label));
+            let excerpt = format!("    {}", sanitize::terminal_safe_text(&hit.excerpt));
+            if narrow {
+                lines.push(Line::from(truncate_to_width(&label, width)));
+                lines.push(Line::from(truncate_to_width(&excerpt, width)));
+            } else {
+                lines.push(Line::from(label));
+                lines.push(Line::from(excerpt));
+            }
         }
     }
     frame.render_widget(Clear, area);
@@ -4996,7 +5210,7 @@ fn draw_search(frame: &mut Frame<'_>, app: &App) {
 }
 
 fn draw_text_dialog(frame: &mut Frame<'_>, app: &App, title: &str, prompt: &str) {
-    let area = centered_rect(82, 40, frame.area());
+    let area = dialog_rect(82, 40, frame.area());
     let confirming = app.overwrite_export.as_ref();
     let lines = if let Some(path) = confirming {
         vec![
@@ -5018,10 +5232,72 @@ fn draw_text_dialog(frame: &mut Frame<'_>, app: &App, title: &str, prompt: &str)
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(title))
+            .block(titled_block(frame.area(), area, title))
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// The keyboard guide for narrow frames: each line fits 46 columns, and the
+/// whole list fits the 22 rows a 24-row frame leaves inside its border.
+const NARROW_HELP: [&str; 21] = [
+    "Enter send · Alt-Enter/Ctrl-J newline",
+    "Ctrl-Z undo · Ctrl-Y redo",
+    "Ctrl-C stop a turn, or exit when idle",
+    "PageUp/PageDown scroll · Ctrl-End newest",
+    "Ctrl-Up/Down previous/next tool row",
+    "F2/Ctrl-P actions · attach or paste images",
+    "F3 sessions: / filter · N new · R rename",
+    "   W workspace · S search · Enter reopen",
+    "Ctrl-F search titles and transcripts",
+    "   Enter open · Ctrl-U clear · Esc close",
+    "F4 inspect the tool row or the latest turn",
+    "   Up/Down field · [/] turn",
+    "   Shift-PageUp/PageDown scroll a field",
+    "   Ctrl-R retry the latest failed turn",
+    "F5 copy field · F7 save field to a file",
+    "F6 export transcript; asks before replacing",
+    "F8 session rail, at 105 columns and wider",
+    "Viewing and searching never send.",
+    "Retry asks first (Y): it sends the prompt",
+    "again and may repeat tool side effects.",
+    "Esc closes the current overlay.",
+];
+
+/// The three header rows of a narrow frame. The directory count and the elapsed
+/// time are never elided; the other fields end in `…` when they do not fit.
+#[allow(clippy::too_many_arguments)]
+fn narrow_header_rows(
+    status: &str,
+    title: &str,
+    workspace: &str,
+    additions: &str,
+    catalog_state: &str,
+    elapsed: &str,
+    detail: &str,
+    width: usize,
+) -> [String; 3] {
+    let fill = |head: String, field: &str, tail: &str| {
+        let used = UnicodeWidthStr::width(head.as_str()) + UnicodeWidthStr::width(tail);
+        let field = truncate_to_width(field, width.saturating_sub(used));
+        truncate_to_width(&format!("{head}{field}{tail}"), width)
+    };
+    [
+        fill(
+            format!("status: {} | ", truncate_to_width(status, 21)),
+            title,
+            "",
+        ),
+        fill("workspace: ".to_string(), workspace, additions),
+        fill(
+            format!(
+                "catalog: {} · {elapsed} · ",
+                truncate_to_width(catalog_state, 18)
+            ),
+            detail,
+            "",
+        ),
+    ]
 }
 
 fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
@@ -5036,14 +5312,22 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     } else {
         (image_lines.len() as u16).saturating_add(2)
     };
+    let narrow = is_narrow(frame_area.width);
+    let narrow_footer = if narrow {
+        let width = frame_area.width as usize;
+        let text = sanitize::terminal_safe_text(&app.footer_text(width));
+        elide_rows(wrap_phrases(&text, width), MAX_NARROW_FOOTER_ROWS, width)
+    } else {
+        Vec::new()
+    };
     let mut chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(if narrow { 3 } else { 2 }),
             Constraint::Min(1),
             Constraint::Length(images_panel_height),
             Constraint::Length(composer_panel_height),
-            Constraint::Length(1),
+            Constraint::Length(narrow_footer.len().max(1) as u16),
         ])
         .split(frame_area)
         .to_vec();
@@ -5098,10 +5382,29 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         truncate_to_width(&catalog_summary, catalog_width),
         tool,
     );
-    let header = Paragraph::new(vec![
-        Line::from(truncate_to_width(&header_first, frame_area.width as usize)),
-        Line::from(truncate_to_width(&header_second, frame_area.width as usize)),
-    ]);
+    let header_rows = if narrow {
+        let detail = match app.active_tool.as_deref() {
+            Some(tool) => format!("tool: {tool}"),
+            None => format!("model: {}", app.model),
+        };
+        narrow_header_rows(
+            &app.turn_status.display(),
+            &sanitize::terminal_safe_text(title),
+            &sanitize::terminal_safe_text(&workspace),
+            &additions,
+            &catalog_state,
+            &elapsed,
+            &sanitize::terminal_safe_text(&detail),
+            frame_area.width as usize,
+        )
+        .to_vec()
+    } else {
+        [header_first, header_second]
+            .iter()
+            .map(|row| truncate_to_width(row, frame_area.width as usize))
+            .collect()
+    };
+    let header = Paragraph::new(header_rows.into_iter().map(Line::from).collect::<Vec<_>>());
     frame.render_widget(
         if app.use_color {
             header.style(Style::default().fg(Color::Cyan))
@@ -5249,6 +5552,13 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     };
     let transcript_title = if transcript_len == 0 {
         "Conversation".to_string()
+    } else if app.transcript_new_content && narrow {
+        format!(
+            "Rows {}-{} of {} · new ↓ Ctrl-End",
+            start_row + 1,
+            end_row,
+            total_rows
+        )
     } else if app.transcript_new_content {
         format!(
             "Rows {}-{} of {} · new content below (Ctrl-End)",
@@ -5260,18 +5570,24 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         format!("Rows {}-{} of {}", start_row + 1, end_row, total_rows)
     };
     frame.render_widget(
-        Paragraph::new(wrapped_transcript).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(transcript_title),
-        ),
+        Paragraph::new(wrapped_transcript).block(titled_block(
+            frame_area,
+            transcript_area,
+            &transcript_title,
+        )),
         transcript_area,
     );
     if app.inspector_open {
         if inspector_docked {
             draw_inspector(frame, app, body[transcript_index + 1]);
         } else {
-            let area = centered_rect(90, 72, frame_area);
+            // The composer and footer are drawn after this overlay, so a narrow
+            // one stops above them; the footer also reports F5 and F7 results.
+            let area = if narrow {
+                chunks[0].union(chunks[1])
+            } else {
+                centered_rect(90, 72, frame_area)
+            };
             frame.render_widget(Clear, area);
             draw_inspector(frame, app, area);
         }
@@ -5286,11 +5602,11 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     };
     if !image_lines.is_empty() {
         frame.render_widget(
-            Paragraph::new(image_lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Draft images · F2 → Remove draft image"),
-            ),
+            Paragraph::new(image_lines).block(titled_block(
+                frame_area,
+                images_area,
+                "Draft images · F2 → Remove draft image",
+            )),
             images_area,
         );
     }
@@ -5302,44 +5618,32 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     let composer_scroll = cursor_row.saturating_sub(composer_height.saturating_sub(1));
     frame.render_widget(
         Paragraph::new(composer_text)
-            .block(Block::default().borders(Borders::ALL).title(composer_title))
+            .block(titled_block(frame_area, chunks[2], composer_title))
             .scroll((composer_scroll.min(u16::MAX as usize) as u16, 0)),
         chunks[2],
     );
-    let footer_text = if app.stop_chooser_open {
-        "↑/↓ choose background session · Enter stop selected · Esc cancel".to_string()
+    let footer = if narrow {
+        Text::from(
+            narrow_footer
+                .into_iter()
+                .map(Line::from)
+                .collect::<Vec<_>>(),
+        )
     } else {
-        let detail = app
-            .terminal_detail
-            .as_deref()
-            .or_else(|| (!app.status.is_empty()).then_some(app.status.as_str()))
-            .unwrap_or_default();
-        let blocked_reason = app.terminal_detail.is_some() || app.status_is_blocking();
-        let background = app.background_activity_text();
-        if blocked_reason {
-            detail.to_string()
-        } else if !background.is_empty() {
-            format!("Background: {background} · Ctrl-C choose Stop · F3 sessions")
-        } else if !detail.is_empty() && detail != "Ready" {
-            detail.to_string()
-        } else {
-            app.idle_footer_text(chunks[3].width as usize)
-        }
+        let width = chunks[3].width as usize;
+        Text::from(truncate_to_width(
+            &sanitize::terminal_safe_text(&app.footer_text(width)),
+            width,
+        ))
     };
-    frame.render_widget(
-        Paragraph::new(truncate_to_width(
-            &sanitize::terminal_safe_text(&footer_text),
-            chunks[3].width as usize,
-        )),
-        chunks[3],
-    );
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
 
     if app.stop_chooser_open {
         draw_stop_chooser(frame, app);
     } else if let Some(selected) = app.attachment_chooser {
         draw_attachment_chooser(frame, app, selected);
     } else if app.retry_confirmation.is_some() {
-        let area = centered_rect(76, 28, frame.area());
+        let area = dialog_rect(76, 28, frame.area());
         frame.render_widget(Clear, area);
         let warning = app
             .retry_confirmation
@@ -5354,36 +5658,69 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
                 Line::from(""),
                 Line::from("Press Y to resend; Enter, N, or Esc to cancel."),
             ])
-            .block(Block::default().borders(Borders::ALL).title("Retry"))
+            .block(titled_block(frame_area, area, "Retry"))
             .wrap(Wrap { trim: false }),
             area,
         );
     } else if app.show_help {
-        let area = centered_rect(96, 92, frame.area());
-        frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new(vec![
+        let area = dialog_rect(96, 92, frame.area());
+        let help = if narrow {
+            NARROW_HELP.iter().copied().map(Line::from).collect()
+        } else {
+            vec![
                 Line::from("Keyboard help"),
-                Line::from("Enter sends · Alt-Enter/Ctrl-J insert newline · Ctrl-C stop/exit · Ctrl-Z/Y undo/redo."),
-                Line::from("Left/Right move · Home/End line · Backspace/Delete remove · paste keeps Unicode/newlines."),
-                Line::from("PageUp/Down browse transcript rows · Ctrl-End follows the tail · Esc closes the current overlay."),
-                Line::from("Ctrl-Up/Down focuses the previous/next tool row without editing the composer."),
-                Line::from("F1 help · F2/Ctrl-P actions · F3 sessions: / filter · N new · R rename · W workspace · Enter reopen."),
+                Line::from(
+                    "Enter sends · Alt-Enter/Ctrl-J insert newline · Ctrl-C stop/exit · Ctrl-Z/Y undo/redo.",
+                ),
+                Line::from(
+                    "Left/Right move · Home/End line · Backspace/Delete remove · paste keeps Unicode/newlines.",
+                ),
+                Line::from(
+                    "PageUp/Down browse transcript rows · Ctrl-End follows the tail · Esc closes the current overlay.",
+                ),
+                Line::from(
+                    "Ctrl-Up/Down focuses the previous/next tool row without editing the composer.",
+                ),
+                Line::from(
+                    "F1 help · F2/Ctrl-P actions · F3 sessions: / filter · N new · R rename · W workspace · Enter reopen.",
+                ),
                 Line::from("F8 shows or hides the session rail at 105 columns and wider."),
-                Line::from("F2 → Attach image file / Paste image from clipboard adds JPEG, PNG, GIF, or WebP; pasted text stays text."),
-                Line::from("F3 picker: S search · Ctrl-F searches titles and complete transcript source · Up/Down move through results."),
-                Line::from("Search: Enter opens the match and matching tool details · Ctrl-U clears · Esc closes."),
-                Line::from("F4 inspects the focused tool call; without a focused row, it toggles the latest turn inspector."),
-                Line::from("Inspector: Up/Down fields · [/] previous/next turn · Shift-PageUp/Down scrolls long fields."),
-                Line::from("F5 copies the selected prompt/reply/code/tool field through terminal OSC 52; it never runs it."),
-                Line::from("If clipboard access is blocked, F7 saves the selected field to a file. F6 exports transcript data only."),
-                Line::from("F6 asks before replacing an existing export. Viewing and searching never send."),
-                Line::from("Ctrl-R in the inspector retries the latest failed turn only after this warning:"),
+                Line::from(
+                    "F2 → Attach image file / Paste image from clipboard adds JPEG, PNG, GIF, or WebP; pasted text stays text.",
+                ),
+                Line::from(
+                    "F3 picker: S search · Ctrl-F searches titles and complete transcript source · Up/Down move through results.",
+                ),
+                Line::from(
+                    "Search: Enter opens the match and matching tool details · Ctrl-U clears · Esc closes.",
+                ),
+                Line::from(
+                    "F4 inspects the focused tool call; without a focused row, it toggles the latest turn inspector.",
+                ),
+                Line::from(
+                    "Inspector: Up/Down fields · [/] previous/next turn · Shift-PageUp/Down scrolls long fields.",
+                ),
+                Line::from(
+                    "F5 copies the selected prompt/reply/code/tool field through terminal OSC 52; it never runs it.",
+                ),
+                Line::from(
+                    "If clipboard access is blocked, F7 saves the selected field to a file. F6 exports transcript data only.",
+                ),
+                Line::from(
+                    "F6 asks before replacing an existing export. Viewing and searching never send.",
+                ),
+                Line::from(
+                    "Ctrl-R in the inspector retries the latest failed turn only after this warning:",
+                ),
                 Line::from("Retry sends this prompt again and may repeat tool side effects."),
                 Line::from("Press Y to retry; Enter, N, or Esc cancels without resending."),
-            ])
-            .block(Block::default().borders(Borders::ALL).title("Help"))
-            .wrap(Wrap { trim: false }),
+            ]
+        };
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(help)
+                .block(titled_block(frame_area, area, "Help"))
+                .wrap(Wrap { trim: false }),
             area,
         );
     } else if app.palette.is_some() {
@@ -5438,10 +5775,12 @@ fn draft_image_summary(index: usize, image: &DraftImage) -> String {
 }
 
 fn draw_attachment_chooser(frame: &mut Frame<'_>, app: &App, selected: usize) {
-    let area = centered_rect(78, 60, frame.area());
+    let area = dialog_rect(78, 60, frame.area());
     let width = area.width.saturating_sub(4) as usize;
     let mut lines = vec![Line::from("Choose a draft image to remove"), Line::from("")];
-    for (index, (_, image)) in app.draft_image_entries().iter().enumerate() {
+    let entries = app.draft_image_entries();
+    let shown = chooser_window(frame.area(), selected, entries.len(), lines.len());
+    for (index, (_, image)) in entries.iter().enumerate().take(shown.end).skip(shown.start) {
         let marker = if index == selected { ">" } else { " " };
         lines.push(Line::from(truncate_to_width(
             &sanitize::terminal_safe_text(&format!(
@@ -5456,29 +5795,52 @@ fn draw_attachment_chooser(frame: &mut Frame<'_>, app: &App, selected: usize) {
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Remove draft image"),
-            )
+            .block(titled_block(frame.area(), area, "Remove draft image"))
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// The entries a chooser draws: all of them on a wide frame, and on a narrow one
+/// the run around `selected` that leaves room for `intro_rows` and the hints.
+fn chooser_window(
+    frame_area: Rect,
+    selected: usize,
+    len: usize,
+    intro_rows: usize,
+) -> std::ops::Range<usize> {
+    if !is_narrow(frame_area.width) {
+        return 0..len;
+    }
+    // Two borders, a blank row, and up to two hint rows.
+    let rows = (frame_area.height as usize)
+        .saturating_sub(5 + intro_rows)
+        .max(1);
+    let start = selected
+        .saturating_sub(rows - 1)
+        .min(len.saturating_sub(rows));
+    start..(start + rows).min(len)
 }
 
 fn draw_command_palette(frame: &mut Frame<'_>, app: &App) {
     let Some(palette) = app.palette.as_ref() else {
         return;
     };
-    let area = centered_rect(98, 96, frame.area());
+    let area = dialog_rect(98, 96, frame.area());
+    let narrow = is_narrow(frame.area().width);
     let entries = app.filtered_palette_entries();
-    let page_rows = area.height.saturating_sub(5).max(1) as usize;
+    let reserved_rows = if narrow {
+        3 + NARROW_PALETTE_NOTICE_ROWS as u16
+    } else {
+        5
+    };
+    let page_rows = area.height.saturating_sub(reserved_rows).max(1) as usize;
     let start = palette
         .selected
         .saturating_sub(page_rows.saturating_sub(1))
         .min(entries.len().saturating_sub(page_rows));
     let end = (start + page_rows).min(entries.len());
-    let width = area.width.saturating_sub(4) as usize;
+    let width = area.width.saturating_sub(if narrow { 2 } else { 4 }) as usize;
     let mut lines = vec![Line::from(format!(
         "Filter: {}▏",
         sanitize::terminal_safe_text(&palette.query)
@@ -5501,13 +5863,23 @@ fn draw_command_palette(frame: &mut Frame<'_>, app: &App) {
             } else {
                 ""
             };
-            let line = Line::from(truncate_to_width(
-                &sanitize::terminal_safe_text(&format!(
-                    "{marker} {}  [{}]{disabled}",
-                    entry.label, entry.shortcut
-                )),
-                width,
-            ));
+            let line = if narrow {
+                let label_width = width.saturating_sub(6 + UnicodeWidthStr::width(entry.shortcut));
+                let label = sanitize::terminal_safe_text(&entry.label);
+                Line::from(format!(
+                    "{marker} {}  [{}]",
+                    truncate_to_width(&label, label_width),
+                    entry.shortcut
+                ))
+            } else {
+                Line::from(truncate_to_width(
+                    &sanitize::terminal_safe_text(&format!(
+                        "{marker} {}  [{}]{disabled}",
+                        entry.label, entry.shortcut
+                    )),
+                    width,
+                ))
+            };
             if index == palette.selected && app.use_color {
                 lines.push(
                     line.style(
@@ -5527,20 +5899,27 @@ fn draw_command_palette(frame: &mut Frame<'_>, app: &App) {
         .get(palette.selected)
         .and_then(|entry| entry.disabled_reason.as_deref());
     let notice = palette.notice.as_deref().or(selected_reason);
-    lines.push(Line::from(truncate_to_width(
-        &sanitize::terminal_safe_text(
-            notice.unwrap_or("Enter invokes enabled · ↑/↓ select · Ctrl-U clear · Esc close"),
-        ),
-        width,
-    )));
+    let notice = sanitize::terminal_safe_text(
+        notice.unwrap_or("Enter invokes enabled · ↑/↓ select · Ctrl-U clear · Esc close"),
+    );
+    if narrow {
+        let rows = elide_rows(
+            wrap_phrases(&notice, width),
+            NARROW_PALETTE_NOTICE_ROWS,
+            width,
+        );
+        lines.extend(rows.into_iter().map(Line::from));
+    } else {
+        lines.push(Line::from(truncate_to_width(&notice, width)));
+    }
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Command palette · F2/Ctrl-P"),
-            )
+            .block(titled_block(
+                frame.area(),
+                area,
+                "Command palette · F2/Ctrl-P",
+            ))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -5555,13 +5934,25 @@ fn draw_command_palette(frame: &mut Frame<'_>, app: &App) {
 }
 
 fn draw_stop_chooser(frame: &mut Frame<'_>, app: &App) {
-    let area = centered_rect(78, 70, frame.area());
+    let area = dialog_rect(78, 70, frame.area());
     let mut lines = vec![
         Line::from("Choose a background session to stop"),
         Line::from("The selected run is rechecked before Stop is sent."),
         Line::from(""),
     ];
-    for (index, target) in app.stop_targets.iter().enumerate() {
+    let shown = chooser_window(
+        frame.area(),
+        app.stop_picker_index,
+        app.stop_targets.len(),
+        lines.len() + 1,
+    );
+    for (index, target) in app
+        .stop_targets
+        .iter()
+        .enumerate()
+        .take(shown.end)
+        .skip(shown.start)
+    {
         let state = app
             .views
             .get(&target.state_key)
@@ -5593,11 +5984,7 @@ fn draw_stop_chooser(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Stop background run"),
-            )
+            .block(titled_block(frame.area(), area, "Stop background run"))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -5633,7 +6020,14 @@ fn draw_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let start = char_boundary_at_or_before(value, app.inspector_scroll.min(value.len()));
     app.inspector_scroll = start;
     let end = char_boundary_at_or_before(value, (start + 3_000).min(value.len()));
-    let visible_rows = area.height.saturating_sub(5) as usize;
+    let narrow = is_narrow(frame.area().width);
+    let safe_label = sanitize::terminal_safe_text(label);
+    let label_rows = if narrow {
+        wrap_phrases(&safe_label, width)
+    } else {
+        vec![safe_label]
+    };
+    let visible_rows = (area.height as usize).saturating_sub(4 + label_rows.len());
     let page_rows = visible_rows.saturating_sub(2).max(1);
     let page_end = byte_offset_after_wrapped_rows(value, start, width, page_rows).min(end);
     app.inspector_scroll_step =
@@ -5644,25 +6038,24 @@ fn draw_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         String::new()
     };
     let after = if page_end < value.len() {
-        format!(
-            "\n[… {} bytes below; Shift-PageDown to continue …]",
-            value.len() - page_end
-        )
+        let hint = if narrow {
+            "Shift-PageDown"
+        } else {
+            "Shift-PageDown to continue"
+        };
+        format!("\n[… {} bytes below; {hint} …]", value.len() - page_end)
     } else {
         String::new()
     };
     let display = format!("{before}{}{after}", &value[start..page_end]);
-    let lines = vec![
-        Line::from(format!(
-            "Turn {} · field {} of {}",
-            app.inspector_turn + 1,
-            app.inspector_field + 1,
-            fields.len()
-        )),
-        Line::from(sanitize::terminal_safe_text(label)),
-        Line::from(""),
-    ];
-    let mut lines = lines;
+    let mut lines = vec![Line::from(format!(
+        "Turn {} · field {} of {}",
+        app.inspector_turn + 1,
+        app.inspector_field + 1,
+        fields.len()
+    ))];
+    lines.extend(label_rows.into_iter().map(Line::from));
+    lines.push(Line::from(""));
     lines.extend(wrap_inspector_value(
         &display,
         width,
@@ -5671,11 +6064,11 @@ fn draw_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     ));
     frame.render_widget(
         Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Inspector · Up/Down field · F5 copy"),
-            )
+            .block(titled_block(
+                frame.area(),
+                area,
+                "Inspector · Up/Down field · F5 copy",
+            ))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -5964,6 +6357,92 @@ fn truncate_to_width(text: &str, width: usize) -> String {
     }
     result.push('…');
     result
+}
+
+fn is_narrow(columns: u16) -> bool {
+    columns < WIDE_LAYOUT_MIN_COLUMNS
+}
+
+fn small_terminal_rejection() -> String {
+    format!("Send rejected: terminal must be at least {MIN_TERMINAL_COLUMNS}x{MIN_TERMINAL_ROWS}.")
+}
+
+/// Wraps `text` for a narrow frame. Rows break between ` · ` phrases, then
+/// between words, and inside a word only when the word is wider than a row.
+fn wrap_phrases(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for logical_line in text.split('\n') {
+        let mut row = String::new();
+        for phrase in logical_line.split(" · ") {
+            if push_if_fits(&mut row, " · ", phrase, width) {
+                continue;
+            }
+            if !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+            }
+            for word in phrase.split(' ') {
+                if push_if_fits(&mut row, " ", word, width) {
+                    continue;
+                }
+                if !row.is_empty() {
+                    rows.push(std::mem::take(&mut row));
+                }
+                let mut pieces = wrap_transcript(word, width);
+                row = pieces
+                    .pop()
+                    .map(|piece| piece.to_string())
+                    .unwrap_or_default();
+                rows.extend(pieces.into_iter().map(|piece| piece.to_string()));
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn push_if_fits(row: &mut String, separator: &str, text: &str, width: usize) -> bool {
+    let separator = if row.is_empty() { "" } else { separator };
+    let used = UnicodeWidthStr::width(row.as_str())
+        + UnicodeWidthStr::width(separator)
+        + UnicodeWidthStr::width(text);
+    if used > width {
+        return false;
+    }
+    row.push_str(separator);
+    row.push_str(text);
+    true
+}
+
+/// Keeps at most `limit` rows and marks the last one with `…` if any were cut.
+fn elide_rows(mut rows: Vec<String>, limit: usize, width: usize) -> Vec<String> {
+    if rows.len() > limit {
+        rows.truncate(limit);
+        if let Some(last) = rows.last_mut() {
+            last.push('…');
+            *last = truncate_to_width(last, width);
+        }
+    }
+    rows
+}
+
+/// A bordered block. A narrow frame elides a title that does not fit, because
+/// ratatui would cut it without a mark.
+fn titled_block(frame_area: Rect, area: Rect, title: &str) -> Block<'static> {
+    let title = if is_narrow(frame_area.width) {
+        truncate_to_width(title, area.width.saturating_sub(2) as usize)
+    } else {
+        title.to_string()
+    };
+    Block::default().borders(Borders::ALL).title(title)
+}
+
+/// The area of a dialog: a centered share of a wide frame, all of a narrow one.
+fn dialog_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    if is_narrow(area.width) {
+        area
+    } else {
+        centered_rect(percent_x, percent_y, area)
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -6958,10 +7437,10 @@ mod image_draft_tests {
         }
     }
 
-    struct Fixture {
-        app: App,
+    pub(super) struct Fixture {
+        pub(super) app: App,
         root: PathBuf,
-        workspace: PathBuf,
+        pub(super) workspace: PathBuf,
     }
 
     impl Drop for Fixture {
@@ -6983,7 +7462,7 @@ mod image_draft_tests {
         app
     }
 
-    fn fixture(name: &str) -> Fixture {
+    pub(super) fn fixture(name: &str) -> Fixture {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock is after the Unix epoch")
@@ -7008,7 +7487,7 @@ mod image_draft_tests {
         }
     }
 
-    fn key(code: KeyCode) -> KeyEvent {
+    pub(super) fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
@@ -7048,7 +7527,12 @@ mod image_draft_tests {
             .collect()
     }
 
-    fn write_retryable_trail(app: &App, id: &str, prompt: &str, failure_kind: Option<&str>) {
+    pub(super) fn write_retryable_trail(
+        app: &App,
+        id: &str,
+        prompt: &str,
+        failure_kind: Option<&str>,
+    ) {
         let mut events = vec![
             json!({
                 "schema": "baton.exchange/v1",
@@ -8064,5 +8548,529 @@ mod workspace_directory_tests {
             reopened.status
         );
         assert_eq!(reopened.workspace.as_deref(), Some(workspace.as_path()));
+    }
+}
+
+#[cfg(test)]
+mod narrow_layout_tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use leg_ui_client::{SessionInterface, StreamEvent};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthStr;
+
+    use super::image_draft_tests::{fixture, key, write_retryable_trail};
+    use super::{
+        App, NARROW_HELP, SESSION_PICKER_TITLE, Screen, StopTarget, TranscriptTurn, TurnStatus,
+        WARNING, chooser_window, draw_terminal, elide_rows, narrow_header_rows, titled_block,
+        wrap_phrases,
+    };
+
+    fn rows(app: &mut App, columns: u16, rows: u16) -> Vec<String> {
+        app.set_terminal_size(columns, rows);
+        let mut terminal =
+            Terminal::new(TestBackend::new(columns, rows)).expect("test terminal opens");
+        draw_terminal(&mut terminal, app).expect("headless draw succeeds");
+        let buffer = terminal.backend().buffer();
+        (0..rows)
+            .map(|row| {
+                (0..columns)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// The 48x24 screen as one string: borders dropped, wrapped rows joined.
+    fn flat(app: &mut App) -> String {
+        rows(app, 48, 24)
+            .join(" ")
+            .replace(['│', '─', '┌', '┐', '└', '┘'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[track_caller]
+    fn assert_shows(screen: &str, expected: &[&str]) {
+        for text in expected {
+            assert!(screen.contains(text), "missing {text:?} in {screen}");
+        }
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+    }
+
+    fn answered_turn(prompt: &str, answer: &str) -> TranscriptTurn {
+        let mut turn = TranscriptTurn::new(prompt);
+        turn.observe(&StreamEvent::TextDelta {
+            seq: 0,
+            round_index: 0,
+            block_index: 0,
+            text: answer.to_string(),
+        });
+        turn
+    }
+
+    #[test]
+    fn a_prompt_is_written_and_its_hints_fit() {
+        let mut fixture = fixture("narrow-prompt");
+        let app = &mut fixture.app;
+        app.status = "Ready".to_string();
+        type_text(app, "a prompt that is longer than one row of the composer");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        type_text(app, "second line");
+        let screen = rows(app, 48, 24);
+        assert_eq!(
+            screen[23].trim_end(),
+            "F2 actions · Enter send · F1 help · Ctrl-C exit"
+        );
+        assert!(
+            screen[18].starts_with("┌Composer (Enter send)"),
+            "{screen:?}"
+        );
+        assert!(screen[19].contains("a prompt that is longer than one row of the co"));
+        assert!(screen[20].contains("mposer"));
+        assert!(screen[21].contains("second line"));
+    }
+
+    #[test]
+    fn the_answer_scrolls() {
+        let mut fixture = fixture("narrow-scroll");
+        let app = &mut fixture.app;
+        let answer = (0..60)
+            .map(|line| format!("answer line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.transcript = vec![answered_turn("question", &answer)];
+        assert_shows(&flat(app), &["answer line 59"]);
+
+        app.handle_key(key(KeyCode::PageUp));
+        let screen = flat(app);
+        assert!(!screen.contains("answer line 59"), "{screen}");
+        assert_shows(&screen, &["answer line 40"]);
+
+        app.transcript_new_content = true;
+        assert_shows(&flat(app), &["· new ↓ Ctrl-End"]);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert_shows(&flat(app), &["answer line 59"]);
+    }
+
+    #[test]
+    fn the_first_run_warning_is_whole_and_enter_acknowledges_it() {
+        let mut fixture = fixture("narrow-warning");
+        let app = &mut fixture.app;
+        app.warning_acknowledged = false;
+        app.screen = Screen::Warning;
+        assert_shows(
+            &flat(app),
+            &[
+                WARNING,
+                "Press Enter to acknowledge and open the composer.",
+                "Press Esc to choose another workspace.",
+                "other control characters are removed.",
+            ],
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.warning_acknowledged);
+        assert!(app.screen == Screen::Conversation);
+    }
+
+    #[test]
+    fn the_retry_confirmation_is_whole_and_answered() {
+        let mut fixture = fixture("narrow-retry");
+        let id = "sess-123-456";
+        write_retryable_trail(&fixture.app, id, "again", Some("provider_error"));
+        let app = &mut fixture.app;
+        app.catalog.set_workspace(id, &fixture.workspace).unwrap();
+        app.refresh_sessions();
+        assert!(app.open_session(id, None, None));
+        app.composer.set_text("again".to_string());
+        app.handle_key(key(KeyCode::Enter));
+        assert_shows(
+            &flat(app),
+            &[
+                "Retry sends this prompt again and may repeat tool side effects.",
+                "Press Y to resend; Enter, N, or Esc to cancel.",
+            ],
+        );
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(app.retry_confirmation.is_none());
+        assert_eq!(app.status, "Retry cancelled");
+    }
+
+    #[test]
+    fn the_file_replacement_question_is_whole_and_answered() {
+        let mut fixture = fixture("narrow-replace");
+        let app = &mut fixture.app;
+        app.transcript = vec![answered_turn("question", "exported answer")];
+        let path = fixture.workspace.join("export.md");
+        std::fs::write(&path, "old").unwrap();
+        app.begin_export();
+        app.dialog_input = path.display().to_string();
+        assert_shows(&flat(app), &["Enter confirms · Esc cancels"]);
+        app.handle_key(key(KeyCode::Enter));
+        assert_shows(
+            &flat(app),
+            &[
+                "This file already exists.",
+                "Press Y to replace it after confirmation, N or Esc to cancel.",
+            ],
+        );
+        app.handle_key(key(KeyCode::Char('y')));
+        let exported = std::fs::read_to_string(&path).unwrap();
+        assert!(exported.contains("\"question\""), "{exported}");
+    }
+
+    #[test]
+    fn the_palette_shows_every_action_with_its_key_and_runs_one() {
+        let mut fixture = fixture("narrow-palette");
+        let app = &mut fixture.app;
+        app.handle_key(key(KeyCode::F(2)));
+        let entries = app.palette_entries();
+        let screen = flat(app);
+        for entry in &entries {
+            let text = format!("{} [{}]", entry.label, entry.shortcut);
+            assert_shows(&screen, &[&text]);
+        }
+        assert_shows(
+            &screen,
+            &[
+                "Enter invokes enabled · ↑/↓ select",
+                "Ctrl-U clear · Esc close",
+            ],
+        );
+
+        type_text(app, "keyboard");
+        assert_shows(&flat(app), &["Filter: keyboard▏", "> Keyboard help [F1]"]);
+        app.handle_key(key(KeyCode::Enter));
+        let screen = rows(app, 48, 24);
+        for (row, line) in NARROW_HELP.iter().enumerate() {
+            let shown = screen[row + 1].trim_matches('│').trim_end();
+            assert_eq!(shown, *line);
+        }
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn a_long_palette_label_is_elided_before_its_key() {
+        let mut fixture = fixture("narrow-palette-label");
+        let app = &mut fixture.app;
+        app.turn_status = TurnStatus::Running;
+        let id = app.current_record_id().unwrap().to_string();
+        app.catalog.rename(&id, Some("名".repeat(60))).unwrap();
+        app.refresh_sessions();
+        app.begin_palette();
+        let screen = rows(app, 48, 24);
+        let row = screen.iter().find(|row| row.contains("Stop 名")).unwrap();
+        assert!(row.contains("…  [Ctrl-C]"), "{row}");
+    }
+
+    #[test]
+    fn the_session_picker_keeps_its_hints_and_the_whole_selected_session() {
+        let mut fixture = fixture("narrow-picker");
+        let app = &mut fixture.app;
+        for index in 0..20 {
+            let name = format!("Session {index} with a title that needs more than one row");
+            app.catalog
+                .create_draft(SessionInterface::Tui, Some(name), Some(&fixture.workspace))
+                .unwrap();
+        }
+        app.begin_session_picker();
+        let count = app.visible_session_indices().len();
+        for index in 0..count {
+            app.picker_index = index;
+            let title = app
+                .selected_session()
+                .and_then(|session| session.name.clone());
+            let screen = flat(app);
+            assert_shows(
+                &screen,
+                &[
+                    title.as_deref().unwrap_or("Untitled conversation"),
+                    SESSION_PICKER_TITLE,
+                    "/ filter · ↑/↓ select · Enter reopen · N new",
+                    "R rename · W workspace",
+                    "S search transcript · F3/Esc back",
+                    "browse is read-only and never sends",
+                    "[Ready] just now",
+                ],
+            );
+            assert!(screen.contains("… [Ready]"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn search_keeps_the_selected_match_on_screen() {
+        let mut fixture = fixture("narrow-search");
+        let app = &mut fixture.app;
+        for index in 0..20 {
+            app.catalog
+                .create_draft(
+                    SessionInterface::Tui,
+                    Some(format!("needle {index} {}", "long ".repeat(20))),
+                    Some(&fixture.workspace),
+                )
+                .unwrap();
+        }
+        app.refresh_sessions();
+        app.begin_search();
+        assert_shows(
+            &flat(app),
+            &["Type to search; Ctrl-U clears; Up/Down select; Enter opens; Esc closes."],
+        );
+        type_text(app, "needle");
+        assert!(app.search_hits.len() >= 20);
+        for index in 0..app.search_hits.len() {
+            app.search_index = index;
+            let screen = rows(app, 48, 24);
+            let selected = screen
+                .iter()
+                .find(|row| row.starts_with("│> "))
+                .unwrap_or_else(|| panic!("match {index} is off screen: {screen:?}"));
+            assert!(selected.contains('…'), "{selected}");
+            assert_shows(
+                &screen.join(" "),
+                &[
+                    "Up/Down select",
+                    "Enter opens",
+                    "Ctrl-U clears",
+                    "Esc closes",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn the_workspace_cursor_follows_a_wrapped_path() {
+        let mut fixture = fixture("narrow-workspace");
+        let app = &mut fixture.app;
+        app.screen = Screen::Workspace;
+        app.workspace_input = format!("/{}", "p".repeat(59));
+        app.set_terminal_size(48, 24);
+        let mut terminal = Terminal::new(TestBackend::new(48, 24)).unwrap();
+        draw_terminal(&mut terminal, app).unwrap();
+        // Two intro rows, one more, a blank, then 66 columns of path on two rows.
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (21, 6));
+        assert_eq!(terminal.backend().buffer()[(20, 6)].symbol(), "p");
+        assert_eq!(terminal.backend().buffer()[(21, 6)].symbol(), " ");
+    }
+
+    #[test]
+    fn the_inspector_pages_through_a_long_field_without_a_cut() {
+        let mut fixture = fixture("narrow-inspector");
+        let app = &mut fixture.app;
+        let prompt = (0..400).map(|word| format!("w{word} ")).collect::<String>();
+        app.transcript = vec![answered_turn(&prompt, "answer")];
+        app.handle_key(key(KeyCode::F(4)));
+        app.status = "Ready".to_string();
+        app.inspector_field = 0;
+        app.inspector_scroll = 0;
+        let mut seen = String::new();
+        for _ in 0..20 {
+            let screen = rows(app, 48, 24);
+            assert!(screen[20].starts_with("┌Composer"), "{screen:?}");
+            let body = screen[1..19]
+                .iter()
+                .map(|row| row.trim_matches('│'))
+                .skip_while(|row| !row.trim().is_empty())
+                .filter(|row| !row.trim().is_empty())
+                .collect::<Vec<_>>();
+            seen.extend(body.iter().filter(|row| !row.starts_with("[… ")).copied());
+            let Some(marker) = body.iter().find(|row| row.contains("bytes below")) else {
+                break;
+            };
+            assert!(
+                marker.contains("bytes below; Shift-PageDown …]"),
+                "{marker}"
+            );
+            app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
+        }
+        assert_eq!(seen.trim_end(), prompt.trim_end());
+    }
+
+    #[test]
+    fn choosers_keep_the_selection_and_the_hints_on_screen() {
+        let mut fixture = fixture("narrow-chooser");
+        let app = &mut fixture.app;
+        app.stop_targets = (0..40)
+            .map(|index| StopTarget {
+                state_key: format!("key-{index}"),
+                record_id: format!("record-{index}"),
+                title: format!("run {index}"),
+                status: "Running".to_string(),
+                turn_index: Some(0),
+            })
+            .collect();
+        app.stop_chooser_open = true;
+        for index in 0..40 {
+            app.stop_picker_index = index;
+            assert_shows(
+                &flat(app),
+                &[
+                    &format!("> run {index} ·"),
+                    "↑/↓ select · Enter stop only this run",
+                    "Esc cancel",
+                ],
+            );
+        }
+        assert_eq!(chooser_window(Rect::new(0, 0, 80, 24), 0, 40, 4), 0..40);
+    }
+
+    #[test]
+    fn footer_text_wraps_and_marks_what_it_drops() {
+        let mut fixture = fixture("narrow-footer");
+        let app = &mut fixture.app;
+        app.status = "Tool row focused · Ctrl-Up/Down move · F4 inspect".to_string();
+        let screen = rows(app, 48, 24);
+        assert_eq!(
+            screen[22].trim_end(),
+            "Tool row focused · Ctrl-Up/Down move"
+        );
+        assert_eq!(screen[23].trim_end(), "F4 inspect");
+
+        app.set_blocking_status("word ".repeat(80));
+        let screen = rows(app, 48, 24);
+        assert!(screen[20].starts_with('└'), "{screen:?}");
+        assert!(screen[23].trim_end().ends_with('…'), "{screen:?}");
+    }
+
+    #[test]
+    fn overlong_header_fields_are_marked_and_fixed_parts_stay_whole() {
+        for text in ["long-value-".repeat(10), "宽字".repeat(30)] {
+            for detail in ["model", "tool"] {
+                let header = narrow_header_rows(
+                    "Incomplete (forced cleanup)",
+                    &text,
+                    &text,
+                    " +2",
+                    "Workspace required",
+                    "120:05",
+                    &format!("{detail}: {text}"),
+                    48,
+                );
+                for row in &header {
+                    assert!(UnicodeWidthStr::width(row.as_str()) <= 48, "{row}");
+                }
+                assert!(header[0].starts_with("status: Incomplete (forced c… | "));
+                assert!(header[0].ends_with('…'), "{}", header[0]);
+                assert!(header[1].ends_with("… +2"), "{}", header[1]);
+                assert!(header[2].starts_with("catalog: Workspace required · 120:05 · "));
+                assert!(header[2].ends_with('…'), "{}", header[2]);
+            }
+        }
+        let header = narrow_header_rows(
+            "Succeeded (truncated)",
+            "Short title",
+            "/work",
+            "",
+            "Ownership unknown",
+            "0:07",
+            "tool: bash",
+            48,
+        );
+        assert_eq!(
+            header,
+            [
+                "status: Succeeded (truncated) | Short title",
+                "workspace: /work",
+                "catalog: Ownership unknown · 0:07 · tool: bash",
+            ]
+        );
+    }
+
+    #[test]
+    fn block_titles_fit_or_end_in_a_mark() {
+        let drawn = |columns: u16, title: &str| {
+            let area = Rect::new(0, 0, columns, 3);
+            let mut terminal = Terminal::new(TestBackend::new(columns, 3)).unwrap();
+            terminal
+                .draw(|frame| frame.render_widget(titled_block(area, area, title), area))
+                .unwrap();
+            (0..columns)
+                .map(|column| terminal.backend().buffer()[(column, 0)].symbol())
+                .collect::<String>()
+        };
+        for title in [
+            "Workspace",
+            "Before your first turn",
+            SESSION_PICKER_TITLE,
+            "Search history",
+            "Save selected text",
+            "Draft images · F2 → Remove draft image",
+            "Composer (turn active; Enter disabled)",
+            "Remove draft image",
+            "Command palette · F2/Ctrl-P",
+            "Stop background run",
+            "Inspector · Up/Down field · F5 copy",
+            "Rows 99990-99999 of 100000 · new ↓ Ctrl-End",
+        ] {
+            let row = drawn(48, title);
+            assert!(row.contains(title), "{title:?} was cut: {row}");
+        }
+        let row = drawn(48, "Rows 1000000-1000014 of 2000000 · new ↓ Ctrl-End");
+        assert!(row.ends_with("…┐"), "{row}");
+        assert_eq!(UnicodeWidthStr::width(row.as_str()), 48);
+        assert!(!drawn(80, &"t".repeat(100)).contains('…'));
+    }
+
+    #[test]
+    fn sends_are_rejected_only_below_48x24() {
+        let mut fixture = fixture("narrow-minimum");
+        let app = &mut fixture.app;
+        type_text(app, "draft");
+        for (columns, height) in [(47, 24), (48, 23)] {
+            rows(app, columns, height);
+            app.handle_key(key(KeyCode::Enter));
+            let screen = rows(app, columns, height).join("\n");
+            assert_shows(
+                &screen,
+                &[
+                    "Terminal too small",
+                    "Minimum supported size: 48 columns x 24 rows.",
+                ],
+            );
+            assert_eq!(
+                app.status,
+                "Send rejected: terminal must be at least 48x24."
+            );
+            assert!(screen.contains("Send rejected"), "{screen}");
+            assert_eq!(app.composer.text(), "draft");
+            assert!(app.transcript.is_empty());
+            assert_shows(&flat(app), &["Composer", "draft", "Enter send"]);
+            assert_eq!(app.status, "Ready");
+        }
+    }
+
+    #[test]
+    fn the_wide_layout_starts_at_80_columns() {
+        let mut fixture = fixture("narrow-boundary");
+        let app = &mut fixture.app;
+        app.status = "Ready".to_string();
+        let narrow = rows(app, 79, 24);
+        assert!(narrow[2].starts_with("catalog: "), "{}", narrow[2]);
+        assert!(narrow[3].starts_with("┌Conversation"), "{}", narrow[3]);
+        let wide = rows(app, 80, 24);
+        assert!(wide[1].contains(" · catalog: "), "{}", wide[1]);
+        assert!(wide[2].starts_with("┌Conversation"), "{}", wide[2]);
+        assert!(wide[23].starts_with("F2/Ctrl-P actions"), "{}", wide[23]);
+    }
+
+    #[test]
+    fn wrapping_breaks_at_phrases_then_words_then_columns() {
+        assert_eq!(wrap_phrases("one two · three", 9), ["one two", "three"]);
+        assert_eq!(wrap_phrases("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_phrases("abcdefgh i", 5), ["abcde", "fgh i"]);
+        assert_eq!(wrap_phrases("宽字宽字", 5), ["宽字", "宽字"]);
+        assert_eq!(wrap_phrases("", 5), [""]);
+        let rows = vec!["12345".to_string(), "12345".to_string()];
+        assert_eq!(elide_rows(rows.clone(), 1, 5), ["1234…"]);
+        assert_eq!(elide_rows(rows.clone(), 2, 5), rows);
     }
 }

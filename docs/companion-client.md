@@ -366,7 +366,7 @@ When another interface has already populated the catalog, the TUI still shows
 the warning before starting its first new session or sending a prompt. Enter
 records the acknowledgement in the catalog for later TUI sessions.
 
-The minimum terminal size is 80 columns by 24 rows. Below that size the UI asks
+The minimum terminal size is 48 columns by 24 rows. Below that size the UI asks
 you to resize; it keeps the draft and active turn, and rejects sends until the
 terminal is large enough again. `NO_COLOR` and `TERM=dumb` disable color while
 text labels continue to identify every status.
@@ -393,6 +393,13 @@ inspector docks only when it leaves at least 60 columns for the conversation
 and 36 for details; otherwise it opens as an Esc-dismissible overlay. Long
 header values are elided to fit, and the session picker retains complete
 titles and workspace paths plus the current model when known.
+
+Below 80 columns the TUI uses one column. The header takes three rows: status
+and title, workspace, then catalog state, elapsed time, and the active tool or
+else the model. Status text wraps to at most three footer rows. Dialogs and the
+command palette fill the terminal, and the inspector covers everything above the
+composer. The session picker shows only the selected session in full. Text that
+does not fit ends in `…`; key hints are never shortened.
 
 Enter sends a nonblank prompt. Alt-Enter and Ctrl-J insert a newline at the
 editor cursor. Ctrl-S has no action. Left/Right move by grapheme, Home/End move
@@ -558,11 +565,11 @@ and Esc cancel without resending.
 
 Focused Rust rendering/navigation checks use a generated 10,000-line answer
 with a long unbroken Chinese and emoji line. The native Linux/macOS PTY smoke
-test uses the local fake provider and explicit binary paths. It covers 80x24 and
-120x40 layouts, responsive rail and inspector, resize recovery, signal cleanup,
+test uses the local fake provider and explicit binary paths. It covers 48x24,
+80x24, and 120x40 layouts, responsive rail and inspector, resize recovery, signal cleanup,
 non-TTY startup, color-disabled output, session creation/rename/reopen after
 restart, palette filtering/cancellation/availability and stale-action races,
-enabled-action footer hints, command-palette captures at 80x24 and 120x40,
+enabled-action footer hints, command-palette captures at 48x24, 80x24, and 120x40,
 history search and inspection, cross-interface busy rejection, named
 background Stop selection, draft and scroll retention, copy/export
 confirmation, a 1,000-turn history, composer and active-turn workflows, and the
@@ -589,9 +596,8 @@ cargo build --locked --manifest-path companions/Cargo.toml -p leg-web
 The focused `--tool-summary-only` PTY check covers same-name call pairing,
 decoded and nonzero bash results, truncation and literal fallbacks, edit diff,
 denial, missing results, unknown tools, search, copy/save, and the Escape return
-to a focused row. Its 80x24 and 120x40 views are recorded in
-`companions/leg-tui/tests/captures/tool-summary-80x24.txt` and
-`companions/leg-tui/tests/captures/tool-summary-120x40.txt`.
+to a focused row. Its 48x24, 80x24, and 120x40 views are recorded in
+`companions/leg-tui/tests/captures/` as `tool-summary-<size>.txt`.
 
 The `--slow-first-chunk-only` mode reruns the background session check against a
 fake provider that delays its first streamed chunk (`--first-chunk-delay-ms`,
@@ -626,9 +632,11 @@ Reports: [Linux comparison](https://github.com/SHUKE-LABS/leg/actions/runs/37891
 and [full Windows behavior](https://github.com/SHUKE-LABS/leg/actions/runs/37891673575/artifacts/11599295198).
 
 Command-palette captures are checked in at
-[80x24](../companions/leg-tui/tests/captures/command-palette-80x24.txt) and
+[48x24](../companions/leg-tui/tests/captures/command-palette-48x24.txt),
+[80x24](../companions/leg-tui/tests/captures/command-palette-80x24.txt), and
 [120x40](../companions/leg-tui/tests/captures/command-palette-120x40.txt).
 
 Representative fixture captures are checked in at
-[80x24](../companions/leg-tui/tests/captures/workbench-80x24.txt) and
+[48x24](../companions/leg-tui/tests/captures/workbench-48x24.txt),
+[80x24](../companions/leg-tui/tests/captures/workbench-80x24.txt), and
 [120x40](../companions/leg-tui/tests/captures/workbench-120x40.txt).
