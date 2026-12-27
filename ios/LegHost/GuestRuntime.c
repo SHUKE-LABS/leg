@@ -997,6 +997,9 @@ out:
 /* Longer than every sleep the check is used with. */
 #define NANOSLEEP_CHECK_LIMIT_MS 10000
 
+/* The address of the handler of the signal of the check. It never runs. */
+#define NANOSLEEP_CHECK_HANDLER 0x1000
+
 /* The call runs on a thread of its own, so a sleep that never ends fails the
  * check instead of blocking the host. */
 struct nanosleep_check_call {
@@ -1069,9 +1072,12 @@ int guest_runtime_check_nanosleep(struct guest_nanosleep_check check,
         goto out;
 
     /* The signal of the check is handled by the guest: the action of the
-     * signal names a handler, so the kernel does not ignore it. */
+     * signal names a handler, so the kernel does not ignore it. The address
+     * of the handler never runs, and it only has to be one that is neither
+     * the default of the kernel nor the address that ignores the signal:
+     * `SIG_DFL_` is 0 and `SIG_IGN_` is 1. */
     if (check.signal)
-        task->sighand->action[SIGUSR1_].handler = 1;
+        task->sighand->action[SIGUSR1_].handler = NANOSLEEP_CHECK_HANDLER;
 
     struct timespec_ request = {
         .sec = check.request_sec,

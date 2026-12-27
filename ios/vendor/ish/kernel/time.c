@@ -193,8 +193,7 @@ uint_t sys_alarm(uint_t seconds) {
  * waits of the kernel do.
  *
  * Answers 0 when the time passed and _EINTR when a signal ended the wait.
- * The time that is left of the sleep is written to `remaining` when it is
- * not NULL. */
+ * The time that is left of the sleep is written to `remaining`. */
 static int nanosleep_wait(struct timespec request, struct timespec *remaining) {
     /* The deadline is read before the first wait, and the time that is left
      * is computed from the same clock, so the two agree. */
@@ -213,12 +212,10 @@ static int nanosleep_wait(struct timespec request, struct timespec *remaining) {
          * with the time that is left. */
         err = 0;
     }
-    if (remaining != NULL) {
-        struct timespec elapsed = timespec_subtract(timespec_now(CLOCK_MONOTONIC), start);
-        *remaining = timespec_subtract(request, elapsed);
-        if (remaining->tv_sec < 0 || (remaining->tv_sec == 0 && remaining->tv_nsec < 0))
-            *remaining = (struct timespec) {0, 0};
-    }
+    struct timespec elapsed = timespec_subtract(timespec_now(CLOCK_MONOTONIC), start);
+    *remaining = timespec_subtract(request, elapsed);
+    if (remaining->tv_sec < 0 || (remaining->tv_sec == 0 && remaining->tv_nsec < 0))
+        *remaining = (struct timespec) {0, 0};
     return err;
 }
 

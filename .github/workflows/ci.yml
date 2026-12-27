@@ -666,6 +666,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The line of `testTheStoppedGuestCannotWriteAfterManyRetries` is
+          # there for the evidence of the change of the sleep of the guest: it
+          # goes through the kill the change relies on. It comes out again
+          # once the evidence is in.
           xcodebuild test \
             -project ios/LegHost.xcodeproj \
             -scheme LegHost \
@@ -677,6 +681,7 @@ jobs:
             -only-testing:LegHostUITests/LegHostUITests/testResizingWhileTheGuestReapsCommandsDoesNotDeadlock \
             -only-testing:LegHostUITests/LegHostUITests/testARealShortcutJSONResultCrossesTheHostAndGuestBoundary \
             -only-testing:LegHostUITests/LegHostUITests/testAnApprovedShortcutRunSurvivesTheShortcutsApp \
+            -only-testing:LegHostUITests/LegHostUITests/testTheStoppedGuestCannotWriteAfterManyRetries \
             -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundInterruptsTheTurnAndKeepsTheTrail \
             -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundStopsAGuestThatSleeps \
             -only-testing:LegHostTests/ShortcutTests
