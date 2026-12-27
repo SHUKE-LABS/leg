@@ -1134,4 +1134,21 @@ out:
     free(group);
     return result;
 }
+
+int guest_runtime_check_root_mode(const char *root_data_dir, uint32_t *mode) {
+    /* The mount is not in the list of mounts, so the root of a guest that
+     * runs in this process is left alone. The mount replaces its source, so
+     * the source is allocated. */
+    struct mount mount = {.point = "", .source = strdup(root_data_dir), .info = "", .fs = &fakefs};
+    int err = fakefs.mount(&mount);
+    if (err == 0) {
+        struct statbuf stat = {0};
+        err = fakefs.stat(&mount, "", &stat);
+        *mode = stat.mode;
+        fakefs.umount(&mount);
+        close(mount.root_fd);
+    }
+    free((void *) mount.source);
+    return err;
+}
 #endif

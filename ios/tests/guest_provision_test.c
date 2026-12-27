@@ -24,6 +24,7 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <sqlite3.h>
 
 #include "GuestProvision.h"
 #include "fs/fake-db.h"
@@ -55,6 +56,29 @@ void ish_vprintk(const char *msg, va_list args) {
 _Noreturn void die(const char *msg, ...) {
     (void) msg;
     abort();
+}
+
+/* ----------------------------------------------------------- root entry */
+
+/* LegHost leaves the entry for `/` out of the archive it imports, so the
+ * importer adds it. The mode is read from the database itself: fake_db_init
+ * would repair an entry without a type. */
+static void check_root_entry(const char *active_root) {
+    char db_path[GUEST_PATH_MAX + 16];
+    snprintf(db_path, sizeof(db_path), "%s/meta.db", active_root);
+    struct ish_stat stat = {0};
+    sqlite3 *db = NULL;
+    sqlite3_stmt *query = NULL;
+    bool found = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+                 sqlite3_prepare_v2(db, "select stat from stats natural join paths where path = x''", -1,
+                                    &query, NULL) == SQLITE_OK &&
+                 sqlite3_step(query) == SQLITE_ROW && sqlite3_column_bytes(query, 0) == sizeof(stat);
+    if (found)
+        memcpy(&stat, sqlite3_column_blob(query, 0), sizeof(stat));
+    sqlite3_finalize(query);
+    sqlite3_close(db);
+    CHECK(found, "the imported root has no entry for /");
+    CHECK(stat.mode == 0040755, "the mode of / is %o, not 40755", stat.mode);
 }
 
 /* ------------------------------------------------------- host-written files */
@@ -634,6 +658,7 @@ static int run_pinned_mode(int argc, char **argv) {
     }
 
     CHECK(path_under(argv[5], "root.active/meta.db"), "the fakefs database is missing");
+    check_root_entry(result.active_root);
     for (int i = 0; i < GUEST_PROGRAM_COUNT; i++) {
         char path[1024];
         snprintf(path, sizeof(path), "%s/root.active/data%s/%s", argv[5], GUEST_PROGRAMS_DIR,
@@ -747,6 +772,7 @@ int main(int argc, char **argv) {
     CHECK(!result.reused, "the first run must not report a reuse");
     CHECK(path_exists(result.active_root), "the active root is missing");
     CHECK(path_exists("roots/root.active/meta.db"), "the fakefs database is missing");
+    check_root_entry(result.active_root);
     CHECK(path_exists("roots/root.active/data/usr/local/bin/leg"), "leg is missing from the guest");
     CHECK(path_exists("roots/root.active/data/usr/local/bin/leg-tui"),
           "leg-tui is missing from the guest");

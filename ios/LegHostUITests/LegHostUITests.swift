@@ -238,6 +238,22 @@ final class LegHostUITests: XCTestCase {
         attachScreenshot("the session survived the child exit")
     }
 
+    /// `mkdir -p` with an absolute path stats `/` first, and stops when the
+    /// imported root does not say that it is a directory.
+    func testMkdirMakesTheParentsOfAnAbsolutePath() {
+        app.terminate()
+        app.launchArguments = Self.launchArguments + ["-leghost-reset", "-leghost-program", "/bin/sh"]
+        app.launch()
+
+        XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
+                      "the terminal is missing")
+        GuestKeyboard.focus(app)
+        // The quotes split the marker, so the echo of the command is not the
+        // output it waits for.
+        app.typeText("mkdir -p /root/a/b && test -d /root/a/b && echo MKDIR''_OK\n")
+        XCTAssertTrue(waitForTerminalText("MKDIR_OK", timeout: 60), "mkdir -p did not make the folder")
+    }
+
     /// The bridge of the ios-mobile bundle runs in the imported guest.
     ///
     /// `leg-bridge --help` exits 0 and an unknown argument exits 2, so the

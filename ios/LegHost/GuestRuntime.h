@@ -191,6 +191,11 @@ int guest_runtime_check_vector_instruction(const uint8_t *code, size_t length,
  * up. */
 int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_t size,
                                   int *cwd_result);
+
+/* Opens the fakefs root whose `data` directory is root_data_dir the way the
+ * boot does, reads the mode the guest sees for `/`, and closes the root.
+ * Returns 0, or a negative guest errno. */
+int guest_runtime_check_root_mode(const char *root_data_dir, uint32_t *mode);
 #endif
 
 #endif /* LEGHOST_GUEST_RUNTIME_H */
