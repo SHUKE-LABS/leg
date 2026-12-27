@@ -593,6 +593,12 @@ to a focused row. Its 80x24 and 120x40 views are recorded in
 `companions/leg-tui/tests/captures/tool-summary-80x24.txt` and
 `companions/leg-tui/tests/captures/tool-summary-120x40.txt`.
 
+The `--slow-first-chunk-only` mode reruns the background session check against a
+fake provider that delays its first streamed chunk (`--first-chunk-delay-ms`,
+ten seconds in CI). It reproduces the slow-runner case where the first visible
+text arrives long after the request, which the suite's screen-event waits now
+allow for.
+
 Issue #183 adds a native Linux/Windows paired responsiveness gate and a Windows
 ConPTY behavior harness. The gate records its 30-second idle CPU counters and
 keeps native core/controller failures unmet until fixed or tracked by a linked
