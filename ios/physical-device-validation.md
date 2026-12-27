@@ -73,6 +73,18 @@ xcodebuild test -project ios/LegHost.xcodeproj -scheme LegHost \
     -derivedDataPath build/dd-device
 ```
 
+### The stages that need a person
+
+XCUITest does every step it can, the system prompts and pickers included. A
+person does only the steps in this table:
+
+| Step | Why a machine cannot do it |
+| --- | --- |
+| Unlock the phone, and enter the passcode at **Enable UI Automation** | iOS takes the passcode only from a person, and a locked phone blocks the session |
+
+A step for a person has no timer and readable text, and its result is checked
+before the next one shows. Dry-run a new step on the Simulator first.
+
 ## The checklist
 
 Every item was run on the device of the table above on the day of the table.
@@ -95,37 +107,60 @@ Every item was run on the device of the table above on the day of the table.
 | The uninstall and the install clear the guest data | pass | the sessions of the guest catalog went from one to none over the uninstall and the install, and the root was imported again (a new `root.active`) |
 | A Release build on a clean device stops at the provider boundary | pass | the container of the Release build holds no guest root: the host read the provider configuration first, found no item in the Keychain of the device, and provisioned nothing |
 
+### The run of 2026-12-27
+
+The run for [#310](https://github.com/SHUKE-LABS/leg/issues/310),
+[#314](https://github.com/SHUKE-LABS/leg/issues/314) and
+[#319](https://github.com/SHUKE-LABS/leg/issues/319), on one build:
+
+| What | Value |
+| --- | --- |
+| Date | 2026-12-27 |
+| Device | iPhone 12, iOS 27.3.1 |
+| Build host | macOS 15.7.2 (Intel), Xcode 26.1.1 |
+| Commit | `13ebb54fc95e65936e5422e3d2028a11a3ddcac7` (`chore(release): v0.53.3`) |
+| Guest | the pinned `v0.50.9` ios-mobile bundle |
+| Configuration | Debug, automatic development signing |
+
+XCTest of Xcode 26.1.1 cannot launch the app on iOS 27.3.1
+(`CoreDeviceError 10004`), and `devicectl` can. For this run the UI tests
+carried a local patch that is not in the repository: `devicectl` launched
+LegHost with the arguments of the test, and the test attached to it with
+`activate()`. Local tests for the device rows were added the same way. The
+sources of the host were the commit, unchanged.
+
+| Suite | Result |
+| --- | --- |
+| `BridgeCapabilityUITests` | 12 of 12 passed |
+| `ImageAttachmentUITests` | 3 of 3 passed |
+| `LegHostUITests` | 8 of 8 passed |
+| `SkillRelaunchUITests` | 1 of 1 passed |
+| `LegHostFixtureUITests` | 11 of 11 passed; the 5 provider settings tests and `testTheStoppedGuestCannotWriteAfterManyRetries` were not run |
+
+The provider settings tests were left out because four of them clear the
+provider item in the Keychain of the phone.
+
 ### Shortcut adapter validation for issue #258
 
-The historical run above predates the iOS Shortcut adapter and is not evidence
-for this checklist. A device run for #258 must use the current commit and record
-the following outcomes:
+Run for [#310](https://github.com/SHUKE-LABS/leg/issues/310) on the device and
+the build of [The run of 2026-12-27](#the-run-of-2026-12-27). The adapter
+fails on a device: opening Apple's Shortcuts app puts LegHost in the
+background, and the host ends the session there, so no callback reaches the
+guest ([#384](https://github.com/SHUKE-LABS/leg/issues/384)).
 
-| Item | Expected evidence |
-| --- | --- |
-| Register an existing Shortcut | The Shortcuts settings form saves an exact name and its text or JSON input kind; a case-mismatched name is not accepted as the same registration |
-| Unknown name | A guest `shortcuts.invoke` request receives `denied` / `shortcut_not_registered` before Apple's Shortcuts app opens |
-| Confirmation and JSON result | The host alert names the registered Shortcut and input summary; approving a deterministic JSON-returning Shortcut gives the same structured object back to the guest |
-| Missing input and refusal | The Skill asks for missing input; denying the alert returns `denied` and no Shortcut run occurs |
-| Callback outcomes | A normal callback, missing result, cancellation, timeout, unknown Shortcut, and unavailable Shortcuts app produce the documented `ok`, `error`, `cancelled`, or `unavailable` mappings |
-| Foreground/background | The host may foreground Shortcuts for the run; backgrounding the host cancels the pending approval or callback |
-
-### Current-head follow-up attempt
-
-On 2026-11-16, the exact implementation head
-`e90c7a6ef26d75a728cede5afaebccbaef246b2c` was checked out on the macOS build
-host and the connected iPhone 12 (iOS 27.2) was selected. The one-test provider
-setup smoke was invoked with Xcode 26.1.1, but the build stopped before the test:
-Xcode reported that the Apple account and development provisioning profiles for
-the host and UI-test bundles were unavailable, and exited 65. This is a
-build-host signing failure, not a passing device result; no current-head
-Shortcut pass is claimed here.
-
-The registration, URL, callback, cancellation, and foreground/background rows
-above remain an operator-run device gate, tracked separately in [issue #310](https://github.com/SHUKE-LABS/leg/issues/310).
-The host-side focused tests and the CI jobs are the evidence available from
-this environment; the macOS/Xcode device run must replace this note before
-that validation issue can be closed.
+| Item | Result | Evidence |
+| --- | --- | --- |
+| Register a name | pass | the settings form saved a name, kept it over a relaunch, and removed it |
+| Case-mismatched name | pass | `denied`/`shortcut_not_registered`, no alert |
+| Unknown name | pass | `denied`/`shortcut_not_registered`, the Shortcuts app did not open |
+| Missing or empty input | pass | `error`/`invalid_input`, no alert |
+| Confirmation | pass | the alert `Run Shortcut?` names the Shortcut and the input as `JSON object with fields: format, value` |
+| Refusal | pass | **Deny** gives `denied`/`user_refused`; the Shortcuts app did not open and the session went on |
+| JSON result, without leaving the app | pass | `testARealShortcutJSONResultCrossesTheHostAndGuestBoundary`, with the opener of the fixture |
+| Approved run through the Shortcuts app | **fail** (#384) | **Allow** opened Shortcuts; back in LegHost: `IOS_SESSION_INTERRUPTED`, `bridge=closed,replies=1,reply_statuses=approval_required`; the audit log holds no answer to the approved request |
+| JSON, text, and missing result; cancel in Shortcuts; timeout; a Shortcut that does not exist | **fail** (#384) | not run one by one: each needs the session to outlive the opening of the Shortcuts app |
+| Shortcuts app not available | not run | the app is installed on the device; the host tests cover the mapping |
+| Foreground/background | **fail** (#384) | the switch the adapter makes itself ends the session |
 
 ### The persistence boundaries on the device
 
@@ -209,56 +244,48 @@ suite and on its own.
 - The behaviour of the host when the device is out of space or when the
   pinned runtime files are broken. The faults of the device are induced by the
   controls of the fixture, and they were checked on the device.
-- The capability bridge. The run above predates it; see below.
 
 ## The capability bridge on the device
 
-The Photos and Files bridge has not been run on a physical device yet. The
-device run is pending in
-[#314](https://github.com/SHUKE-LABS/leg/issues/314): the pinned `v0.50.9`
-`leg-bridge` carries the bridge capabilities, and the run needs an operator
-at the phone. Until then the
-coverage is the simulator and the fixtures: `BridgeListenerTests`,
-`PhotosAdapterTests`, `FilesAdapterTests`, `GuestSkillInstallerTests`,
-`BridgeCapabilityUITests`, and `SkillRelaunchUITests`.
+The run for [#314](https://github.com/SHUKE-LABS/leg/issues/314), on the
+device and the build of [The run of 2026-12-27](#the-run-of-2026-12-27). A
+script in the guest sent the requests through the pinned `leg-bridge`; the
+operator answered the system prompts and the pickers.
 
-The checklist below is the procedure of that run. It records, for the same
-build:
-
-| Item | Evidence to record |
-| --- | --- |
-| Photos authorization: not determined, full, limited, denied, restricted, revoked | the status and reason of `photos.search` for each state |
-| The longest video | `photos.search` with `duration_desc` returns the same first asset twice |
-| Photos export to the workspace and to the Files picker | the `sha256` of the result matches the file |
-| Files import and export | the round trip keeps size and `sha256`; a second export to the same folder is `duplicate_destination` |
-| A file over 256 MiB | `error`/`size_limit`, no staging left |
-| A file outside the picked scope | `denied`/`invalid_selection`, nothing read or staged |
-| A symlinked parent | waived on the device: an iOS Files provider cannot hold one; fixture-only (`FilesAdapterTests`) |
-| A cancelled picker and a stopped session | `cancelled`, the listener closed, no staging left |
-| The Skill | discovered by the agent, kept across a relaunch |
-| The device log | no asset bytes, credentials, approval tokens, or native paths |
+| Item | Result | Evidence |
+| --- | --- | --- |
+| Photos: not determined, then full access | PENDING | |
+| Photos: limited access | PENDING | |
+| Photos: denied | pass | `photos.search` gives `denied`/`user_refused` and no asset, on the first request and on the next one |
+| Photos: restricted | not run | needs a device under parental or management limits; `PhotosAdapterTests` covers the mapping |
+| Photos: access revoked during a session | not run | iOS ends the app when its Photos permission changes, so no session is left to answer; `PhotosAdapterTests` covers the recheck |
+| The longest video | PENDING | |
+| Photos export to the workspace and to the Files picker | PENDING | |
+| Files import and export | PENDING | |
+| A file over 256 MiB | PENDING | |
+| A file outside the picked scope | not run | the system picker only returns what the operator picked; `FilesAdapterTests` covers `denied`/`invalid_selection` |
+| A symlinked parent | waived | an iOS Files provider cannot hold one; fixture-only (`FilesAdapterTests`) |
+| A cancelled picker | pass | `cancelled`/`cancelled`, no file in the workspace |
+| A stopped session | pass | the session went to the background with the picker open: `bridge=closed`, no socket and no staging left |
+| The Skill | pass | `SkillRelaunchUITests`: discovered by the agent and kept across a relaunch |
+| The device log | PENDING | |
 
 ## Image attachments on the device
 
-The image attachment path ([#291](https://github.com/SHUKE-LABS/leg/issues/291))
-has not been run on a physical device yet. The pinned `v0.50.9` guest
-carries the receiver ([#319](https://github.com/SHUKE-LABS/leg/issues/319)),
-and the run needs an operator at the phone. Until then the coverage is the
-simulator and the fixtures: `ImageAttachmentsTests` with the host tests,
-`ImageAttachmentUITests` (including one ordered text/image/text turn through
-the pinned `leg-tui`), and the `leg-tui` receiver tests. The run
-uses the device command of [The tests on the device](#the-tests-on-the-device)
-and records, for one build:
+The run for [#319](https://github.com/SHUKE-LABS/leg/issues/319), on the
+device and the build of [The run of 2026-12-27](#the-run-of-2026-12-27).
 
-| Item | Evidence to record |
-| --- | --- |
-| Photos picker | a JPEG, a PNG, and a HEIC (sent as JPEG) each show a preview, `Photos · <name>`, MIME, and size; denied and limited library access do not block the picker |
-| Files picker | a PNG from On My iPhone and from iCloud Drive stages; a file whose provider revoked access is `permission_revoked` |
-| Clipboard | a copied image stages as `Clipboard · pasted-image.<ext>`; denying the paste prompt is `paste_denied`; text paste still types text |
-| Rejections | a renamed non-image, a MIME mismatch, a 10 MB+ image, and a fourth large image over 32 MB stage nothing |
-| Cancel | closing either picker leaves the tray and the guest draft unchanged |
-| Ordered turn | text, an inserted image, and text submit as one turn; the provider receives the image SHA-256 |
-| Receiver exit | after quitting `leg-tui` under a shell, **Insert** is `receiver_unavailable` and the image stays in the tray |
-| Unsupported model | a text-only model fails before the request; the draft keeps the image |
-| Cleanup | background, relaunch, and a killed host leave `Library/Application Support/LegHost/attachments` and `data/tmp/leghost-attachments` empty |
-| The device log | no image bytes, Photos or Files paths, credentials, or upload tokens |
+| Item | Result | Evidence |
+| --- | --- | --- |
+| Photos picker | PENDING | |
+| Photos picker while Photos access is denied | pass | the picker opens; **Cancel** leaves the tray empty |
+| Files picker | PENDING | |
+| A file whose provider revoked access | not run | no provider on the device revokes access on request; `ImageAttachmentsTests` covers `permission_revoked` |
+| Clipboard | PENDING | |
+| Rejections | PENDING | |
+| Cancel | pass | closing the Files picker and the Photos picker leaves the tray and the draft unchanged |
+| Ordered turn | pass | `testAnInsertedImageReachesTheProviderAsOneOrderedTurn`: one request with text/image/text, and the fixture matched the SHA-256 of the image |
+| Receiver exit | pass | after `leg-tui` ended under a shell, **Insert** reports that the session cannot receive images, and the image stays in the tray |
+| Unsupported model | PENDING | |
+| Cleanup | pass | both attachment directories are empty 8 s after the app went to the background, after a relaunch, and after a relaunch that followed a killed host |
+| The device log | PENDING | |
