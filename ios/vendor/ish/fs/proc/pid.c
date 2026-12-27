@@ -34,7 +34,12 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
         return _ESRCH;
     lock(&task->general_lock);
     lock(&task->group->lock);
-    lock(&task->sighand->lock);
+    // The leader of a group whose other threads still run stays in the task
+    // table after it exited, and it has no sighand any more. do_exit clears
+    // the sighand under pids_lock, so it cannot go away while this runs.
+    struct sighand *sighand = task->sighand;
+    if (sighand != NULL)
+        lock(&sighand->lock);
 
     proc_printf(buf, "%d ", task->pid);
     proc_printf(buf, "(%.16s) ", task->comm);
@@ -84,10 +89,10 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     proc_printf(buf, "%lu ", (unsigned long) task->blocked & 0xffffffff);
     uint32_t ignored = 0;
     uint32_t caught = 0;
-    for (int i = 0; i < 32; i++) {
-        if (task->sighand->action[i].handler == SIG_IGN_)
+    for (int i = 0; sighand != NULL && i < 32; i++) {
+        if (sighand->action[i].handler == SIG_IGN_)
             ignored |= 1l << i;
-        else if (task->sighand->action[i].handler != SIG_DFL_)
+        else if (sighand->action[i].handler != SIG_DFL_)
             caught |= 1l << i;
     }
     proc_printf(buf, "%lu ", (unsigned long) ignored);
@@ -101,7 +106,8 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     // that's enough for now
     proc_printf(buf, "\n");
 
-    unlock(&task->sighand->lock);
+    if (sighand != NULL)
+        unlock(&sighand->lock);
     unlock(&task->group->lock);
     unlock(&task->general_lock);
     proc_put_task(task);
@@ -373,6 +379,11 @@ static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
+    // An exited leader whose other threads still run has no fs any more.
+    if (task->fs == NULL) {
+        proc_put_task(task);
+        return _ESRCH;
+    }
     lock(&task->fs->lock);
     int err = generic_getpath(task->fs->pwd, buf);
     unlock(&task->fs->lock);
