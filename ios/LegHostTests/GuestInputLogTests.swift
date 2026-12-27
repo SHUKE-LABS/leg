@@ -13,16 +13,18 @@ final class GuestInputLogTests: XCTestCase {
     }
 
     func testAShortWriteNamesBothCounts() {
-        XCTAssertEqual(
-            GuestInputLog.message(written: 2, requested: 4),
-            "[LegHost] forwarded 2 of 4 bytes to the guest")
+        guard let message = GuestInputLog.message(written: 2, requested: 4) else {
+            return XCTFail("a short write has no message")
+        }
+        XCTAssertEqual(message, "[LegHost] forwarded 2 of 4 bytes to the guest")
     }
 
     func testAFailedWriteNamesTheErrorCode() {
         // The runtime answers a write it could not take with the error code
         // of the kernel: ENOTTY is 25.
-        XCTAssertEqual(
-            GuestInputLog.message(written: -25, requested: 4),
-            "[LegHost] the terminal input was not forwarded: error -25")
+        guard let message = GuestInputLog.message(written: -25, requested: 4) else {
+            return XCTFail("a failed write has no message")
+        }
+        XCTAssertEqual(message, "[LegHost] the terminal input was not forwarded: error -25")
     }
 }
