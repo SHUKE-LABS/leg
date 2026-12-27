@@ -43,4 +43,87 @@ final class GuestRuntimeKernelTests: XCTestCase {
         XCTAssertEqual(guest_runtime_check_uname_hostname_bounds(), 1)
         #endif
     }
+
+    #if DEBUG
+    /// The errno values of a Linux guest, which differ from the ones of the host.
+    private enum GuestErrno {
+        static let again: Int32 = -11
+        static let invalid: Int32 = -22
+        static let noSystemCall: Int32 = -38
+        static let timedOut: Int32 = -110
+    }
+
+    /// Makes one match-any `FUTEX_WAIT_BITSET` call, changed by `configure`,
+    /// and returns its result and the milliseconds it took.
+    private func futexWait(
+        _ configure: (inout guest_futex_wait_check) -> Void
+    ) -> (result: Int32, milliseconds: Double) {
+        var check = guest_futex_wait_check()
+        check.bitset = 0xffff_ffff
+        configure(&check)
+        var elapsed: Int64 = 0
+        let result = guest_runtime_check_futex_wait_bitset(check, &elapsed)
+        return (result, Double(elapsed) / 1_000_000)
+    }
+
+    /// The deadline is absolute on the clock the guest names, and the call
+    /// does not return before it.
+    func testAFutexWaitEndsAtItsDeadline() {
+        for realtime in [false, true] {
+            let wait = futexWait {
+                $0.realtime = realtime
+                $0.deadline_ms = 200
+            }
+            XCTAssertEqual(wait.result, GuestErrno.timedOut, "realtime: \(realtime)")
+            XCTAssertGreaterThanOrEqual(wait.milliseconds, 200, "realtime: \(realtime)")
+            XCTAssertLessThan(wait.milliseconds, 1000, "realtime: \(realtime)")
+        }
+    }
+
+    func testAFutexWaitWithAPassedDeadlineDoesNotWait() {
+        for realtime in [false, true] {
+            let wait = futexWait {
+                $0.realtime = realtime
+                $0.deadline_ms = -1000
+            }
+            XCTAssertEqual(wait.result, GuestErrno.timedOut, "realtime: \(realtime)")
+            XCTAssertLessThan(wait.milliseconds, 200, "realtime: \(realtime)")
+        }
+    }
+
+    func testAFutexWaitOnAChangedValueDoesNotWait() {
+        let wait = futexWait {
+            $0.value = 1
+            $0.deadline_ms = 5000
+        }
+        XCTAssertEqual(wait.result, GuestErrno.again)
+        XCTAssertLessThan(wait.milliseconds, 5000)
+    }
+
+    func testAFutexWakeEndsAFutexWait() {
+        let wait = futexWait {
+            $0.deadline_ms = 5000
+            $0.wake = true
+        }
+        XCTAssertEqual(wait.result, 0)
+        XCTAssertLessThan(wait.milliseconds, 5000)
+    }
+
+    func testAFutexWaitRefusesABitsetItCannotMatch() {
+        XCTAssertEqual(futexWait { $0.bitset = 0 }.result, GuestErrno.invalid)
+        XCTAssertEqual(futexWait { $0.bitset = 1 }.result, GuestErrno.noSystemCall)
+    }
+
+    func testAFutexWaitRefusesAnInvalidDeadline() {
+        let minusOne = UInt32(bitPattern: -1)
+        for (sec, nsec) in [(0, minusOne), (0, 1_000_000_000), (minusOne, 0)] as [(UInt32, UInt32)] {
+            let wait = futexWait {
+                $0.raw_deadline = true
+                $0.raw_sec = sec
+                $0.raw_nsec = nsec
+            }
+            XCTAssertEqual(wait.result, GuestErrno.invalid, "sec: \(sec), nsec: \(nsec)")
+        }
+    }
+    #endif
 }

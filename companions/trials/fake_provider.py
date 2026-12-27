@@ -116,10 +116,12 @@ class Fixture:
         scenario: str,
         workspace: Path | None,
         hold_after_first_chunk: bool = False,
+        first_chunk_delay_ms: int = 0,
     ):
         self.scenario = scenario
         self.workspace = workspace
         self.hold_after_first_chunk = hold_after_first_chunk
+        self.first_chunk_delay_ms = first_chunk_delay_ms
         self.lock = threading.Lock()
         self.counts: dict[str, int] = {}
         self.request_count = 0
@@ -409,6 +411,7 @@ class Fixture:
                 },
             )
         )
+        first_chunk_delayed = False
         for index, block in enumerate(blocks):
             block_type = block["type"]
             if block_type == "text":
@@ -423,6 +426,14 @@ class Fixture:
                 if not isinstance(chunks, list):
                     midpoint = max(1, len(value) // 2)
                     chunks = [value[:midpoint], value[midpoint:]]
+                if self.first_chunk_delay_ms and not first_chunk_delayed:
+                    # A slow runner can take many seconds between the request
+                    # and the first visible text. The delay is applied before
+                    # the first chunk of the stream, so the client sees the
+                    # same idle gap a loaded machine produces.
+                    first_chunk_delayed = True
+                    self.record_wait(request_number, marker, self.first_chunk_delay_ms)
+                    time.sleep(self.first_chunk_delay_ms / 1000)
                 chunk_clock_started_ns = time.perf_counter_ns()
                 for chunk_index, chunk in enumerate(chunks):
                     if chunk_interval_ms:
@@ -1168,9 +1179,17 @@ def main() -> int:
         action="store_true",
         help="test-only: hold paused-live-text after its first chunk until released",
     )
+    parser.add_argument(
+        "--first-chunk-delay-ms",
+        type=int,
+        default=0,
+        help="test-only: delay the first streamed chunk of every response by this many milliseconds",
+    )
     args = parser.parse_args()
     if args.hold_after_first_chunk and args.scenario != "paused-live-text":
         parser.error("--hold-after-first-chunk requires --scenario paused-live-text")
+    if args.first_chunk_delay_ms < 0:
+        parser.error("--first-chunk-delay-ms cannot be negative")
     if args.workspace is not None:
         workspace = args.workspace.expanduser().resolve()
         if not workspace.is_dir():
@@ -1178,7 +1197,12 @@ def main() -> int:
     else:
         workspace = None
 
-    fixture = Fixture(args.scenario, workspace, args.hold_after_first_chunk)
+    fixture = Fixture(
+        args.scenario,
+        workspace,
+        args.hold_after_first_chunk,
+        args.first_chunk_delay_ms,
+    )
     fixture.prepare_hook()
     handler_type = type("FixtureHandler", (Handler,), {"fixture": fixture})
     try:

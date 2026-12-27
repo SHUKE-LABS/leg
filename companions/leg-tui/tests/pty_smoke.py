@@ -50,6 +50,15 @@ ROWS = 40
 COLUMNS = 160
 STOP_DELAY_SECONDS = 2.1
 TRANSCRIPT_FRAME_QUIET_SECONDS = 0.12
+# The screen-event waits below only give up when the terminal never shows the
+# expected text. A loaded self-hosted Intel Mac runner can need more than ten
+# seconds between a request and the first visible text, so the budget is wide
+# enough for that: it costs nothing on a passing run, because every wait
+# returns as soon as the text appears.
+SCREEN_EVENT_TIMEOUT_SECONDS = 30.0
+# The delay the fake provider applies before its first chunk in the slow-runner
+# reproduction. The screen-event budget has to outlast it.
+SLOW_FIRST_CHUNK_DELAY_MS = 10_000
 
 
 class TerminalCapture:
@@ -169,7 +178,7 @@ def read_until(
     child: subprocess.Popen[bytes],
     capture: TerminalCapture,
     expected: str,
-    timeout: float = 8.0,
+    timeout: float = SCREEN_EVENT_TIMEOUT_SECONDS,
 ) -> None:
     deadline = time.monotonic() + timeout
     while not capture.contains(expected):
@@ -201,7 +210,7 @@ def read_until_not_contains(
     child: subprocess.Popen[bytes],
     capture: TerminalCapture,
     unexpected: str,
-    timeout: float = 8.0,
+    timeout: float = SCREEN_EVENT_TIMEOUT_SECONDS,
 ) -> None:
     deadline = time.monotonic() + timeout
     while capture.contains(unexpected):
@@ -236,6 +245,9 @@ def read_until_rows_change(
     previous_body: str,
     timeout: float = 2.0,
 ) -> str:
+    # This budget stays short on purpose: it bounds how long the transcript
+    # may take to redraw and settle, and the callers scroll in a loop, so a
+    # generous budget would multiply the time a real failure takes to report.
     deadline = time.monotonic() + timeout
     settled_at: float | None = None
     settled_view: tuple[str, str] | None = None
@@ -313,7 +325,7 @@ def read_until_workspace_path(
     child: subprocess.Popen[bytes],
     capture: TerminalCapture,
     expected: str,
-    timeout: float = 8.0,
+    timeout: float = SCREEN_EVENT_TIMEOUT_SECONDS,
 ) -> None:
     deadline = time.monotonic() + timeout
     while workspace_path_text(capture) != expected:
@@ -392,7 +404,11 @@ def kill_owned_process_group(child: subprocess.Popen[bytes]) -> None:
     if sys.platform != "linux":
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=2)
+            # Cleanup runs from a finally block, so a wait that times out here
+            # would replace the failure that led to cleanup with a less useful
+            # one. The kill above already asked the child to die.
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=2)
         return
     # The PTY UI has its own session. Its supervisor and leg children create
     # separate groups, so snapshot descendants before closing the UI's pipes.
@@ -407,7 +423,10 @@ def kill_owned_process_group(child: subprocess.Popen[bytes]) -> None:
             child.wait(timeout=2)
         except subprocess.TimeoutExpired:
             child.kill()
-            child.wait(timeout=2)
+            # As above: a cleanup wait must not mask the failure that led to
+            # cleanup.
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=2)
 
     def pending_owned() -> dict[int, tuple[int, int]]:
         return {
@@ -465,6 +484,9 @@ def drain_until_exit(
     timeout: float = 8.0,
     diagnostic_timeout: float | None = None,
 ) -> int:
+    # The timeout here is the assertion: it bounds how long the TUI may take to
+    # exit after Ctrl-C. It is not a screen-event wait, so it keeps its own
+    # budget.
     started_at = time.monotonic()
     deadline = started_at + timeout
     observation_deadline = started_at + max(timeout, diagnostic_timeout or timeout)
@@ -607,7 +629,7 @@ def read_until_screen_text(
     child: subprocess.Popen[bytes],
     output: TerminalCapture | bytearray,
     needle: str,
-    timeout: float = 8.0,
+    timeout: float = SCREEN_EVENT_TIMEOUT_SECONDS,
     rows: int = DEFAULT_ROWS,
     columns: int = DEFAULT_COLUMNS,
 ) -> None:
@@ -652,7 +674,7 @@ def wait_for_status(
     status_url: str,
     predicate: Any,
     description: str,
-    timeout: float = 3.0,
+    timeout: float = SCREEN_EVENT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
@@ -1194,6 +1216,7 @@ def start_fixture(
     scenario: str,
     workspace: Path | None,
     hold_after_first_chunk: bool = False,
+    first_chunk_delay_ms: int = 0,
 ) -> tuple[subprocess.Popen[str], str]:
     command = [
         sys.executable,
@@ -1207,6 +1230,8 @@ def start_fixture(
     ]
     if hold_after_first_chunk:
         command.append("--hold-after-first-chunk")
+    if first_chunk_delay_ms:
+        command.extend(["--first-chunk-delay-ms", str(first_chunk_delay_ms)])
     fixture = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -2753,6 +2778,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
 def run_background_session_busy_smoke(args: argparse.Namespace) -> None:
     repository = Path(__file__).resolve().parents[2]
     fixture_path = repository / "trials" / "fake_provider.py"
+    first_chunk_delay_ms = int(getattr(args, "first_chunk_delay_ms", 0) or 0)
     with tempfile.TemporaryDirectory(prefix="leg-tui-background-pty-") as temporary:
         root = Path(temporary)
         workspace = root / "workspace"
@@ -2763,6 +2789,7 @@ def run_background_session_busy_smoke(args: argparse.Namespace) -> None:
             "paused-live-text",
             workspace,
             hold_after_first_chunk=True,
+            first_chunk_delay_ms=first_chunk_delay_ms,
         )
         master_fd = slave_fd = None
         child = None
@@ -3324,6 +3351,9 @@ def normalized_workbench_capture(screen: str) -> str:
     lines = []
     for line in screen.splitlines():
         line = re.sub(r"(workspace: ).*?( · catalog: )", r"\1<workspace>\2", line)
+        # A narrow header gives the workspace a row of its own.
+        if " · catalog: " not in line:
+            line = re.sub(r"^(workspace: ).*$", r"\1<workspace>", line)
         line = re.sub(r"(catalog: [^·]+ · )[^ ]+", r"\1<elapsed>", line)
         lines.append(line.rstrip())
     return "\n".join(lines).rstrip() + "\n"
@@ -3624,6 +3654,30 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             assert "Browse/switch sessions" in output.text(), output.text()
             os.write(master_fd, b"\x1b")
             drain_for(master_fd, output, 0.1, child)
+
+            resize_pty(slave_fd, 24, 48)
+            drain_for(master_fd, output, 0.2, child)
+            screen_48 = terminal_screen_text(bytes(output.raw), 24, 48)
+            assert "Alpha draft survives session changes" in screen_48, screen_48
+            assert "bash · exit 7 · check nonzero status" in screen_48, screen_48
+            compare_workbench_capture(
+                "tool-summary-48x24.txt",
+                screen_48,
+                getattr(args, "update_workbench_captures", False),
+            )
+            os.write(master_fd, b"\x1bOQ")
+            read_until(master_fd, child, output, "Command palette")
+            drain_for(master_fd, output, 0.1, child)
+            palette_48 = terminal_screen_text(bytes(output.raw), 24, 48)
+            assert "Exit and save drafts  [Ctrl-C]" in palette_48, palette_48
+            compare_workbench_capture(
+                "command-palette-48x24.txt",
+                palette_48,
+                getattr(args, "update_workbench_captures", False),
+            )
+            os.write(master_fd, b"\x1b")
+            drain_for(master_fd, output, 0.1, child)
+
             resize_pty(slave_fd, 40, 120)
             drain_for(master_fd, output, 0.2, child)
             screen_120 = terminal_screen_text(bytes(output.raw), 40, 120)
@@ -3911,7 +3965,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 columns=79,
             )
             small_screen = terminal_screen_text(bytes(output), 23, 79)
-            assert "Minimum supported size: 80 columns x 24 rows" in small_screen, small_screen
+            assert "Minimum supported size: 48 columns x 24 rows" in small_screen, small_screen
             os.write(master_fd, b"\r")
             read_until_screen_text(
                 master_fd,
@@ -4011,6 +4065,45 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             assert "Sessions" in inspector_screen, inspector_screen
             os.write(master_fd, b"\x1bOS")
             drain_for(master_fd, output, 0.1)
+
+            narrow_prompt = "a prompt from a phone"
+            os.write(master_fd, narrow_prompt.encode())
+            resize_pty(slave_fd, 24, 47)
+            read_until_screen_text(
+                master_fd, child, output, "Terminal too small", rows=24, columns=47
+            )
+            os.write(master_fd, b"\r")
+            read_until_screen_text(
+                master_fd, child, output, "Send rejected", rows=24, columns=47
+            )
+            assert request_status(status_url)["requests"] == 1, (
+                "a send at 47 columns invoked the provider"
+            )
+            resize_pty(slave_fd, 24, 48)
+            read_until_screen_text(
+                master_fd, child, output, narrow_prompt, rows=24, columns=48
+            )
+            os.write(master_fd, b"\r")
+            deadline = time.monotonic() + 8.0
+            while True:
+                drain_for(master_fd, output, 0.1, child)
+                narrow_screen = terminal_screen_text(bytes(output), 24, 48)
+                if (
+                    narrow_screen.count("Outcome: succeeded") == 2
+                    or time.monotonic() >= deadline
+                ):
+                    break
+            assert request_status(status_url)["requests"] == 2, narrow_screen
+            narrow_screen = wait_for_settled_workbench_screen(
+                master_fd, child, output, rows=24, columns=48
+            )
+            assert f"You: {narrow_prompt}" in narrow_screen, narrow_screen
+            assert narrow_screen.count("Outcome: succeeded") == 2, narrow_screen
+            compare_workbench_capture(
+                "workbench-48x24.txt",
+                narrow_screen,
+                getattr(args, "update_workbench_captures", False),
+            )
             os.write(master_fd, b"\x03")
             status = drain_until_exit(master_fd, child, output)
             assert status == 0, f"TUI exit status was {status}"
@@ -4071,7 +4164,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 assert termios.tcgetattr(tty_slave) == original
                 os.close(tty_master)
                 os.close(tty_slave)
-            assert request_status(status_url)["requests"] == 1
+            assert request_status(status_url)["requests"] == 2
         finally:
             if child is not None and child.poll() is None:
                 child.kill()
@@ -4276,12 +4369,40 @@ def main() -> None:
     parser.add_argument(
         "--update-workbench-captures",
         action="store_true",
-        help="rewrite the checked-in 80x24 and 120x40 screen captures",
+        help="rewrite the checked-in 48x24, 80x24, and 120x40 screen captures",
+    )
+    parser.add_argument(
+        "--first-chunk-delay-ms",
+        type=int,
+        default=None,
+        help=(
+            "delay the fake provider's first streamed chunk by this many "
+            "milliseconds, to reproduce a slow runner"
+        ),
+    )
+    parser.add_argument(
+        "--slow-first-chunk-only",
+        action="store_true",
+        help="run only the background session smoke against a slow first provider chunk",
     )
     args = parser.parse_args()
+    if args.first_chunk_delay_ms is not None and args.first_chunk_delay_ms < 0:
+        parser.error("--first-chunk-delay-ms cannot be negative")
+    if args.first_chunk_delay_ms is None:
+        args.first_chunk_delay_ms = (
+            SLOW_FIRST_CHUNK_DELAY_MS if args.slow_first_chunk_only else 0
+        )
     os.environ["LEG_CONTEXT_WINDOW_TOKENS"] = "200000"
     os.environ.pop("LEG_CONTEXT_RESERVE_TOKENS", None)
     os.environ.pop("LEG_CONTEXT_KEEP_RECENT_TOKENS", None)
+    if args.slow_first_chunk_only:
+        if not args.web_bin:
+            parser.error("--web-bin is required for the slow first chunk smoke")
+        run_background_session_busy_smoke(args)
+        print(
+            "leg-tui background session PTY checks passed with a slow first provider chunk"
+        )
+        return
     if args.tool_summary_only:
         run_tool_summary_smoke(args)
         print("leg-tui compact tool summary PTY checks passed")
