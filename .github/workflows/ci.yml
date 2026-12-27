@@ -747,6 +747,11 @@ jobs:
               testImagesFromEverySourceReachTheGuestAsOpaqueNotices
               testARejectedImageStagesNothing
               testAnInsertedImageReachesTheProviderAsOneOrderedTurn
+          # The narrowest screen the terminal has to be readable on: 390x844.
+          - shard: ui-turn
+            class: LegHostFixtureUITests
+            device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-12
+            tests: testTheSuccessScenarioCompletesOneTurn
     name: ios-bridge-lifecycle (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@v5
@@ -768,11 +773,23 @@ jobs:
           echo "${llvm_prefix}/bin" >>"${GITHUB_PATH}"
           "${llvm_prefix}/bin/ld.lld" --version
 
+      - name: Create the simulator of the shard
+        if: ${{ matrix.device_type }}
+        shell: bash
+        env:
+          DEVICE_TYPE: ${{ matrix.device_type }}
+        run: |
+          set -euo pipefail
+          udid="$(xcrun simctl create "leg-ci-${GITHUB_RUN_ID}" "${DEVICE_TYPE}")"
+          echo "CREATED_SIMULATOR_UDID=${udid}" >>"${GITHUB_ENV}"
+
       - name: Boot an iPhone simulator
         shell: bash
         run: |
           set -euo pipefail
-          udid="$(xcrun simctl list devices available -j | python3 -c '
+          udid="${CREATED_SIMULATOR_UDID:-}"
+          if [[ -z "${udid}" ]]; then
+            udid="$(xcrun simctl list devices available -j | python3 -c '
           import json
           import sys
 
@@ -783,6 +800,7 @@ jobs:
                       print(device["udid"])
                       raise SystemExit
           ')"
+          fi
           if [[ -z "${udid}" ]]; then
             echo "::error::no available iPhone simulator was found"
             exit 1
@@ -847,6 +865,9 @@ jobs:
             xcrun simctl shutdown "${SIMULATOR_UDID}" || true
           fi
           xcrun simctl shutdown all || true
+          if [[ -n "${CREATED_SIMULATOR_UDID:-}" ]]; then
+            xcrun simctl delete "${CREATED_SIMULATOR_UDID}"
+          fi
 
   cross:
     runs-on: ubuntu-latest

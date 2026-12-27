@@ -23,6 +23,9 @@
 
 #include <os/log.h>
 
+#include "emu/cpu.h"
+#include "emu/interrupt.h"
+#include "emu/tlb.h"
 #include "fs/devices.h"
 #include "fs/IshBridgeSocketHook.h"
 #include "fs/fd.h"
@@ -985,6 +988,55 @@ out:
     task_destroy(task);
     unlock(&pids_lock);
     free(call);
+    return result;
+}
+
+/* The guest page of the instruction check: the code and the memory operand. */
+#define VECTOR_CHECK_PAGE 0x10000
+#define VECTOR_CHECK_CODE (VECTOR_CHECK_PAGE << PAGE_BITS)
+#define VECTOR_CHECK_OPERAND (VECTOR_CHECK_CODE + 64)
+
+int guest_runtime_check_vector_instruction(const uint8_t *code, size_t length,
+                                           const uint32_t source[4], uint32_t destination[4]) {
+    static const uint8_t breakpoint = 0xcc;
+    int result = -1;
+    if (length > 15)
+        return result;
+    struct task *previous = current;
+    struct task *task = task_create_(NULL);
+    if (task == NULL)
+        return result;
+    task_set_mm(task, mm_new());
+    current = task;
+
+    write_wrlock(&task->mem->lock);
+    int err = pt_map_nothing(task->mem, VECTOR_CHECK_PAGE, 1, P_RWX);
+    write_wrunlock(&task->mem->lock);
+    if (err < 0 ||
+        user_write(VECTOR_CHECK_CODE, code, length) ||
+        user_put(VECTOR_CHECK_CODE + (addr_t) length, breakpoint) ||
+        user_write(VECTOR_CHECK_OPERAND, source, sizeof(union xmm_reg)))
+        goto out;
+
+    struct cpu_state *cpu = &task->cpu;
+    memcpy(&cpu->xmm[0], destination, sizeof(union xmm_reg));
+    memcpy(&cpu->xmm[1], source, sizeof(union xmm_reg));
+    cpu->eax = VECTOR_CHECK_OPERAND;
+    cpu->eip = VECTOR_CHECK_CODE;
+    struct tlb tlb = {0};
+    tlb_refresh(&tlb, &task->mem->mmu);
+    read_wrlock(&task->mem->lock);
+    int interrupt = cpu_run_to_interrupt(cpu, &tlb);
+    read_wrunlock(&task->mem->lock);
+    memcpy(destination, &cpu->xmm[0], sizeof(union xmm_reg));
+    result = interrupt == INT_BREAKPOINT ? 0 : interrupt;
+
+out:
+    current = previous;
+    mm_release(task->mm);
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
     return result;
 }
 #endif

@@ -20,7 +20,7 @@ enum GuestHostPhase: Equatable {
 /// The size the guest terminal has, in character cells.
 struct GuestTerminalSize: Equatable {
     /// The smallest terminal the guest program works in.
-    static let minimumColumns = 80
+    static let minimumColumns = 48
     static let minimumRows = 24
 
     var columns = 0

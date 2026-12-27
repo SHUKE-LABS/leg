@@ -30,6 +30,24 @@ forms cannot be confused.
 This is the only instruction the pinned guest bundle needs that the
 vendored emulator did not implement.
 
+## `emu`: `movlhps`, `movhlps` and `shufps`
+
+Upstream decodes these instructions but gives them wrong results. The guest
+programs since v0.52.8 use `movlhps` and `shufps` to build strings, so the
+guest got a string with a null pointer and died with `SIGSEGV` in its first
+turn.
+
+- `emu/decode.h`: `0f 16` and `0f 12` are `movhps` and `movlps` with a memory
+  operand, and `movlhps` and `movhlps` with a register operand. Upstream took
+  the register operand from the general registers. The register form now takes
+  it from the XMM registers.
+- `emu/vec.c`, `emu/vec.h`: `vec_movlh_ps128` and `vec_movhl_ps128` move the
+  half of the register for these forms.
+- `emu/vec.c`: `vec_shuffle_ps128` wrote the first lane of the destination
+  before it read the others. It now reads its operands first.
+
+`GuestRuntimeKernelTests` checks the results.
+
 ## `fs/sock` and `fs/IshBridgeSocketHook`: the fixed LegHost capability socket
 
 The iSH Unix socket namespace normally maps every guest socket to another
