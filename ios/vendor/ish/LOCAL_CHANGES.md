@@ -252,6 +252,21 @@ while the task lets its files go, and it holds for the exit of a task as
 well: the files of a task that exits are detached under the lock of the
 tasks, so the walk of the /proc sees either the files of the task or none.
 
+## `fs/proc/pid.c`: a process that outlives its main thread
+
+When the main thread of a process exits and another thread still runs, the
+leader stays in the task table and is not a zombie yet, but `do_exit` already
+cleared its `sighand` and its `fs`. Upstream reads both without a check, so
+`ps`, which reads `/proc/<pid>/stat`, took the host down.
+
+- `/proc/<pid>/stat` shows 0 for the ignored and caught signals of such a
+  process. The other fields are unchanged.
+- `/proc/<pid>/cwd` of such a process gets `ESRCH`.
+
+`do_exit` clears `sighand` under `pids_lock`, which the read holds, but it
+releases `fs` without that lock. A read of `cwd` at the moment the thread exits
+can therefore still race.
+
 ## `fs/IshBridgeSocketHook.c`, `fs/sock.c`: the capability bridge endpoint
 
 The LegHost guest reaches the host's capability listener at one fixed path,

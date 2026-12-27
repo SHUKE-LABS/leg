@@ -1203,4 +1203,99 @@ out:
     unlock(&pids_lock);
     return result;
 }
+
+static struct proc_dir_entry *proc_check_entry(const char *name) {
+    for (size_t index = 0; index < proc_pid.children->count; index++) {
+        struct proc_dir_entry *entry = &proc_pid.children->entries[index];
+        if (strcmp(entry->name, name) == 0)
+            return entry;
+    }
+    return NULL;
+}
+
+static void *proc_check_exit(void *context) {
+    current = context;
+    do_exit(0);
+}
+
+int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_t size,
+                                  int *cwd_result) {
+    struct proc_dir_entry *stat = proc_check_entry("stat");
+    struct proc_dir_entry *cwd = proc_check_entry("cwd");
+    struct tgroup *group = calloc(1, sizeof(*group));
+    if (stat == NULL || cwd == NULL || group == NULL || size == 0) {
+        free(group);
+        return 1;
+    }
+    list_init(&group->threads);
+    list_init(&group->session);
+    list_init(&group->pgroup);
+    lock_init(&group->lock);
+    cond_init(&group->child_exit);
+    cond_init(&group->stopped_cond);
+
+    /* The threads share what the threads of a guest share, so the exit of
+     * the leader leaves the resources to the other thread. */
+    struct mm *mm = mm_new();
+    struct fs_info *fs = fs_info_new();
+    struct sighand *sighand = sighand_new();
+    sighand->action[SIGHUP_].handler = SIG_IGN_;
+    sighand->action[SIGUSR1_].handler = 0x1000;
+    mm->refcount = fs->refcount = sighand->refcount = 2;
+
+    struct task *threads[2];
+    for (int index = 0; index < 2; index++) {
+        struct task *task = threads[index] = task_create_(NULL);
+        task_set_mm(task, mm);
+        task->fs = fs;
+        task->sighand = sighand;
+        task->group = group;
+        task->tgid = threads[0]->pid;
+        lock(&pids_lock);
+        list_add_tail(&group->threads, &task->group_links);
+        unlock(&pids_lock);
+    }
+    struct task *leader = group->leader = threads[0];
+    *pid = leader->pid;
+
+    int result = 1;
+    bool ended = false;
+    if (leader_ended) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, proc_check_exit, leader) != 0)
+            goto out;
+        pthread_join(thread, NULL);
+        ended = true;
+    }
+
+    struct proc_entry entry = {.meta = stat, .pid = leader->pid};
+    struct proc_data data = {0};
+    result = stat->show(&entry, &data);
+    size_t length = data.size < size ? data.size : size - 1;
+    if (length > 0)
+        memcpy(line, data.data, length);
+    line[length] = 0;
+    free(data.data);
+
+    if (ended) {
+        char path[MAX_PATH] = "";
+        entry.meta = cwd;
+        *cwd_result = cwd->readlink(&entry, path);
+    }
+
+out:
+    for (int index = ended ? 1 : 0; index < 2; index++) {
+        mm_release(mm);
+        sighand_release(sighand);
+    }
+    /* The check gives the process no working directory, so fs_info_release
+     * has no files to close here. */
+    free(fs);
+    lock(&pids_lock);
+    task_destroy(threads[0]);
+    task_destroy(threads[1]);
+    unlock(&pids_lock);
+    free(group);
+    return result;
+}
 #endif

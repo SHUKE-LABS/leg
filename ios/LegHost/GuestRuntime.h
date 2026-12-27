@@ -197,6 +197,17 @@ int guest_runtime_check_nanosleep(struct guest_nanosleep_check check,
  * set up. */
 int guest_runtime_check_vector_instruction(const uint8_t *code, size_t length,
                                            const uint32_t source[4], uint32_t destination[4]);
+
+/* Reads /proc/<pid>/stat of a process with two threads that ignores SIGHUP and
+ * catches SIGUSR1. With leader_ended, the main thread exits before the read
+ * and the other thread stays.
+ *
+ * pid takes the pid of the process and line the text, cut to size. With
+ * leader_ended, cwd_result takes the result of a read of /proc/<pid>/cwd.
+ * Returns the result of the read of stat, or 1 when the check could not be set
+ * up. */
+int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_t size,
+                                  int *cwd_result);
 #endif
 
 #endif /* LEGHOST_GUEST_RUNTIME_H */
