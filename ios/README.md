@@ -164,6 +164,12 @@ implemented in the vendored tree, and the change is listed in
 instruction the pinned guest bundle needs that the vendored emulator was
 missing.
 
+The emulator also gave wrong results for `movlhps`, `movhlps` and `shufps`. A
+guest since v0.52.8 uses `movlhps` and `shufps` to build strings, and it died
+with `SIGSEGV` in its first turn. `GuestRuntimeKernelTests` checks the
+corrected instructions. When the pin moves, run a turn in the emulator: a new
+guest can use an instruction that no earlier guest used.
+
 The same file lists the other changes the vendored tree carries. A
 readlink of `/proc/<pid>/exe` for a task without an address space took the
 emulator down, so the read now fails with `ESRCH` for such a task. A guest

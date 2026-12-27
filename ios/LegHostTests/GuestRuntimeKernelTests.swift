@@ -125,5 +125,27 @@ final class GuestRuntimeKernelTests: XCTestCase {
             XCTAssertEqual(wait.result, GuestErrno.invalid, "sec: \(sec), nsec: \(nsec)")
         }
     }
+
+    /// The vector instructions that build a string of the guest move the lanes
+    /// a processor moves.
+    ///
+    /// The lanes of xmm0 are 0 to 3 and the lanes of the source are 4 to 7.
+    func testAVectorMoveTakesTheLanesOfItsOperands() {
+        let cases: [(name: String, code: [UInt8], lanes: [UInt32])] = [
+            ("movlhps xmm0, xmm1", [0x0f, 0x16, 0xc1], [0, 1, 4, 5]),
+            ("movhlps xmm0, xmm1", [0x0f, 0x12, 0xc1], [6, 7, 2, 3]),
+            ("movhps xmm0, [eax]", [0x0f, 0x16, 0x00], [0, 1, 4, 5]),
+            ("movlps xmm0, [eax]", [0x0f, 0x12, 0x00], [4, 5, 2, 3]),
+            ("shufps xmm0, xmm1, 0x52", [0x0f, 0xc6, 0xc1, 0x52], [2, 0, 5, 5]),
+            ("shufps xmm0, xmm0, 0x1b", [0x0f, 0xc6, 0xc0, 0x1b], [3, 2, 1, 0]),
+        ]
+        for (name, code, lanes) in cases {
+            var destination: [UInt32] = [0, 1, 2, 3]
+            let result = guest_runtime_check_vector_instruction(
+                code, code.count, [4, 5, 6, 7], &destination)
+            XCTAssertEqual(result, 0, name)
+            XCTAssertEqual(destination, lanes, name)
+        }
+    }
     #endif
 }
