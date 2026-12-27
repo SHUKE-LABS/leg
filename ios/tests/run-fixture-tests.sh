@@ -38,6 +38,7 @@ ALL_TESTS=(
     testTheOpenAIProvidersAreRefusedBeforeTheGuestIsProvisioned
     testTheRelaunchKeepsTheWorkspaceTheTrailAndTheRequests
     testTheBackgroundInterruptsTheTurnAndKeepsTheTrail
+    testTheBackgroundStopsAGuestThatSleeps
     testTheRetryAfterAnInterruptionKeepsTheStateOfTheTurn
     testTheStoppedGuestCannotWriteAfterTheRetry
     testTheStoppedGuestCannotWriteAfterManyRetries
