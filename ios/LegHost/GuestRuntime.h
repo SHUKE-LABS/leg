@@ -171,6 +171,23 @@ struct guest_futex_wait_check {
  * about ten seconds. */
 int guest_runtime_check_futex_wait_bitset(struct guest_futex_wait_check check, int64_t *elapsed_ns);
 
+/* One SYS_nanosleep call of a guest task. */
+struct guest_nanosleep_check {
+    /* The request of the sleep, in the layout of the guest: the seconds and
+     * the nanoseconds are the two words of a timespec of a guest. */
+    uint32_t request_sec;
+    uint32_t request_nsec;
+    /* The host sends a signal to the task while it sleeps. */
+    bool signal;
+};
+
+/* Makes the call and returns its guest result: 0 or a negative Linux errno.
+ * elapsed_ns is the time the call took, and remaining_ns the time that was
+ * left of the sleep when the call returned. Returns 1 when the check could
+ * not be set up, or when the call did not return within about ten seconds. */
+int guest_runtime_check_nanosleep(struct guest_nanosleep_check check,
+                                  int64_t *elapsed_ns, int64_t *remaining_ns);
+
 /* Runs one instruction of a guest task that works on xmm0 and xmm1.
  *
  * xmm0 holds destination, xmm1 holds source, and eax holds the address of a

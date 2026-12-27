@@ -49,6 +49,7 @@ final class GuestRuntimeKernelTests: XCTestCase {
     /// The errno values of a Linux guest, which differ from the ones of the host.
     private enum GuestErrno {
         static let again: Int32 = -11
+        static let interrupted: Int32 = -4
         static let invalid: Int32 = -22
         static let noSystemCall: Int32 = -38
         static let timedOut: Int32 = -110
@@ -124,6 +125,60 @@ final class GuestRuntimeKernelTests: XCTestCase {
                 $0.raw_nsec = nsec
             }
             XCTAssertEqual(wait.result, GuestErrno.invalid, "sec: \(sec), nsec: \(nsec)")
+        }
+    }
+
+    /// Makes one `SYS_nanosleep` call, changed by `configure`, and returns its
+    /// result, the milliseconds it took and the nanoseconds that were left of
+    /// the sleep.
+    private func nanosleep(
+        _ configure: (inout guest_nanosleep_check) -> Void
+    ) -> (result: Int32, milliseconds: Double, remaining: Int64) {
+        var check = guest_nanosleep_check()
+        configure(&check)
+        var elapsed: Int64 = 0
+        var remaining: Int64 = 0
+        let result = guest_runtime_check_nanosleep(check, &elapsed, &remaining)
+        return (result, Double(elapsed) / 1_000_000, remaining)
+    }
+
+    /// A sleep of the guest ends when the time of the sleep has passed.
+    func testASleepOfTheGuestEndsWhenTheTimePasses() {
+        let sleep = nanosleep {
+            $0.request_nsec = 200_000_000
+        }
+        XCTAssertEqual(sleep.result, 0)
+        XCTAssertGreaterThanOrEqual(sleep.milliseconds, 200)
+        XCTAssertLessThan(sleep.milliseconds, 1000)
+    }
+
+    /// A sleep of the guest ends when a signal of the guest arrives.
+    ///
+    /// The signal ends the wait of the kernel, so the sleep answers EINTR
+    /// and the guest is told how much of the sleep is left.
+    func testASleepOfTheGuestEndsWhenASignalArrives() {
+        let sleep = nanosleep {
+            $0.request_sec = 5
+            $0.signal = true
+        }
+        XCTAssertEqual(sleep.result, GuestErrno.interrupted)
+        // The sleep ended before its time was over, and the time that was
+        // left of it was written to the guest.
+        XCTAssertLessThan(sleep.milliseconds, 5000)
+        XCTAssertGreaterThan(sleep.remaining, 0)
+        XCTAssertLessThanOrEqual(sleep.remaining, 5_000_000_000)
+    }
+
+    /// A sleep of the guest that asks for a time that is not a time is
+    /// refused: the seconds of the guest are a signed 32-bit value.
+    func testASleepOfTheGuestRefusesATimeThatIsNotATime() {
+        let minusOne = UInt32(bitPattern: -1)
+        for (sec, nsec) in [(minusOne, 0), (0, 1_000_000_000), (0, minusOne)] as [(UInt32, UInt32)] {
+            let sleep = nanosleep {
+                $0.request_sec = sec
+                $0.request_nsec = nsec
+            }
+            XCTAssertEqual(sleep.result, GuestErrno.invalid, "sec: \(sec), nsec: \(nsec)")
         }
     }
 

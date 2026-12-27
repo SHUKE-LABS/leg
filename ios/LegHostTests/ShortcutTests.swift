@@ -245,6 +245,53 @@ final class ShortcutTests: XCTestCase {
         }
     }
 
+    func testAMissingShortcutAnswersShortcutNotFoundWhateverTheMessageLanguage() async throws {
+        let missingShortcut: [URLQueryItem] = [
+            URLQueryItem(name: "errorDomain", value: "NSCocoaErrorDomain"),
+            URLQueryItem(name: "errorCode", value: "4"),
+        ]
+        let messages = [
+            "Could not find the shortcut “legtest-missing.”",
+            "找不到该快捷指令。",
+        ]
+
+        for message in messages {
+            let failure = try await failureFromErrorCallback(
+                missingShortcut + [URLQueryItem(name: "errorMessage", value: message)])
+            let unwrapped = try XCTUnwrap(failure)
+            XCTAssertEqual(
+                unwrapped,
+                BridgeFailure.unavailable("shortcut_not_found",
+                                         "the registered Shortcut could not be found"),
+                "a missing Shortcut answered \(message)")
+        }
+    }
+
+    func testAnotherShortcutErrorCodeKeepsTheShortcutFailedStatus() async throws {
+        // One field changes at a time, so neither half of the domain and code
+        // condition can be dropped unnoticed.
+        let cases: [[URLQueryItem]] = [
+            [
+                URLQueryItem(name: "errorDomain", value: "NSPOSIXErrorDomain"),
+                URLQueryItem(name: "errorCode", value: "4"),
+            ],
+            [
+                URLQueryItem(name: "errorDomain", value: "NSCocoaErrorDomain"),
+                URLQueryItem(name: "errorCode", value: "640"),
+            ],
+        ]
+
+        for items in cases {
+            let failure = try await failureFromErrorCallback(
+                items + [URLQueryItem(name: "errorMessage", value: "Something went wrong")])
+            let unwrapped = try XCTUnwrap(failure)
+            XCTAssertEqual(
+                unwrapped,
+                BridgeFailure.error("shortcut_failed", "the Shortcut reported an error"),
+                "unexpected mapping for \(items)")
+        }
+    }
+
     func testUnavailableShortcutsAppMapsToStableFailure() async throws {
         let (store, _) = try makeStore(name: "Unavailable shortcut", kind: .text)
         let adapter = ShortcutsAdapter(
@@ -466,6 +513,40 @@ final class ShortcutTests: XCTestCase {
         let store = ShortcutRegistrationStore(defaults: defaults)
         try store.save(name: name, inputKind: kind)
         return (store, defaults)
+    }
+
+    /// Runs a Shortcut that answers with the given error callback items and
+    /// returns the failure the guest saw, or `nil` when the run did not fail.
+    private func failureFromErrorCallback(
+        _ items: [URLQueryItem],
+        name: String = "Error callback"
+    ) async throws -> BridgeFailure? {
+        let (store, _) = try makeStore(name: name, kind: .text)
+        var adapter: ShortcutsAdapter!
+        adapter = ShortcutsAdapter(
+            registry: store,
+            confirmation: { _, _ in true },
+            opener: { url in
+                guard let state = Self.callbackState(in: url, callbackName: "x-error"),
+                      var components = URLComponents(string: "legshortcuts://error") else {
+                    return false
+                }
+                components.queryItems = [URLQueryItem(name: "state", value: state)] + items
+                guard let callback = components.url else { return false }
+                Task { @MainActor in
+                    adapter.handleCallback(callback)
+                }
+                return true
+            })
+
+        do {
+            _ = try await adapter.perform(
+                request(name: name, input: .object(["text": .string("hello")])),
+                context: context())
+            return nil
+        } catch let error as BridgeFailure {
+            return error
+        }
     }
 
     private func request(name: String, input: BridgeJSON) -> BridgeCapabilityRequest {

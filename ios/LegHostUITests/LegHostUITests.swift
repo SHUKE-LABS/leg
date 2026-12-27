@@ -483,6 +483,22 @@ final class LegHostFixtureUITests: XCTestCase {
     /// The deterministic credential the setup flow enters for fixture runs.
     private static let fixtureCredential = "IOS_FIXTURE_CREDENTIAL_SENTINEL"
 
+    /// The shell script that says that it sleeps and then sleeps.
+    ///
+    /// The marker lets the test know that the sleep runs before the app
+    /// goes to the background: a test that presses the home button before
+    /// the sleep starts would pass without testing the sleep.
+    private static let sleepScript = [
+        #"printf '%s\n' IOS_GUEST_SLEEPING;"#,
+        #"sleep 900"#,
+    ].joined(separator: " ")
+
+    /// XCUITest forwards launch arguments through a shell-like boundary, so
+    /// the script travels as base64 and is decoded by the host before it
+    /// becomes the guest shell's `-c` argument.
+    private static let sleepScriptBase64 =
+        Data(sleepScript.utf8).base64EncodedString()
+
     private var app: XCUIApplication!
 
     override func setUpWithError() throws {
@@ -839,6 +855,45 @@ final class LegHostFixtureUITests: XCTestCase {
         let trailAfter = trailCount(in: app.staticTexts["guest-fixture-state"].label) ?? 0
         XCTAssertGreaterThanOrEqual(trailAfter, trailBefore,
                                     "the trail of the interrupted turn was lost")
+    }
+
+    /// The background stops a session whose guest program sleeps.
+    ///
+    /// The guest program sleeps for a long time and does nothing else, so
+    /// the only thing the session does is sleep. iOS does not run the guest
+    /// in the background, so the host stops the session at the boundary it
+    /// controls: the sleep of the guest ends with the kill, the guest stops,
+    /// and the host shows the interrupted state.
+    ///
+    /// A host that cannot stop the guest reports `IOS_SESSION_NOT_STOPPED`
+    /// instead, the guest of the session stays alive, and the host shows
+    /// that the guest could not start.
+    func testTheBackgroundStopsAGuestThatSleeps() {
+        launch(["-leghost-provider", "anthropic",
+                "-leghost-program", "/bin/sh",
+                "-leghost-program-script-base64", Self.sleepScriptBase64])
+        XCTAssertTrue(app.staticTexts["guest-root-state"].waitForExistence(timeout: startTimeout),
+                      "the host did not reach the running state")
+
+        // The guest sleeps only after it says that it does: the sleep has
+        // to run before the app goes to the background, or the test would
+        // pass without testing the sleep.
+        XCTAssertTrue(waitForTerminalText("IOS_GUEST_SLEEPING", timeout: startTimeout),
+                      "the guest program did not start its sleep")
+
+        // The app goes to the background while the guest sleeps and comes
+        // back to the foreground.
+        XCUIDevice.shared.press(.home)
+        sleep(5)
+        app.activate()
+
+        let status = app.staticTexts["guest-status-detail"]
+        XCTAssertTrue(waitForStatus("IOS_SESSION_INTERRUPTED", timeout: 120),
+                      "the host does not report IOS_SESSION_INTERRUPTED; the host shows: "
+                      + (status.exists ? status.label : "no status"))
+        XCTAssertTrue(app.staticTexts["guest-interrupted"].waitForExistence(timeout: 60),
+                      "the host does not show the interrupted state; the host shows: "
+                      + (status.exists ? status.label : "no status"))
     }
 
     /// The retry after an interruption keeps the state of the stopped turn.
