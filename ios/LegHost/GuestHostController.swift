@@ -1988,13 +1988,18 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 #endif
         var normalized = text.replacingOccurrences(of: "\n", with: "\r")
         if normalized.isEmpty { return }
-        let bytes = Array(normalized.utf8)
+        // The count is the size of the input, not the size of the write: a
+        // write that stops short of it is a short write, and the log says so.
+        let requested = normalized.utf8.count
         let written = normalized.withCString { pointer in
             guest_runtime_write_input(pointer, strlen(pointer))
         }
-        NSLog("[LegHost] forwarded %d of %d bytes to the guest: %@",
-              written, bytes.count,
-              bytes.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " "))
+        // The text of the input is the text of the keyboard, so it holds
+        // whatever the user types. The log keeps the counts of the write and
+        // nothing else.
+        if let message = GuestInputLog.message(written: Int(written), requested: requested) {
+            NSLog("%@", message)
+        }
     }
 
     /// Reports the terminal size to the guest.
