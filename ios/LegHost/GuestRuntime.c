@@ -48,7 +48,7 @@ extern const char *uname_hostname_override;
 #define GUEST_OUTPUT_CAPACITY (256 * 1024)
 #define GUEST_CONSOLE_TTYS 64
 /* The HOME of the guest environment (see GuestHostController). */
-#define GUEST_START_DIRECTORY "/root"
+static const char *start_directory = "/root";
 
 static pthread_mutex_t output_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t output_space = PTHREAD_COND_INITIALIZER;
@@ -304,15 +304,21 @@ int guest_runtime_adopt_host_tree(const char *path) {
  * the directory it starts in as the workspace of a new session. A root without
  * the directory still gets its session, which then starts in `/`. */
 static void enter_start_directory(void) {
-    struct fd *directory = generic_open(GUEST_START_DIRECTORY, O_RDONLY_ | O_DIRECTORY_, 0);
+    struct fd *directory = generic_open(start_directory, O_RDONLY_ | O_DIRECTORY_, 0);
     if (IS_ERR(directory)) {
         os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR,
                          "[LegHost] the session starts in /: opening %{public}s returned %d",
-                         GUEST_START_DIRECTORY, (int) PTR_ERR(directory));
+                         start_directory, (int) PTR_ERR(directory));
         return;
     }
     fs_chdir(current->fs, directory);
 }
+
+#if DEBUG
+void guest_runtime_lose_start_directory(void) {
+    start_directory = "/leghost-missing-start-directory";
+}
+#endif
 
 int guest_runtime_start_session(const char *program, const char *arguments,
                                 size_t argument_count, const char *environment) {

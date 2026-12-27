@@ -770,6 +770,7 @@ memory and it never becomes a place where a credential is stored.
 | `-leghost-no-provider` | The run has no provider configuration at all. |
 | `-leghost-provider-reset` | A DEBUG UI test clears the provider item once before its first launch; the retry after a successful setup keeps the newly saved item. |
 | `-leghost-runtime-failure` | The guest runtime is asked for a program that is not there. |
+| `-leghost-start-directory-missing` | The start directory of the session is not there, so the session starts in `/`. |
 | `-leghost-fixture-reset` | The run starts from a known state: the catalog of the guest, the exchange trail and the durable ledger of the requests are cleared. The control belongs to the launch, so a retry after an interruption keeps the state of the run that was stopped. |
 | `-leghost-interrupt-after-request` | The run stops the session as soon as the fixture accepts the request of the turn. The path is the one of the background, so the session is stopped at the boundary the host controls and the trail of the stopped turn is written out, without the app having to go to the background. |
 | `-leghost-runtime-missing` | The run reports the pinned runtime files as missing. |

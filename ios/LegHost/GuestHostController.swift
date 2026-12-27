@@ -103,6 +103,11 @@ struct HostLaunchOptions {
     var lowStorage = false
     /// Whether the run resets the state of the fixture.
     var fixtureReset = false
+    /// Whether the start directory of the session is missing.
+    ///
+    /// The control is DEBUG-only: the host imports a root without `/root`
+    /// again before a session starts, so a test cannot remove the directory.
+    var startDirectoryMissing = false
     /// Whether the run starts the session without the capability bridge.
     ///
     /// The control is DEBUG-only: the simulator tests check what the guest
@@ -217,6 +222,8 @@ struct HostLaunchOptions {
                 }
             case "-leghost-runtime-failure":
                 options.program = HostLaunchOptions.missingProgram
+            case "-leghost-start-directory-missing":
+                options.startDirectoryMissing = true
             case "-leghost-runtime-missing":
                 options.runtimeFilesMissing = true
             case "-leghost-runtime-corrupt":
@@ -1470,6 +1477,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         let program = options.program
         let guestArguments = self.guestArguments(for: program)
         let guestEnvironment = self.guestEnvironment()
+        #if DEBUG
+        if options.startDirectoryMissing {
+            guest_runtime_lose_start_directory()
+        }
+        #endif
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 // The kernel takes the argument vector and the environment as

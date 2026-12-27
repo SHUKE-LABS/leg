@@ -116,6 +116,10 @@ int guest_runtime_stop_session(void);
 int guest_runtime_running_tasks(void);
 
 #if DEBUG
+/* Makes the sessions of this process look for a start directory that is not
+ * there. */
+void guest_runtime_lose_start_directory(void);
+
 /*
  * The check of the cleanup of a session that failed and the walk of the
  * files of the tasks.
