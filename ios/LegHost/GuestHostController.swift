@@ -1988,9 +1988,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 #endif
         var normalized = text.replacingOccurrences(of: "\n", with: "\r")
         if normalized.isEmpty { return }
-        let requested = normalized.withCString { pointer -> Int in
-            Int(strlen(pointer))
-        }
+        // The count is the size of the input, not the size of the write: a
+        // write that stops short of it is a short write, and the log says so.
+        let requested = normalized.utf8.count
         let written = normalized.withCString { pointer in
             guest_runtime_write_input(pointer, strlen(pointer))
         }
