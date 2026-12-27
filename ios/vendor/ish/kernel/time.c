@@ -181,23 +181,81 @@ uint_t sys_alarm(uint_t seconds) {
     return seconds;
 }
 
+/* Waits for the time of a sleep to pass.
+ *
+ * The wait of the host does not end when a signal of the guest arrives: a
+ * guest that sleeps cannot be stopped, and the session that runs it cannot
+ * be stopped either. The sleep waits on a condition of the kernel with a
+ * timeout instead: the kernel ends the wait of the condition when a signal
+ * of the task arrives, and the signal ends the wait of the guest.
+ *
+ * The caller holds the lock of the signals of the task, the way the other
+ * waits of the kernel do.
+ *
+ * Answers 0 when the time passed and _EINTR when a signal ended the wait.
+ * The time that is left of the sleep is written to `remaining` when it is
+ * not NULL. */
+static int nanosleep_wait(struct timespec request, struct timespec *remaining) {
+    /* The deadline is read before the first wait, and the time that is left
+     * is computed from the same clock, so the two agree. */
+    struct timespec start = timespec_now(CLOCK_MONOTONIC);
+    struct timespec deadline = timespec_add(start, request);
+    int err = 0;
+    while (true) {
+        struct timespec left = timespec_subtract(deadline, timespec_now(CLOCK_MONOTONIC));
+        if (!timespec_positive(left))
+            break;
+        err = wait_for(&current->pause, &current->sighand->lock, &left);
+        if (err == _EINTR)
+            break;
+        /* A wait that ends without a signal is not the end of the sleep,
+         * and a wait that timed out is not either: the sleep waits again
+         * with the time that is left. */
+        err = 0;
+    }
+    if (remaining != NULL) {
+        struct timespec elapsed = timespec_subtract(timespec_now(CLOCK_MONOTONIC), start);
+        *remaining = timespec_subtract(request, elapsed);
+        if (remaining->tv_sec < 0 || (remaining->tv_sec == 0 && remaining->tv_nsec < 0))
+            *remaining = (struct timespec) {0, 0};
+    }
+    return err;
+}
+
 dword_t sys_nanosleep(addr_t req_addr, addr_t rem_addr) {
     struct timespec_ req_ts;
     if (user_get(req_addr, req_ts))
         return _EFAULT;
     STRACE("nanosleep({%d, %d}, 0x%x", req_ts.sec, req_ts.nsec, rem_addr);
+
+    /* The seconds of the guest are a signed 32-bit value, and the check of
+     * the host is kept: a negative second and a nanosecond part outside its
+     * range are bad arguments, and not a sleep of decades. */
+    int32_t sec = (int32_t) req_ts.sec;
+    int32_t nsec = (int32_t) req_ts.nsec;
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000)
+        return _EINVAL;
+
     struct timespec req;
-    req.tv_sec = req_ts.sec;
-    req.tv_nsec = req_ts.nsec;
-    struct timespec rem;
-    if (nanosleep(&req, &rem) < 0)
-        return errno_map();
-    if (rem_addr != 0) {
-        struct timespec_ rem_ts;
-        rem_ts.sec = rem.tv_sec;
-        rem_ts.nsec = rem.tv_nsec;
-        if (user_put(rem_addr, rem_ts))
-            return _EFAULT;
+    req.tv_sec = sec;
+    req.tv_nsec = nsec;
+    struct timespec rem = {0};
+
+    lock(&current->sighand->lock);
+    int err = nanosleep_wait(req, &rem);
+    unlock(&current->sighand->lock);
+
+    if (err == _EINTR) {
+        /* The wait was cut short: the guest is told how much of the sleep
+         * is left, the way a Linux guest is told. */
+        if (rem_addr != 0) {
+            struct timespec_ rem_ts;
+            rem_ts.sec = rem.tv_sec;
+            rem_ts.nsec = rem.tv_nsec;
+            if (user_put(rem_addr, rem_ts))
+                return _EFAULT;
+        }
+        return _EINTR;
     }
     return 0;
 }
