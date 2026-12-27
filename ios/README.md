@@ -948,7 +948,7 @@ transcript of a run does not hold the marker of that run.
 | Scenario | The transcript of the run holds |
 | --- | --- |
 | Success | `IOS_FIXTURE_STREAM_TEXT`, `IOS_FIXTURE_FINAL_RESPONSE`; the exchange trail holds `IOS_FIXTURE_TOOL_RESULT` |
-| Provider error | `IOS_FIXTURE_PROVIDER_ERROR` |
+| Provider error | `provider server error (500, api_error): IOS_FIXTURE_PROVIDER_ERROR` |
 | Unreachable | `transport error:` |
 | Runtime failure | `IOS_GUEST_RUNTIME_ERROR` |
 

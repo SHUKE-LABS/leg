@@ -43,9 +43,9 @@ RELAUNCH_TEST="LegHostUITests/LegHostFixtureUITests/testTheRelaunchKeepsTheWorks
 BACKGROUND_TEST="LegHostUITests/LegHostFixtureUITests/testTheBackgroundInterruptsTheTurnAndKeepsTheTrail"
 RETRY_TEST="LegHostUITests/LegHostFixtureUITests/testTheRetryAfterAnInterruptionKeepsTheStateOfTheTurn"
 STOPPED_GUEST_TEST="LegHostUITests/LegHostFixtureUITests/testTheStoppedGuestCannotWriteAfterTheRetry"
-# A marker has to fit on one row of a 48 column terminal: the guest breaks
-# longer texts over rows, and the transcript then holds them in pieces.
-PROVIDER_ERROR_MARKER="IOS_FIXTURE_PROVIDER_ERROR"
+# The host writes the failure of a turn into the transcript in one piece. The
+# rows the guest draws are not enough: a narrow terminal splits this text.
+PROVIDER_ERROR_MARKER="provider server error (500, api_error): IOS_FIXTURE_PROVIDER_ERROR"
 UNREACHABLE_MARKER="transport error:"
 RUNTIME_FAILURE_MARKER="IOS_GUEST_RUNTIME_ERROR"
 DERIVED_DATA="${ROOT}/build/dd"
