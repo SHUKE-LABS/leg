@@ -398,8 +398,10 @@ Below 80 columns the TUI uses one column. The header takes three rows: status
 and title, workspace, then catalog state, elapsed time, and the active tool or
 else the model. Status text wraps to at most three footer rows. Dialogs and the
 command palette fill the terminal, and the inspector covers everything above the
-composer. The session picker shows only the selected session in full. Text that
-does not fit ends in `…`; key hints are never shortened.
+composer. The session picker shows details only for the selected session, and a
+long title leaves room for its state and age. Text that does not fit ends in
+`…`. A long query or path being typed starts with `…` instead, so its end stays
+visible. Key hints are never shortened.
 
 Enter sends a nonblank prompt. Alt-Enter and Ctrl-J insert a newline at the
 editor cursor. Ctrl-S has no action. Left/Right move by grapheme, Home/End move

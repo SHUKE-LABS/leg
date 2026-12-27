@@ -61,6 +61,8 @@ const MIN_TERMINAL_ROWS: u16 = 24;
 const WIDE_LAYOUT_MIN_COLUMNS: u16 = 80;
 const MAX_NARROW_FOOTER_ROWS: usize = 3;
 const NARROW_PALETTE_NOTICE_ROWS: usize = 2;
+const MAX_NARROW_LABEL_ROWS: usize = 3;
+const MAX_NARROW_PATH_ROWS: usize = 8;
 const SESSION_RAIL_WIDTH: u16 = 25;
 const SESSION_RAIL_MIN_COLUMNS: u16 = 105;
 const MIN_DOCKED_CONVERSATION_WIDTH: u16 = 60;
@@ -4767,7 +4769,7 @@ fn draw_workspace(frame: &mut Frame<'_>, app: &App) {
             lines.extend(wrap_phrases(text, width).into_iter().map(Line::from));
         }
         lines.push(Line::from(""));
-        lines.extend(wrap_transcript(&path, width));
+        lines.extend(narrow_path_rows(&path, width));
         let column = lines.last().map(Line::width).unwrap_or_default();
         (lines.len(), column + 1)
     } else {
@@ -4877,7 +4879,11 @@ fn draw_narrow_session_picker(frame: &mut Frame<'_>, app: &App) {
     let detail_width = width.saturating_sub(4);
     let visible = app.visible_session_indices();
     let cursor = if app.picker_searching { "▏" } else { "" };
-    let mut lines = wrap_transcript(&format!("Filter: {}{cursor}", app.session_filter), width);
+    let mut lines = vec![Line::from(narrow_query_row(
+        "Filter: ",
+        &format!("{}{cursor}", app.session_filter),
+        width,
+    ))];
     let hints = [
         "/ filter · ↑/↓ select · Enter reopen · N new · R rename · W workspace",
         "S search transcript · F3/Esc back · browse is read-only and never sends",
@@ -4895,6 +4901,9 @@ fn draw_narrow_session_picker(frame: &mut Frame<'_>, app: &App) {
         lines.extend(wrap_phrases(text, width).into_iter().map(Line::from));
     }
 
+    let mut room = (area.height as usize).saturating_sub(2 + lines.len() + 1 + hints.len());
+    // The rest of the room keeps the state, age, and workspace in view.
+    let title_limit = (room / 2).max(1);
     let active_id = app.session_id.as_deref().or(app.draft_id.as_deref());
     let session_rows = |position: usize| {
         let session = &app.sessions[visible[position]];
@@ -4954,7 +4963,8 @@ fn draw_narrow_session_picker(frame: &mut Frame<'_>, app: &App) {
                 directory.display()
             )));
         }
-        wrap_phrases(&title, width.saturating_sub(2))
+        let title_width = width.saturating_sub(2);
+        elide_rows(wrap_phrases(&title, title_width), title_limit, title_width)
             .into_iter()
             .enumerate()
             .map(|(row, text)| format!("{} {text}", if row == 0 { ">" } else { " " }))
@@ -4967,7 +4977,6 @@ fn draw_narrow_session_picker(frame: &mut Frame<'_>, app: &App) {
             .collect::<Vec<_>>()
     };
 
-    let mut room = (area.height as usize).saturating_sub(2 + lines.len() + 1 + hints.len());
     if app.picker_index < visible.len() {
         let selected = elide_rows(session_rows(app.picker_index), room, width);
         room -= selected.len();
@@ -5138,12 +5147,12 @@ fn draw_search(frame: &mut Frame<'_>, app: &App) {
     let area = dialog_rect(90, 82, frame.area());
     let narrow = is_narrow(frame.area().width);
     let width = area.width.saturating_sub(2) as usize;
-    let query = format!("Search: {}▏", app.search_query);
-    let mut lines = if narrow {
-        wrap_transcript(&query, width)
+    let query = format!("{}▏", app.search_query);
+    let mut lines = vec![Line::from(if narrow {
+        narrow_query_row("Search: ", &query, width)
     } else {
-        vec![Line::from(query)]
-    };
+        format!("Search: {query}")
+    })];
     if app.search_query.is_empty() {
         lines.push(Line::from(
             "Search titles and complete sanitized transcript source.",
@@ -5211,24 +5220,34 @@ fn draw_search(frame: &mut Frame<'_>, app: &App) {
 
 fn draw_text_dialog(frame: &mut Frame<'_>, app: &App, title: &str, prompt: &str) {
     let area = dialog_rect(82, 40, frame.area());
-    let confirming = app.overwrite_export.as_ref();
-    let lines = if let Some(path) = confirming {
-        vec![
-            Line::from(sanitize::terminal_safe_text(&path.display().to_string())),
-            Line::from("This file already exists."),
-            Line::from("Press Y to replace it after confirmation, N or Esc to cancel."),
-        ]
-    } else {
-        vec![
-            Line::from(prompt),
-            Line::from(format!(
-                "{}▏",
-                sanitize::terminal_safe_text(&app.dialog_input)
-            )),
-            Line::from("Enter confirms · Esc cancels"),
-            Line::from(sanitize::terminal_safe_text(&app.status)),
-        ]
+    let narrow = is_narrow(frame.area().width);
+    let width = area.width.saturating_sub(2) as usize;
+    let path_lines = |path: String| {
+        if narrow {
+            narrow_path_rows(&path, width)
+        } else {
+            vec![Line::from(path)]
+        }
     };
+    let confirming = app.overwrite_export.as_ref();
+    let mut lines = Vec::new();
+    if let Some(path) = confirming {
+        lines.extend(path_lines(sanitize::terminal_safe_text(
+            &path.display().to_string(),
+        )));
+        lines.push(Line::from("This file already exists."));
+        lines.push(Line::from(
+            "Press Y to replace it after confirmation, N or Esc to cancel.",
+        ));
+    } else {
+        lines.push(Line::from(prompt));
+        lines.extend(path_lines(format!(
+            "{}▏",
+            sanitize::terminal_safe_text(&app.dialog_input)
+        )));
+        lines.push(Line::from("Enter confirms · Esc cancels"));
+        lines.push(Line::from(sanitize::terminal_safe_text(&app.status)));
+    }
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
@@ -5841,10 +5860,14 @@ fn draw_command_palette(frame: &mut Frame<'_>, app: &App) {
         .min(entries.len().saturating_sub(page_rows));
     let end = (start + page_rows).min(entries.len());
     let width = area.width.saturating_sub(if narrow { 2 } else { 4 }) as usize;
-    let mut lines = vec![Line::from(format!(
-        "Filter: {}▏",
-        sanitize::terminal_safe_text(&palette.query)
-    ))];
+    let query = format!("{}▏", sanitize::terminal_safe_text(&palette.query));
+    let filter = if narrow {
+        narrow_query_row("Filter: ", &query, width)
+    } else {
+        format!("Filter: {query}")
+    };
+    let filter_width = UnicodeWidthStr::width(filter.as_str()) as u16;
+    let mut lines = vec![Line::from(filter)];
     if entries.is_empty() {
         lines.push(Line::from(
             "No actions match. Type more or press Ctrl-U to clear.",
@@ -5923,12 +5946,10 @@ fn draw_command_palette(frame: &mut Frame<'_>, app: &App) {
             .wrap(Wrap { trim: false }),
         area,
     );
+    // The row ends in the one-column `▏`, which is where the cursor belongs.
     let cursor_x = area
         .x
-        .saturating_add(
-            1 + UnicodeWidthStr::width("Filter: ") as u16
-                + UnicodeWidthStr::width(palette.query.as_str()) as u16,
-        )
+        .saturating_add(filter_width)
         .min(area.right().saturating_sub(2));
     frame.set_cursor_position((cursor_x, area.y.saturating_add(1)));
 }
@@ -6023,7 +6044,11 @@ fn draw_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let narrow = is_narrow(frame.area().width);
     let safe_label = sanitize::terminal_safe_text(label);
     let label_rows = if narrow {
-        wrap_phrases(&safe_label, width)
+        elide_rows(
+            wrap_phrases(&safe_label, width),
+            MAX_NARROW_LABEL_ROWS,
+            width,
+        )
     } else {
         vec![safe_label]
     };
@@ -6411,6 +6436,37 @@ fn push_if_fits(row: &mut String, separator: &str, text: &str, width: usize) -> 
     row.push_str(separator);
     row.push_str(text);
     true
+}
+
+/// The end of `text` that fits `width`, after a `…` if the start was cut. Input
+/// is elided this way so the characters being typed stay visible.
+fn tail_to_width(text: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_string();
+    }
+    let mut used = 1;
+    let mut start = text.len();
+    for (offset, grapheme) in UnicodeSegmentation::grapheme_indices(text, true).rev() {
+        used += UnicodeWidthStr::width(grapheme);
+        if used > width {
+            break;
+        }
+        start = offset;
+    }
+    format!("…{}", &text[start..])
+}
+
+/// A query on one row, so a long one cannot push results or hints off a frame.
+fn narrow_query_row(label: &str, query: &str, width: usize) -> String {
+    let room = width.saturating_sub(UnicodeWidthStr::width(label));
+    format!("{label}{}", tail_to_width(query, room))
+}
+
+/// A path on at most `MAX_NARROW_PATH_ROWS` rows. A row of wide characters can
+/// leave one column unused, so each row counts for one column less.
+fn narrow_path_rows(path: &str, width: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(1) * MAX_NARROW_PATH_ROWS;
+    wrap_transcript(&tail_to_width(path, room), width)
 }
 
 /// Keeps at most `limit` rows and marks the last one with `…` if any were cut.
@@ -8844,6 +8900,146 @@ mod narrow_layout_tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn long_queries_leave_every_hint_on_screen() {
+        for query in ["long-query-".repeat(200), "宽字".repeat(600)] {
+            let query = format!("{query}END");
+            let mut fixture = fixture("narrow-long-query");
+            let app = &mut fixture.app;
+
+            app.begin_session_picker();
+            app.handle_key(key(KeyCode::Char('/')));
+            type_text(app, &query);
+            assert_shows(
+                &flat(app),
+                &[
+                    "Filter: …",
+                    "END▏",
+                    "No titles match. Press / to edit the filter or Esc to return.",
+                    "/ filter · ↑/↓ select · Enter reopen · N new",
+                    "R rename · W workspace",
+                    "S search transcript · F3/Esc back",
+                    "browse is read-only and never sends",
+                ],
+            );
+            // The filter row keeps its height when titles match too.
+            let id = app.sessions[0].id.clone();
+            app.catalog.rename(&id, Some(query.clone())).unwrap();
+            app.refresh_sessions();
+            assert_eq!(app.visible_session_indices().len(), 1);
+            assert_shows(
+                &flat(app),
+                &[
+                    "END▏",
+                    "[Ready] just now",
+                    "browse is read-only and never sends",
+                ],
+            );
+
+            app.screen = Screen::Conversation;
+            app.begin_search();
+            type_text(app, &query);
+            assert!(!app.search_hits.is_empty());
+            assert_shows(
+                &flat(app),
+                &[
+                    "Search: …",
+                    "END▏",
+                    "Up/Down select · Enter opens",
+                    "Ctrl-U clears · Esc closes",
+                    "> ",
+                ],
+            );
+            type_text(app, "none");
+            assert_shows(
+                &flat(app),
+                &["No matches. Backspace edits the query; Ctrl-U clears it."],
+            );
+
+            app.screen = Screen::Conversation;
+            app.begin_palette();
+            type_text(app, &query);
+            assert_shows(
+                &flat(app),
+                &[
+                    "Filter: …",
+                    "END▏",
+                    "No actions match. Type more or press Ctrl-U to clear.",
+                    "Enter invokes enabled · ↑/↓ select",
+                    "Ctrl-U clear · Esc close",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn an_overlong_selected_title_leaves_its_state_and_age_on_screen() {
+        for title in ["overlong title ".repeat(100), "宽字".repeat(500)] {
+            let mut fixture = fixture("narrow-long-title");
+            let app = &mut fixture.app;
+            let id = app.current_record_id().unwrap().to_string();
+            app.catalog.rename(&id, Some(title)).unwrap();
+            app.begin_session_picker();
+            let screen = flat(app);
+            assert_shows(
+                &screen,
+                &[
+                    "… [Ready] just now",
+                    "0 turns",
+                    "/ filter · ↑/↓ select · Enter reopen · N new",
+                    "browse is read-only and never sends",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn long_paths_and_labels_leave_the_answers_on_screen() {
+        let mut fixture = fixture("narrow-long-path");
+        let app = &mut fixture.app;
+        app.transcript = vec![TranscriptTurn::new("question")];
+        for path in ["/directory".repeat(200), "/宽字".repeat(400)] {
+            let path = format!("{path}/END");
+            app.begin_export();
+            app.dialog_input = path.clone();
+            assert_shows(&flat(app), &["/END▏", "Enter confirms · Esc cancels"]);
+            app.overwrite_export = Some(path.clone().into());
+            assert_shows(
+                &flat(app),
+                &[
+                    "/END This file already exists.",
+                    "Press Y to replace it after confirmation, N or Esc to cancel.",
+                ],
+            );
+            app.overwrite_export = None;
+            app.screen = Screen::Workspace;
+            app.workspace_input = path;
+            app.status = "Choose a workspace".to_string();
+            assert_shows(&flat(app), &["/END Choose a workspace"]);
+        }
+
+        let mut turn = TranscriptTurn::new("question");
+        turn.observe(&StreamEvent::ToolCall {
+            seq: 0,
+            round_index: 0,
+            tool_use_id: "id".repeat(400),
+            tool_name: "bash".to_string(),
+            input: serde_json::json!({"command": "fixture command"}),
+        });
+        app.screen = Screen::Conversation;
+        app.transcript = vec![turn];
+        app.inspector_open = true;
+        let fields = app.transcript[0].detail_fields();
+        app.inspector_field = fields
+            .iter()
+            .position(|(label, _)| label.contains("idid"))
+            .expect("a label names the tool id");
+        let screen = rows(app, 48, 24);
+        assert!(screen[4].contains('…'), "{screen:?}");
+        assert_eq!(screen[5].trim_matches('│').trim(), "");
+        assert!(!screen[6].trim_matches('│').trim().is_empty(), "{screen:?}");
     }
 
     #[test]
