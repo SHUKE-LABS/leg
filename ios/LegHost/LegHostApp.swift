@@ -21,7 +21,8 @@ struct LegHostApp: App {
                     switch phase {
                     case .background:
                         // iOS does not run the guest in the background, so
-                        // the session stops at the boundary of the host.
+                        // the session stops at the boundary of the host,
+                        // unless an approved Shortcut run is pending.
                         controller.handleBackground()
                     case .active:
                         controller.handleForeground()

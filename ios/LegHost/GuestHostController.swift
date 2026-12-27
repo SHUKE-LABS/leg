@@ -621,6 +621,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         return ShortcutsAdapter(registry: shortcutRegistry)
         #endif
     }()
+    /// Holds the interruption back while an approved Shortcut run is pending.
+    private lazy var shortcutHold: ShortcutBackgroundHold = ShortcutBackgroundHold(
+        interrupt: { [weak self] in await self?.interruptSession() })
     /// Whether the run still has to interrupt the session on its own.
     ///
     /// The control is the one of the simulator tests: the run stops the
@@ -771,25 +774,32 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     /// Routes an x-callback URL back to the pending native Shortcut request.
     func handleOpenURL(_ url: URL) {
+        // iOS delivers the URL before the scene is active again.
+        shortcutHold.cameForward()
         shortcutsAdapter.handleCallback(url)
     }
 
     /// The app went to the background.
     ///
+    /// The session is interrupted, at once or, while an approved Shortcut run
+    /// is pending, when that run ends without bringing the app back.
+    func handleBackground() {
+        shortcutHold.enteredBackground()
+    }
+
+    /// Interrupts the session.
+    ///
     /// iOS does not run the guest in the background, so the session stops at
     /// a boundary the host controls: the chain is cancelled, the trail of the
     /// stopped turn is written out, and the runtime and the callbacks of the
     /// session are released exactly once.
-    func handleBackground() {
+    private func interruptSession() async {
         lifecycle.delegate = self
-        Task { [weak self] in
-            guard let self else { return }
-            // A run that never started, that failed or that stopped already
-            // keeps the state it has: the interruption is only shown for a
-            // session that was running.
-            if await self.lifecycle.interrupt() {
-                self.publishInterruption()
-            }
+        // A run that never started, that failed or that stopped already
+        // keeps the state it has: the interruption is only shown for a
+        // session that was running.
+        if await lifecycle.interrupt() {
+            publishInterruption()
         }
     }
 
@@ -800,6 +810,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// starts a new session with the retry control. The prompt of the turn
     /// that was running is not sent again.
     func handleForeground() {
+        shortcutHold.cameForward()
         refreshFixtureState()
     }
 
@@ -1552,6 +1563,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 }
             }
         }
+        shortcutsAdapter.onRunStarted = { [weak self] in self?.shortcutHold.runStarted($0) }
+        listener.onSettled = { [weak self] operationID in
+            DispatchQueue.main.async { self?.shortcutHold.runSettled(operationID) }
+        }
         try listener.start()
         if options.bridgeEndpointFaults != 0 {
             ish_bridge_socket_inject_faults(options.bridgeEndpointFaults)
@@ -1902,7 +1917,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guard interruptsOnItsOwn else { return }
         guard state.requests > 0, phase == .running else { return }
         interruptsOnItsOwn = false
-        handleBackground()
+        Task { await interruptSession() }
         #endif
     }
 
@@ -1988,13 +2003,18 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 #endif
         var normalized = text.replacingOccurrences(of: "\n", with: "\r")
         if normalized.isEmpty { return }
-        let bytes = Array(normalized.utf8)
+        // The count is the size of the input, not the size of the write: a
+        // write that stops short of it is a short write, and the log says so.
+        let requested = normalized.utf8.count
         let written = normalized.withCString { pointer in
             guest_runtime_write_input(pointer, strlen(pointer))
         }
-        NSLog("[LegHost] forwarded %d of %d bytes to the guest: %@",
-              written, bytes.count,
-              bytes.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " "))
+        // The text of the input is the text of the keyboard, so it holds
+        // whatever the user types. The log keeps the counts of the write and
+        // nothing else.
+        if let message = GuestInputLog.message(written: Int(written), requested: requested) {
+            NSLog("%@", message)
+        }
     }
 
     /// Reports the terminal size to the guest.

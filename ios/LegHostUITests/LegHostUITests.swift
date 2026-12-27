@@ -47,6 +47,24 @@ final class LegHostUITests: XCTestCase {
     private static let shortcutBridgeScriptBase64 =
         Data(shortcutBridgeScript.utf8).base64EncodedString()
 
+    /// The shell script that runs a registered Shortcut through the real
+    /// opener and waits for whatever final answer the host gives.
+    ///
+    /// The name has no Shortcut on the simulator, so the answer is a failure
+    /// of the run. The shell exits with success on every final status: what
+    /// the script proves is that the answer reached this same guest session.
+    private static let realShortcutScript = [
+        #"request='{"version":1,"request_id":"shortcut-real-approval","capability":"shortcuts.invoke","input":{"name":"LegHost bridge fixture","input":{"format":"json"}}}';"#,
+        #"first=$(printf '%s\n' "$request" | /usr/local/bin/leg-bridge);"#,
+        #"token=$(printf '%s\n' "$first" | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p');"#,
+        #"approved='{"version":1,"request_id":"shortcut-real-result","capability":"shortcuts.invoke","input":{"name":"LegHost bridge fixture","input":{"format":"json"}},"approval_token":"'"$token"'"}';"#,
+        #"second=$(printf '%s\n' "$approved" | /usr/local/bin/leg-bridge);"#,
+        #"printf '%s\n' "$second" | grep -E '"status":"(ok|error|unavailable|cancelled)"' >/dev/null"#,
+    ].joined(separator: " ")
+
+    private static let realShortcutScriptBase64 =
+        Data(realShortcutScript.utf8).base64EncodedString()
+
     /// The shell waits for the test to start it, then repeatedly starts and
     /// reaps short-lived children while a SIGWINCH trap counts host resizes.
     /// Its exit status reports whether a resize reached the foreground group,
@@ -293,6 +311,58 @@ final class LegHostUITests: XCTestCase {
         XCTAssertTrue(state.contains("replies=2")
                         && state.contains("reply_statuses=approval_required,ok"),
                       "the host did not complete both Shortcut bridge exchanges; host state: \(state)")
+    }
+
+    /// An approved run keeps its session while Apple's Shortcuts app is in
+    /// front.
+    ///
+    /// The run uses the real confirmation and the real opener, so LegHost
+    /// really goes to the background. The fixture launch before it only seeds
+    /// the registration.
+    func testAnApprovedShortcutRunSurvivesTheShortcutsApp() {
+        app.terminate()
+        app.launchArguments = ["-leghost-reset"] + Self.launchArguments + ["-leghost-shortcuts-fixture"]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["guest-root-state"].waitForExistence(timeout: startTimeout),
+                      "the launch that seeds the registration did not reach the running state")
+        app.terminate()
+
+        let shortcuts = XCUIApplication(bundleIdentifier: "com.apple.shortcuts")
+        app.launchArguments = Self.launchArguments + [
+            "-leghost-program", "/bin/sh",
+            "-leghost-program-script-base64", Self.realShortcutScriptBase64,
+        ]
+        app.launch()
+        defer {
+            shortcuts.terminate()
+            app.terminate()
+        }
+
+        let allow = app.alerts["Run Shortcut?"].buttons["Allow"]
+        XCTAssertTrue(allow.waitForExistence(timeout: startTimeout), "the host did not ask for the confirmation")
+        allow.tap()
+        XCTAssertTrue(shortcuts.wait(for: .runningForeground, timeout: 20),
+                      "the real opener did not bring the Shortcuts app to the foreground")
+        // An activation that comes while the app is still leaving the
+        // foreground is dropped.
+        sleep(3)
+        attachScreenshot("the Shortcuts app in front")
+        app.activate()
+
+        // The answer comes by the callback deadline, which is 30 s at most.
+        let exited = app.staticTexts["guest-exited"]
+        let interrupted = app.staticTexts["guest-interrupted"]
+        let deadline = Date().addingTimeInterval(90)
+        while Date() < deadline, !exited.exists, !interrupted.exists {
+            usleep(500_000)
+        }
+        let state = fixtureStateLabel()
+        XCTAssertFalse(interrupted.exists, "the host interrupted the session; host state: \(state)")
+        XCTAssertTrue(exited.exists, "the guest did not get a final answer; host state: \(state)")
+        XCTAssertEqual(app.staticTexts["guest-status-detail"].label, "The guest program exited.",
+                       "the guest got no final status; host state: \(state)")
+        XCTAssertTrue(state.contains("replies=2") && state.contains("reply_statuses=approval_required,"),
+                      "the host did not answer the approved request; host state: \(state)")
     }
 
     /// The second launch verifies the root and reuses it instead of importing
