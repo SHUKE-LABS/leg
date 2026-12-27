@@ -119,7 +119,7 @@ The run for [#310](https://github.com/SHUKE-LABS/leg/issues/310),
 | Device | iPhone 12, iOS 27.3.1 |
 | Build host | Mac mini (Apple M6), macOS 27.3, Xcode 27.3; the Intel MacBook Pro of the first run is the spare |
 | Commit | PENDING |
-| Guest | the pinned `v0.50.9` ios-mobile bundle |
+| Guest | the pinned `v0.54.0` ios-mobile bundle |
 | Configuration | Debug, automatic development signing, a company team |
 
 The Mac mini keeps the signing identity in a keychain of its own. The build
@@ -257,7 +257,7 @@ XCUITest answered the system prompts and the pickers.
 | --- | --- | --- |
 | Photos: not determined, then full access | PENDING | |
 | Photos: limited access | PENDING | |
-| Photos: denied | pass | `photos.search` gives `denied`/`user_refused` and no asset, on the first request and on the next one |
+| Photos: denied | PENDING | `photos.search` gives `denied`/`user_refused` and no asset, on the first request and on the next one |
 | Photos: restricted | not run | needs a device under parental or management limits; `PhotosAdapterTests` covers the mapping |
 | Photos: access revoked during a session | not run | iOS ends the app when its Photos permission changes, so no session is left to answer; `PhotosAdapterTests` covers the recheck |
 | The longest video | PENDING | |
@@ -266,9 +266,9 @@ XCUITest answered the system prompts and the pickers.
 | A file over 256 MiB | PENDING | |
 | A file outside the picked scope | not run | the system picker only returns what the person picked; `FilesAdapterTests` covers `denied`/`invalid_selection` |
 | A symlinked parent | waived | an iOS Files provider cannot hold one; fixture-only (`FilesAdapterTests`) |
-| A cancelled picker | pass | `cancelled`/`cancelled`, no file in the workspace |
-| A stopped session | pass | the session went to the background with the picker open: `bridge=closed`, no socket and no staging left |
-| The Skill | pass | `SkillRelaunchUITests`: discovered by the agent and kept across a relaunch |
+| A cancelled picker | PENDING | `cancelled`/`cancelled`, no file in the workspace |
+| A stopped session | PENDING | the session went to the background with the picker open: `bridge=closed`, no socket and no staging left |
+| The Skill | PENDING | `SkillRelaunchUITests`: discovered by the agent and kept across a relaunch |
 | The device log | PENDING | |
 
 ## Image attachments on the device
@@ -279,14 +279,14 @@ device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28).
 | Item | Result | Evidence |
 | --- | --- | --- |
 | Photos picker | PENDING | |
-| Photos picker while Photos access is denied | pass | the picker opens; **Cancel** leaves the tray empty |
+| Photos picker while Photos access is denied | PENDING | the picker opens; **Cancel** leaves the tray empty |
 | Files picker | PENDING | |
 | A file whose provider revoked access | not run | no provider on the device revokes access on request; `ImageAttachmentsTests` covers `permission_revoked` |
 | Clipboard | PENDING | |
 | Rejections | PENDING | |
-| Cancel | pass | closing the Files picker and the Photos picker leaves the tray and the draft unchanged |
-| Ordered turn | pass | `testAnInsertedImageReachesTheProviderAsOneOrderedTurn`: one request with text/image/text, and the fixture matched the SHA-256 of the image |
-| Receiver exit | pass | after `leg-tui` ended under a shell, **Insert** reports that the session cannot receive images, and the image stays in the tray |
+| Cancel | PENDING | closing the Files picker and the Photos picker leaves the tray and the draft unchanged |
+| Ordered turn | PENDING | `testAnInsertedImageReachesTheProviderAsOneOrderedTurn`: one request with text/image/text, and the fixture matched the SHA-256 of the image |
+| Receiver exit | PENDING | after `leg-tui` ended under a shell, **Insert** reports that the session cannot receive images, and the image stays in the tray |
 | Unsupported model | PENDING ([#409](https://github.com/SHUKE-LABS/leg/issues/409)) | |
-| Cleanup | pass | both attachment directories are empty 8 s after the app went to the background, after a relaunch, and after a relaunch that followed a killed host |
+| Cleanup | PENDING | both attachment directories are empty 8 s after the app went to the background, after a relaunch, and after a relaunch that followed a killed host |
 | The device log | PENDING | |

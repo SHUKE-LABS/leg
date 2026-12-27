@@ -57,8 +57,7 @@ final class SkillRelaunchUITests: XCTestCase {
     }
 
     private func waitForOutput(_ text: String, timeout: TimeInterval = 60) -> Bool {
-        app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
-            .waitForExistence(timeout: timeout)
+        GuestScreen.waitFor(text, in: app, timeout: timeout)
     }
 
     private func waitForState(_ text: String, timeout: TimeInterval = 120) -> Bool {
