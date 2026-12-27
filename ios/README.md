@@ -74,8 +74,9 @@ operations that prepares, provisions, boots and starts the session runs to
 its end or is cancelled, and no second chain starts while it runs. A retry
 is only accepted from a failed, a stopped or an interrupted state.
 
-When the app goes to the background, the host stops the session at this
-boundary:
+When the app goes to the background, the host stops the session at the
+boundary below. The one exception is an approved Shortcut run that waits for its
+callback: it holds the stop back, see [Shortcuts](#shortcuts).
 
 1. the chain is cancelled,
 2. the trail of the guest is written out to the test artifacts,
@@ -370,10 +371,18 @@ callback waits are capped at 30 seconds.
 Callback URLs carry a host-generated one-time state value rather than the
 guest's request ID; unknown or stale callback states are ignored.
 The host returns structured `ok`, `denied`, `cancelled`, `unavailable`, or
-`error` statuses and may need to foreground the Shortcuts app. Missing output,
+`error` statuses. Missing output,
 unknown Shortcut, and an unavailable Shortcuts app map to
 `error/missing_result`, `unavailable/shortcut_not_found`, and
 `unavailable/shortcuts_unavailable` respectively.
+
+An approved run opens the Shortcuts app, which puts LegHost in the background.
+The host holds the session there with a background task until the last pending
+run has its answer. A callback brings LegHost forward and the session goes on.
+After a timeout or a cancel in the background the guest gets its answer first,
+and then the session is interrupted as usual. iOS grants about 30 seconds in the
+background; when it ends them before the answer, the session is interrupted at
+once.
 
 The adapter uses no private Shortcuts database entitlement and grants no
 automatic permission. The host confirmation is mandatory for every run, and

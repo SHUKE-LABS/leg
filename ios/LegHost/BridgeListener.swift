@@ -679,9 +679,15 @@ final class BridgeListener: @unchecked Sendable {
     var now: () -> Int64 = { Int64(Date().timeIntervalSince1970.rounded(.down)) }
     /// Called with the status of every reply the listener wrote.
     var onReply: ((String) -> Void)?
+    /// Called with the operation id once the `perform` of an adapter is over
+    /// for the guest: the guest took the reply, or its connection is gone.
+    var onSettled: ((_ operationID: String) -> Void)?
     /// How long the teardown waits for the workers before it leaves the rest
     /// of the teardown to the last worker that ends.
     var joinTimeout: DispatchTimeInterval = .seconds(10)
+    /// How long a settled request waits for the guest to take its reply, in
+    /// milliseconds.
+    private static let replyPickupTimeout: Int32 = 1_000
     /// How long a stopped request waits for its adapter before it answers.
     var cancelGrace: DispatchTimeInterval = .seconds(5)
     /// Called with the socket path right before the bind, for the tests.
@@ -1094,6 +1100,7 @@ final class BridgeListener: @unchecked Sendable {
 
     private func serve(_ fd: Int32) {
         guard let line = readFrame(fd), let reply = process(line, fd: fd) else { return }
+        defer { if let operationID = reply.settles { onSettled?(operationID) } }
         var bytes = Array(BridgeCanonicalJSON.encode(reply.body))
         bytes.append(0x0A)
         var offset = 0
@@ -1106,11 +1113,20 @@ final class BridgeListener: @unchecked Sendable {
             offset += written
         }
         onReply?(reply.status.rawValue)
+        if reply.settles != nil {
+            // The guest closes the connection once it read the reply. The
+            // host may stop the guest when the operation settles, so the
+            // guest gets the chance to read it first.
+            var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            _ = poll(&pollFD, 1, Self.replyPickupTimeout)
+        }
     }
 
     private struct Reply {
         let status: BridgeReplyStatus
         let body: BridgeJSON
+        /// The operation this reply settles, when an adapter performed one.
+        var settles: String?
     }
 
     private func process(_ line: Data, fd: Int32) -> Reply? {
@@ -1211,7 +1227,7 @@ final class BridgeListener: @unchecked Sendable {
             }
         }
 
-        let answer: Reply
+        var answer: Reply
         switch run(fd: fd, deadline: context.deadline, { try await adapter.perform(typed, context: context) }) {
         case .success(let result):
             if BridgeCanonicalJSON.encode(result).count > BridgeLimits.maxResultBytes {
@@ -1222,6 +1238,7 @@ final class BridgeListener: @unchecked Sendable {
         case .failure(let error):
             answer = failure(error)
         }
+        answer.settles = operationID
         if let ledgerKey {
             let decided = answer.status == .ok || answer.status == .denied
             lock.lock()

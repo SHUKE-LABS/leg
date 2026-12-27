@@ -621,6 +621,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         return ShortcutsAdapter(registry: shortcutRegistry)
         #endif
     }()
+    /// Holds the interruption back while an approved Shortcut run is pending.
+    private lazy var shortcutHold: ShortcutBackgroundHold = ShortcutBackgroundHold(
+        interrupt: { [weak self] in await self?.interruptSession() })
     /// Whether the run still has to interrupt the session on its own.
     ///
     /// The control is the one of the simulator tests: the run stops the
@@ -771,25 +774,32 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     /// Routes an x-callback URL back to the pending native Shortcut request.
     func handleOpenURL(_ url: URL) {
+        // iOS delivers the URL before the scene is active again.
+        shortcutHold.cameForward()
         shortcutsAdapter.handleCallback(url)
     }
 
     /// The app went to the background.
     ///
+    /// The session is interrupted, at once or, while an approved Shortcut run
+    /// is pending, when that run ends without bringing the app back.
+    func handleBackground() {
+        shortcutHold.enteredBackground()
+    }
+
+    /// Interrupts the session.
+    ///
     /// iOS does not run the guest in the background, so the session stops at
     /// a boundary the host controls: the chain is cancelled, the trail of the
     /// stopped turn is written out, and the runtime and the callbacks of the
     /// session are released exactly once.
-    func handleBackground() {
+    private func interruptSession() async {
         lifecycle.delegate = self
-        Task { [weak self] in
-            guard let self else { return }
-            // A run that never started, that failed or that stopped already
-            // keeps the state it has: the interruption is only shown for a
-            // session that was running.
-            if await self.lifecycle.interrupt() {
-                self.publishInterruption()
-            }
+        // A run that never started, that failed or that stopped already
+        // keeps the state it has: the interruption is only shown for a
+        // session that was running.
+        if await lifecycle.interrupt() {
+            publishInterruption()
         }
     }
 
@@ -800,6 +810,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// starts a new session with the retry control. The prompt of the turn
     /// that was running is not sent again.
     func handleForeground() {
+        shortcutHold.cameForward()
         refreshFixtureState()
     }
 
@@ -1552,6 +1563,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 }
             }
         }
+        shortcutsAdapter.onRunStarted = { [weak self] in self?.shortcutHold.runStarted($0) }
+        listener.onSettled = { [weak self] operationID in
+            DispatchQueue.main.async { self?.shortcutHold.runSettled(operationID) }
+        }
         try listener.start()
         if options.bridgeEndpointFaults != 0 {
             ish_bridge_socket_inject_faults(options.bridgeEndpointFaults)
@@ -1902,7 +1917,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guard interruptsOnItsOwn else { return }
         guard state.requests > 0, phase == .running else { return }
         interruptsOnItsOwn = false
-        handleBackground()
+        Task { await interruptSession() }
         #endif
     }
 
