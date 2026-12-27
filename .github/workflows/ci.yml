@@ -638,6 +638,18 @@ jobs:
           xcrun simctl bootstatus "${udid}" -b
           echo "SIMULATOR_UDID=${udid}" >>"${GITHUB_ENV}"
 
+      - name: Check that the simulator has the Shortcuts app
+        # The real opener test needs it: without this check a missing app
+        # looks like a failure of the host.
+        shell: bash
+        run: |
+          set -euo pipefail
+          apps="$(xcrun simctl listapps "${SIMULATOR_UDID}")"
+          if [[ "${apps}" != *com.apple.shortcuts* ]]; then
+            echo "::error::the simulator has no Shortcuts app (com.apple.shortcuts)"
+            exit 1
+          fi
+
       - name: Run the real Shortcut bridge UI fixture
         shell: bash
         run: |
@@ -652,6 +664,7 @@ jobs:
             -parallel-testing-enabled NO \
             -only-testing:LegHostUITests/LegHostUITests/testResizingWhileTheGuestReapsCommandsDoesNotDeadlock \
             -only-testing:LegHostUITests/LegHostUITests/testARealShortcutJSONResultCrossesTheHostAndGuestBoundary \
+            -only-testing:LegHostUITests/LegHostUITests/testAnApprovedShortcutRunSurvivesTheShortcutsApp \
             -only-testing:LegHostTests/ShortcutTests
 
       - name: Upload Xcode test result
