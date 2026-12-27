@@ -1992,6 +1992,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     // MARK: - Input
 
+    /// Writes the bytes of an input to the guest. The tests replace it.
+    var writeInput: (UnsafeRawPointer?, Int) -> Int32 = { guest_runtime_write_input($0, $1) }
+
     /// Sends text to the guest, the way the software keyboard does.
     func sendInput(_ text: String) {
 #if DEBUG
@@ -2001,18 +2004,17 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             startResizeRaceIfRequested()
         }
 #endif
-        var normalized = text.replacingOccurrences(of: "\n", with: "\r")
-        if normalized.isEmpty { return }
-        // The count is the size of the input, not the size of the write: a
-        // write that stops short of it is a short write, and the log says so.
-        let requested = normalized.utf8.count
-        let written = normalized.withCString { pointer in
-            guest_runtime_write_input(pointer, strlen(pointer))
+        let bytes = Array(text.replacingOccurrences(of: "\n", with: "\r").utf8)
+        if bytes.isEmpty { return }
+        // The input can hold a NUL, which Ctrl-Space sends, so it goes to the
+        // guest with its count and not as a C string.
+        let written = bytes.withUnsafeBytes { raw in
+            writeInput(raw.baseAddress, raw.count)
         }
         // The text of the input is the text of the keyboard, so it holds
         // whatever the user types. The log keeps the counts of the write and
         // nothing else.
-        if let message = GuestInputLog.message(written: Int(written), requested: requested) {
+        if let message = GuestInputLog.message(written: Int(written), requested: bytes.count) {
             NSLog("%@", message)
         }
     }
