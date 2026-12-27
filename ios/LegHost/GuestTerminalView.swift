@@ -47,6 +47,9 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
     /// Whether the terminal is being fitted to the size the guest program
     /// needs.
     private var isFitting = false
+    /// The font that left the grid too small, and the size of the page it was
+    /// measured on. It is not tried again until the page changes its size.
+    private var refusedFont: (size: Double, page: CGSize)?
 
     /// The grid the guest program asks for.
     private static let minimumColumns = GuestTerminalSize.minimumColumns
@@ -244,9 +247,8 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
     /// Reports the size of the terminal to the host.
     ///
     /// The terminal is made big enough for the guest program first: the font
-    /// is scaled down until the grid holds the size the guest asks for. A
-    /// guest program that needs 80 columns and 24 rows would otherwise
-    /// refuse to run on a phone screen.
+    /// is scaled down until the grid holds the size the guest asks for. The
+    /// guest program would otherwise refuse to run on a small screen.
     func reportSize() {
         guard !isFitting else { return }
         isFitting = true
@@ -264,11 +266,19 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
     /// The grid grows when the font gets smaller, but not by the same amount
     /// in both directions, so the font is measured instead of calculated: the
     /// terminal reports its size after every change.
+    ///
+    /// Every change of the grid makes the terminal ask for another fit, so a
+    /// font that proved too large is remembered. Trying it again on the same
+    /// page would change the grid twice and never end.
     private func fitTheTerminal(_ done: @escaping () -> Void) {
-        measureSize { [weak self] columns, rows in
+        measureSize { [weak self] columns, rows, page in
             guard let self else { return done() }
+            if self.refusedFont?.page != page {
+                self.refusedFont = nil
+            }
             if columns < Self.minimumColumns || rows < Self.minimumRows {
                 // The grid is too small: a smaller font makes it bigger.
+                self.refusedFont = (self.appliedFontSize, page)
                 guard self.appliedFontSize > Self.minimumFontSize else { return done() }
                 self.applyStyle(fontSize: self.appliedFontSize - 1) {
                     self.fitTheTerminal(done)
@@ -277,36 +287,39 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
             }
             // The grid is much bigger than the guest program needs. A larger
             // font is easier to read, as long as the grid stays big enough.
-            guard self.appliedFontSize < Self.maximumFontSize,
+            let larger = self.appliedFontSize + 1
+            guard larger <= Self.maximumFontSize,
+                  larger < self.refusedFont?.size ?? .infinity,
                   rows >= Self.minimumRows * 2 || columns >= Self.minimumColumns * 2
             else { return done() }
-            let smaller = self.appliedFontSize
-            self.applyStyle(fontSize: smaller + 1) { [weak self] in
-                self?.measureSize { columns, rows in
-                    guard columns >= Self.minimumColumns, rows >= Self.minimumRows else {
-                        // The larger font made the grid too small: keep the
-                        // font that worked.
-                        self?.applyStyle(fontSize: smaller, completion: done)
-                        return
-                    }
-                    self?.fitTheTerminal(done)
-                }
+            self.applyStyle(fontSize: larger) {
+                self.fitTheTerminal(done)
             }
         }
     }
 
-    /// The size of the terminal grid, in character cells.
-    private func measureSize(_ done: @escaping (Int, Int) -> Void) {
-        webView.evaluateJavaScript("exports.getSize()") { result, _ in
-            guard let grid = result as? [NSNumber], grid.count == 2 else {
-                return done(0, 0)
+    /// The size of the terminal grid, in character cells, and the size of the
+    /// page it fills. The page follows the view a moment later, so the size of
+    /// the view does not tell which page the grid belongs to.
+    private func measureSize(_ done: @escaping (Int, Int, CGSize) -> Void) {
+        let script = """
+            [...exports.getSize(), term.scrollPort_.getScreenWidth(), term.scrollPort_.getScreenHeight()]
+            """
+        webView.evaluateJavaScript(script) { result, _ in
+            guard let sizes = result as? [NSNumber], sizes.count == 4 else {
+                return done(0, 0, .zero)
             }
-            done(grid[0].intValue, grid[1].intValue)
+            done(sizes[0].intValue, sizes[1].intValue,
+                 CGSize(width: sizes[2].doubleValue, height: sizes[3].doubleValue))
         }
     }
 
     /// Writes the style of the terminal. hterm starts with a transparent
     /// terminal, so the host decides how it looks.
+    ///
+    /// hterm applies a new font in a microtask and its grid in a later timer.
+    /// The script waits for the first and does the second itself, so the grid
+    /// belongs to the new font when `completion` runs.
     private func applyStyle(fontSize: Double, completion: @escaping () -> Void) {
         guard !styleApplied || fontSize != appliedFontSize else {
             return completion()
@@ -317,7 +330,8 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
             {"foregroundColor": "#e8e8ea", "backgroundColor": "#101014", "fontFamily": "Menlo", \
             "fontSize": \(Int(fontSize)), "blinkCursor": true, "cursorShape": "block"}
             """
-        webView.evaluateJavaScript("exports.updateStyle(\(style))") { _, _ in
+        webView.callAsyncJavaScript("exports.updateStyle(\(style)); await null; term.onResize_();",
+                                    in: nil, in: .page) { _ in
             completion()
         }
     }

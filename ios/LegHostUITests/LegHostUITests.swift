@@ -411,10 +411,10 @@ final class LegHostUITests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let screen = app.otherElements["guest-terminal"].debugDescription
-            if Self.shows(text, in: screen) {
+            if GuestScreen.shows(text, in: screen) {
                 return true
             }
-            if Self.shows("SHORTCUT_E2E_MISMATCH", in: screen) {
+            if GuestScreen.shows("SHORTCUT_E2E_MISMATCH", in: screen) {
                 XCTFail("the Shortcut bridge returned an unexpected response: \(screen)")
                 return false
             }
@@ -431,16 +431,6 @@ final class LegHostUITests: XCTestCase {
             return "<unavailable>"
         }
         return state.label
-    }
-
-    /// Whether the words of `text` occur in order in the terminal snapshot.
-    private static func shows(_ text: String, in screen: String) -> Bool {
-        var rest = screen[...]
-        for word in text.split(separator: " ", omittingEmptySubsequences: true) {
-            guard let range = rest.range(of: word) else { return false }
-            rest = rest[range.upperBound...]
-        }
-        return true
     }
 }
 
@@ -508,8 +498,10 @@ final class LegHostFixtureUITests: XCTestCase {
             "the host state is \(state.label)")
         XCTAssertTrue(waitForTerminalText("IOS_FIXTURE_STREAM_TEXT"),
                       "the streamed text is not in the terminal")
-        XCTAssertTrue(waitForTerminalText("IOS_FIXTURE_TOOL_RESULT"),
-                      "the tool result is not in the terminal")
+        // The row of the tool call ends in a mark when the terminal is narrow,
+        // so only its start is certain to be there.
+        XCTAssertTrue(waitForTerminalText("bash · completed · printf"),
+                      "the finished tool call is not in the terminal")
         XCTAssertTrue(waitForTerminalText("IOS_FIXTURE_FINAL_RESPONSE"),
                       "the final response is not in the terminal")
     }
@@ -1146,16 +1138,7 @@ final class LegHostFixtureUITests: XCTestCase {
     /// terminal is read as one string and the words are looked for in order,
     /// so a phrase does not have to sit in one element.
     private func waitForTerminalText(_ text: String, timeout: TimeInterval = 120) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if GuestScreen.shows(text, in: GuestScreen.text(app)) { return true }
-            // The screen is read through the accessibility tree, and the tree
-            // of a simulator is read one snapshot at a time. The wait is
-            // polled every third second, so a long wait does not keep the
-            // accessibility server of the simulator busy.
-            usleep(3_000_000)
-        }
-        return false
+        GuestScreen.waitFor(text, in: app, timeout: timeout)
     }
 
     /// Waits for the status of the host to show `text`.
@@ -1245,14 +1228,45 @@ enum GuestScreen {
     /// Whether `text` shows up in `screen`.
     ///
     /// The words of `text` have to show up in order, but not next to each
-    /// other: the terminal draws the words of a line as they are written.
+    /// other: the terminal draws the words of a line as they are written. A
+    /// word can be split over two rows, because the terminal is narrow.
     static func shows(_ text: String, in screen: String) -> Bool {
-        var rest = screen[...]
+        let joined = joinedRows(of: screen)
+        var rest = joined[...]
         for word in text.split(separator: " ", omittingEmptySubsequences: true) {
             guard let range = rest.range(of: word) else { return false }
             rest = rest[range.upperBound...]
         }
         return true
+    }
+
+    /// The rows of `screen` as one string, without white space and without the
+    /// borders of the guest program, so a word that is split over two rows is
+    /// whole again.
+    ///
+    /// The snapshot has one line per element. The element at the cursor has
+    /// its text a second time, as the value after the label.
+    private static func joinedRows(of screen: String) -> String {
+        var rows = ""
+        for line in screen.split(separator: "\n") where line.contains("StaticText, ") {
+            guard let start = line.range(of: "label: '") else { continue }
+            let label = line[start.upperBound...]
+            guard let end = label.range(of: "', value: ") ?? label.range(of: "'", options: .backwards)
+            else { continue }
+            rows += label[..<end.lowerBound]
+        }
+        return rows.filter { !$0.isWhitespace && $0 != "│" }
+    }
+
+    /// Waits for the terminal to show `text`. The terminal is read every third
+    /// second, so a long wait does not keep the accessibility server busy.
+    static func waitFor(_ text: String, in app: XCUIApplication, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if shows(text, in: self.text(app)) { return true }
+            usleep(3_000_000)
+        }
+        return false
     }
 
     /// Opens the composer of the guest TUI.

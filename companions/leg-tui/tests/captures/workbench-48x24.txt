@@ -1,0 +1,24 @@
+status: Succeeded | Untitled conversation
+workspace: <workspace>
+catalog: Ready · <elapsed> · model: anthropic/trial-…
+┌Rows 4-18 of 18───────────────────────────────┐
+│Assistant                                     │
+│Fixture ready. This answer came from a local f│
+│ake provider.                                 │
+│                                              │
+│Outcome: succeeded                            │
+│                                              │
+│Turn 2                                        │
+│You: a prompt from a phone                    │
+│                                              │
+│Assistant                                     │
+│Fixture ready. This answer came from a local f│
+│ake provider.                                 │
+│                                              │
+│Outcome: succeeded                            │
+│                                              │
+└──────────────────────────────────────────────┘
+┌Composer (Enter send)─────────────────────────┐
+│                                              │
+└──────────────────────────────────────────────┘
+F2 actions · F1 help · Ctrl-C exit · F3 sessions

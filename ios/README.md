@@ -34,10 +34,12 @@ forwarded to the guest terminal, and the terminal size is reported to the
 guest with `TIOCSWINSZ`. A row of controls above the terminal sends the keys
 the software keyboard has no way to send: escape, tab, the arrow keys and the
 interrupt, so the guest program can be driven without a hardware keyboard. The
-font of the terminal is scaled until the grid holds the 80 columns and 24 rows
-the guest program needs, and the guest keeps that size when the software
-keyboard covers the screen. The terminal has no scrolling of its own: it
-returns to the current screen of the guest after every output and every
+font of the terminal is scaled until the grid holds the 48 columns and 24 rows
+the guest program needs, which leaves font size 12 or larger on an upright
+iPhone 12 with the keyboard hidden. The guest keeps that minimum when the
+software keyboard covers the screen. A font that proved too large is not tried
+again until the terminal changes its size. The terminal has no scrolling of its
+own: it returns to the current screen of the guest after every output and every
 resize. A second launch verifies the guest bundle marker
 and the four fixed program paths and reuses the root instead of importing it
 again.
@@ -161,6 +163,12 @@ implemented in the vendored tree, and the change is listed in
 [`vendor/ish/LOCAL_CHANGES.md`](vendor/ish/LOCAL_CHANGES.md). It is the only
 instruction the pinned guest bundle needs that the vendored emulator was
 missing.
+
+The emulator also gave wrong results for `movlhps`, `movhlps` and `shufps`. A
+guest since v0.52.8 uses `movlhps` and `shufps` to build strings, and it died
+with `SIGSEGV` in its first turn. `GuestRuntimeKernelTests` checks the
+corrected instructions. When the pin moves, run a turn in the emulator: a new
+guest can use an instruction that no earlier guest used.
 
 The same file lists the other changes the vendored tree carries. A
 readlink of `/proc/<pid>/exe` for a task without an address space took the
@@ -299,14 +307,14 @@ keyboard as text.
   after its session ended is `session_ended`. The catalog cleanup removes the
   images of a deleted guest session.
 
-The pinned `v0.50.9` guest's `leg-tui` carries the receiver. The state line
+The pinned `v0.54.0` guest's `leg-tui` carries the receiver. The state line
 shows `attachments=<n>` (images waiting) and `handoffs=<n>`.
 `-leghost-image-fixture <scenario>` (Debug builds) replaces all three sources
 with `png`, `jpeg`, `mismatch`, `unsupported`, `oversized`, `cancel`,
 `denied`, `revoked`, or `unreadable`. `-leghost-fixture image` serves one
 turn that the loopback fixture accepts only as text, one `image/png` block
 of that fixture PNG (by SHA-256), and text, in that order, answered without
-a tool round. The pinned v0.50.9 `leg` sends exactly those three content
+a tool round. The pinned v0.54.0 `leg` sends exactly those three content
 blocks; `ImageAttachmentsTests` runs with the host tests; the UI tests and the
 device run:
 
@@ -336,7 +344,7 @@ downloads exactly those files.
 
 | Input | URL | SHA-256 |
 | --- | --- | --- |
-| leg ios-mobile bundle `v0.50.9` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.50.9/leg-0.50.9-i686-unknown-linux-musl-mobile.tar.gz` | `4a095d48fcdc9daa090cd5469c888664230a04a987cfa1c2027909b1eb16cdea` |
+| leg ios-mobile bundle `v0.54.0` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.54.0/leg-0.54.0-i686-unknown-linux-musl-mobile.tar.gz` | `04cb0ff12cf4dabc59c216c66c53ba8df25bfb0d1ab631d714fe58e4c70d9374` |
 | Alpine i386 root `3.20.3` | `https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-minirootfs-3.20.3-x86.tar.gz` | `4c7ba1c9e6642692dd5cb302e5e58943221901f2e15991af7d5cb4ded80dc7b9` |
 
 The guest bundle is the ios-mobile release asset, not the generic iSH bundle.
@@ -399,7 +407,7 @@ guest/model sees the registered name and bounded text/JSON input shape it
 requested, the approval review, and the structured Shortcut result or error.
 It never receives Shortcut source or an unregistered automation list.
 
-The pinned SHA-256 is the `SHA256SUMS` entry the `v0.50.9` release publishes
+The pinned SHA-256 is the `SHA256SUMS` entry the `v0.54.0` release publishes
 for the ios-mobile asset. The build and `ios/tests/run-pinned-inputs.sh` fail
 closed on an archive that does not match it.
 
@@ -939,7 +947,7 @@ transcript of a run does not hold the marker of that run.
 
 | Scenario | The transcript of the run holds |
 | --- | --- |
-| Success | `IOS_FIXTURE_STREAM_TEXT`, `IOS_FIXTURE_TOOL_RESULT`, `IOS_FIXTURE_FINAL_RESPONSE` |
+| Success | `IOS_FIXTURE_STREAM_TEXT`, `IOS_FIXTURE_FINAL_RESPONSE`; the exchange trail holds `IOS_FIXTURE_TOOL_RESULT` |
 | Provider error | `provider server error (500, api_error): IOS_FIXTURE_PROVIDER_ERROR` |
 | Unreachable | `transport error:` |
 | Runtime failure | `IOS_GUEST_RUNTIME_ERROR` |
