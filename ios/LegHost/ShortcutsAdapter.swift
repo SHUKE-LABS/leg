@@ -5,7 +5,22 @@ import UIKit
 private enum ShortcutCallback {
     case success(String?)
     case cancelled
-    case error(String?)
+    case error(ShortcutCallbackError)
+}
+
+/// The error a Shortcuts callback reported.
+///
+/// The Shortcuts app writes its message in the language of the device, so the
+/// message alone cannot tell a Shortcut that does not exist from one that
+/// failed. The domain and the code of the underlying error are the stable
+/// signal.
+private struct ShortcutCallbackError {
+    /// The message the Shortcuts app sent to the guest.
+    var message: String? = nil
+    /// The `errorDomain` of the underlying error, when the app sent one.
+    var domain: String? = nil
+    /// The `errorCode` of the underlying error, when the app sent one.
+    var code: Int? = nil
 }
 
 /// A native adapter for the `shortcuts.invoke` bridge capability.
@@ -123,11 +138,15 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         case "cancel":
             callback = .cancelled
         case "error":
-            callback = .error(
-                components?.queryItems?.first(where: { $0.name == "errorMessage" })?.value
-                    ?? components?.queryItems?.first(where: { $0.name == "error" })?.value)
+            let items = components?.queryItems ?? []
+            callback = .error(ShortcutCallbackError(
+                message: items.first(where: { $0.name == "errorMessage" })?.value
+                    ?? items.first(where: { $0.name == "error" })?.value,
+                domain: items.first(where: { $0.name == "errorDomain" })?.value,
+                code: items.first(where: { $0.name == "errorCode" })?.value
+                    .flatMap { Int($0) }))
         default:
-            callback = .error("unknown callback")
+            callback = .error(ShortcutCallbackError(message: "unknown callback"))
         }
         finishCallback(callbackState, result: callback)
     }
@@ -283,7 +302,8 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         let callbackStream = registerCallback(callbackState: callbackState,
                                               timeout: max(0, context.deadline.timeIntervalSinceNow))
         guard await opener(url) else {
-            finishCallback(callbackState, result: .error("shortcuts_unavailable"))
+            finishCallback(callbackState, result: .error(
+                ShortcutCallbackError(message: "shortcuts_unavailable")))
             throw BridgeFailure.unavailable(
                 "shortcuts_unavailable",
                 "the Shortcuts app is not available on this device")
@@ -298,11 +318,26 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         case .cancelled:
             throw BridgeFailure.cancelled
         case .error(let detail):
-            let normalized = (detail ?? "").lowercased()
+            let normalized = (detail.message ?? "").lowercased()
             if normalized == "timeout" {
                 throw BridgeFailure.error(
                     "timeout",
                     "the Shortcut did not return before the deadline")
+            }
+            if let code = detail.code {
+                // The app named the underlying error, so its domain and code
+                // decide the status. A Shortcut that does not exist is the
+                // only one that answers `NSCocoaErrorDomain` with
+                // `NSFileNoSuchFileError`; the message is localized, so it
+                // cannot be matched.
+                if detail.domain == NSCocoaErrorDomain, code == NSFileNoSuchFileError {
+                    throw BridgeFailure.unavailable(
+                        "shortcut_not_found",
+                        "the registered Shortcut could not be found")
+                }
+                throw BridgeFailure.error(
+                    "shortcut_failed",
+                    "the Shortcut reported an error")
             }
             if normalized.contains("not found") || normalized.contains("could not be found")
                 || normalized.contains("unknown shortcut") || normalized.contains("does not exist") {
@@ -355,7 +390,10 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
             guard !Task.isCancelled else { return }
-            await MainActor.run { self?.finishCallback(callbackState, result: .error("timeout")) }
+            await MainActor.run {
+                self?.finishCallback(callbackState, result: .error(
+                    ShortcutCallbackError(message: "timeout")))
+            }
         }
         return stream
     }
