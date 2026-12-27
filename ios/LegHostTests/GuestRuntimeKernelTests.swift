@@ -102,11 +102,11 @@ final class GuestRuntimeKernelTests: XCTestCase {
 
     func testAFutexWakeEndsAFutexWait() {
         let wait = futexWait {
-            $0.deadline_ms = 10000
+            $0.deadline_ms = 5000
             $0.wake = true
         }
         XCTAssertEqual(wait.result, 0)
-        XCTAssertLessThan(wait.milliseconds, 10000)
+        XCTAssertLessThan(wait.milliseconds, 5000)
     }
 
     func testAFutexWaitRefusesABitsetItCannotMatch() {

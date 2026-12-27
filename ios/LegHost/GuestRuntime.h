@@ -161,13 +161,14 @@ struct guest_futex_wait_check {
     bool raw_deadline;
     uint32_t raw_sec;
     uint32_t raw_nsec;
-    /* Another thread wakes the futex once the call waits on it. */
+    /* The host wakes the futex once the call waits on it. */
     bool wake;
 };
 
 /* Makes the call and returns its guest result: 0 or a negative Linux errno.
  * elapsed_ns is the time the call took on the clock of the deadline. Returns 1
- * when the check itself could not be set up. */
+ * when the check could not be set up, or when the call did not return within
+ * about ten seconds. */
 int guest_runtime_check_futex_wait_bitset(struct guest_futex_wait_check check, int64_t *elapsed_ns);
 #endif
 
