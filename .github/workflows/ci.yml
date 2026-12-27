@@ -681,7 +681,7 @@ jobs:
             -only-testing:LegHostUITests/LegHostUITests/testResizingWhileTheGuestReapsCommandsDoesNotDeadlock \
             -only-testing:LegHostUITests/LegHostUITests/testARealShortcutJSONResultCrossesTheHostAndGuestBoundary \
             -only-testing:LegHostUITests/LegHostUITests/testAnApprovedShortcutRunSurvivesTheShortcutsApp \
-            -only-testing:LegHostUITests/LegHostUITests/testTheStoppedGuestCannotWriteAfterManyRetries \
+            -only-testing:LegHostUITests/LegHostFixtureUITests/testTheStoppedGuestCannotWriteAfterManyRetries \
             -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundInterruptsTheTurnAndKeepsTheTrail \
             -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundStopsAGuestThatSleeps \
             -only-testing:LegHostTests/ShortcutTests
