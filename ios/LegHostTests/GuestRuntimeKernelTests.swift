@@ -147,5 +147,31 @@ final class GuestRuntimeKernelTests: XCTestCase {
             XCTAssertEqual(destination, lanes, name)
         }
     }
+
+    /// Reads `/proc/<pid>/stat` of a process that ignores SIGHUP and catches
+    /// SIGUSR1, and returns the fields of the line.
+    private func procStat(leaderEnded: Bool) -> (pid: Int32, fields: [Substring], cwd: Int32) {
+        var pid: Int32 = 0
+        var cwd: Int32 = 0
+        var line = [CChar](repeating: 0, count: 1024)
+        let result = guest_runtime_check_proc_stat(leaderEnded, &pid, &line, line.count, &cwd)
+        XCTAssertEqual(result, 0)
+        return (pid, String(cString: line).split(whereSeparator: \.isWhitespace), cwd)
+    }
+
+    /// The main thread ended and another thread lives: `ps` reads the process,
+    /// and its signal handlers and its working directory are gone.
+    func testTheProcReadsAProcessWhoseMainThreadEnded() {
+        let stat = procStat(leaderEnded: true)
+        XCTAssertEqual(stat.fields.first, "\(stat.pid)")
+        XCTAssertEqual(stat.fields.dropFirst(32).prefix(2), ["0", "0"])
+        XCTAssertLessThan(stat.cwd, 0)
+    }
+
+    func testTheProcShowsTheSignalsOfANormalProcess() {
+        let stat = procStat(leaderEnded: false)
+        XCTAssertEqual(stat.fields.first, "\(stat.pid)")
+        XCTAssertEqual(stat.fields.dropFirst(32).prefix(2), ["\(1 << 1)", "\(1 << 10)"])
+    }
     #endif
 }
