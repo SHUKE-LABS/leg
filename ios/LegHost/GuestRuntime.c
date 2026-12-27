@@ -991,6 +991,170 @@ out:
     return result;
 }
 
+/* The guest page of the sleep check: the request of the sleep and the time
+ * that is left of it. */
+#define NANOSLEEP_CHECK_PAGE 0x12000
+#define NANOSLEEP_CHECK_REQUEST (NANOSLEEP_CHECK_PAGE << PAGE_BITS)
+#define NANOSLEEP_CHECK_REMAINING (NANOSLEEP_CHECK_REQUEST + 16)
+
+/* Longer than every sleep the check is used with. */
+#define NANOSLEEP_CHECK_LIMIT_MS 10000
+
+/* The address of the handler of the signal of the check. It never runs. */
+#define NANOSLEEP_CHECK_HANDLER 0x1000
+
+/* The call runs on a thread of its own, so a sleep that never ends fails the
+ * check instead of blocking the host. */
+struct nanosleep_check_call {
+    struct task *task;
+    int result;
+    int64_t elapsed_ns;
+    atomic_bool done;
+};
+
+static void *nanosleep_check_run(void *context) {
+    struct nanosleep_check_call *call = context;
+    current = call->task;
+    /* The kernel interrupts the thread of a task with a signal of the host
+     * when a signal of the guest arrives for it, so the thread of the task
+     * has to be known. */
+    call->task->thread = pthread_self();
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    call->result = (int) sys_nanosleep(NANOSLEEP_CHECK_REQUEST, NANOSLEEP_CHECK_REMAINING);
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    call->elapsed_ns = (int64_t) (end.tv_sec - start.tv_sec) * 1000000000
+        + (end.tv_nsec - start.tv_nsec);
+    current = NULL;
+    atomic_store(&call->done, true);
+    return NULL;
+}
+
+/* Makes the sleep of a guest task and returns its guest result: 0 or a
+ * negative Linux errno.
+ *
+ * The task is a task of the guest of its own, with an address space and a
+ * guest page of its own, so the sleep runs on the kernel of the emulator
+ * and the time that is left of it is read the way the guest reads it.
+ *
+ * elapsed_ns is the time the call took, and remaining_ns the time that was
+ * left of the sleep when the call returned. */
+int guest_runtime_check_nanosleep(struct guest_nanosleep_check check,
+                                  int64_t *elapsed_ns, int64_t *remaining_ns) {
+    int result = 1;
+    *elapsed_ns = 0;
+    *remaining_ns = 0;
+
+    /* The kernel interrupts the thread of a task with SIGUSR1 of the host
+     * when a signal of the guest arrives for it, and the default action of
+     * that signal would take the host down. The runtime installs the
+     * handler when it boots, and the check does not boot the runtime. */
+    establish_signal_handlers();
+
+    struct task *previous = current;
+    struct nanosleep_check_call *call = calloc(1, sizeof(*call));
+    if (call == NULL)
+        return result;
+    struct task *task = task_create_(NULL);
+    if (task == NULL) {
+        free(call);
+        return result;
+    }
+    task_set_mm(task, mm_new());
+    task->sighand = sighand_new();
+    /* The thread of this host does not become the task: the kernel only
+     * interrupts the thread of a task when the signal comes from a thread
+     * that is not the task itself. The task is current on the thread that
+     * calls the kernel. */
+
+    write_wrlock(&task->mem->lock);
+    int err = pt_map_nothing(task->mem, NANOSLEEP_CHECK_PAGE, 1, P_READ | P_WRITE);
+    write_wrunlock(&task->mem->lock);
+    if (err < 0)
+        goto out;
+
+    /* The signal of the check is handled by the guest: the action of the
+     * signal names a handler, so the kernel does not ignore it. The address
+     * of the handler never runs, and it only has to be one that is neither
+     * the default of the kernel nor the address that ignores the signal:
+     * `SIG_DFL_` is 0 and `SIG_IGN_` is 1. */
+    if (check.signal)
+        task->sighand->action[SIGUSR1_].handler = NANOSLEEP_CHECK_HANDLER;
+
+    struct timespec_ request = {
+        .sec = check.request_sec,
+        .nsec = check.request_nsec,
+    };
+    if (user_put_task(task, NANOSLEEP_CHECK_REQUEST, request))
+        goto out;
+
+    call->task = task;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, nanosleep_check_run, call) != 0)
+        goto out;
+
+    if (check.signal) {
+        /* The signal goes to the task while it waits: a signal that arrives
+         * before the wait would end the sleep at once, and the check would
+         * not show that the wait of the kernel ends. */
+        bool sent = false;
+        for (int waited_ms = 0; !sent && waited_ms < NANOSLEEP_CHECK_LIMIT_MS; waited_ms++) {
+            lock(&task->waiting_cond_lock);
+            bool waiting = task->waiting_cond != NULL;
+            unlock(&task->waiting_cond_lock);
+            if (!waiting) {
+                usleep(1000);
+                continue;
+            }
+            send_signal(task, SIGUSR1_, SIGINFO_NIL);
+            sent = true;
+        }
+        if (!sent) {
+            /* The thread still uses the task and the call, so both stay. */
+            pthread_detach(thread);
+            current = previous;
+            return result;
+        }
+    }
+
+    for (int waited_ms = 0; !atomic_load(&call->done); waited_ms++) {
+        if (waited_ms == NANOSLEEP_CHECK_LIMIT_MS) {
+            /* The thread still uses the task and the call, so both stay. */
+            pthread_detach(thread);
+            current = previous;
+            return result;
+        }
+        usleep(1000);
+    }
+    pthread_join(thread, NULL);
+    result = call->result;
+    *elapsed_ns = call->elapsed_ns;
+
+    /* The time that is left of the sleep is what the kernel wrote to the
+     * guest, so the check reads it the way the guest reads it. */
+    struct timespec_ rem = {0};
+    if (!user_get_task(task, NANOSLEEP_CHECK_REMAINING, rem))
+        *remaining_ns = (int64_t) rem.sec * 1000000000 + rem.nsec;
+
+out:
+    current = previous;
+    /* The signal that was queued for the task is let go, the way
+     * receive_signals lets it go. */
+    struct sigqueue *sigqueue, *tmp;
+    list_for_each_entry_safe(&task->queue, sigqueue, tmp, queue) {
+        list_remove(&sigqueue->queue);
+        free(sigqueue);
+    }
+    mm_release(task->mm);
+    sighand_release(task->sighand);
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
+    free(call);
+    return result;
+}
+
 /* The guest page of the instruction check: the code and the memory operand. */
 #define VECTOR_CHECK_PAGE 0x10000
 #define VECTOR_CHECK_CODE (VECTOR_CHECK_PAGE << PAGE_BITS)
@@ -1037,6 +1201,101 @@ out:
     lock(&pids_lock);
     task_destroy(task);
     unlock(&pids_lock);
+    return result;
+}
+
+static struct proc_dir_entry *proc_check_entry(const char *name) {
+    for (size_t index = 0; index < proc_pid.children->count; index++) {
+        struct proc_dir_entry *entry = &proc_pid.children->entries[index];
+        if (strcmp(entry->name, name) == 0)
+            return entry;
+    }
+    return NULL;
+}
+
+static void *proc_check_exit(void *context) {
+    current = context;
+    do_exit(0);
+}
+
+int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_t size,
+                                  int *cwd_result) {
+    struct proc_dir_entry *stat = proc_check_entry("stat");
+    struct proc_dir_entry *cwd = proc_check_entry("cwd");
+    struct tgroup *group = calloc(1, sizeof(*group));
+    if (stat == NULL || cwd == NULL || group == NULL || size == 0) {
+        free(group);
+        return 1;
+    }
+    list_init(&group->threads);
+    list_init(&group->session);
+    list_init(&group->pgroup);
+    lock_init(&group->lock);
+    cond_init(&group->child_exit);
+    cond_init(&group->stopped_cond);
+
+    /* The threads share what the threads of a guest share, so the exit of
+     * the leader leaves the resources to the other thread. */
+    struct mm *mm = mm_new();
+    struct fs_info *fs = fs_info_new();
+    struct sighand *sighand = sighand_new();
+    sighand->action[SIGHUP_].handler = SIG_IGN_;
+    sighand->action[SIGUSR1_].handler = 0x1000;
+    mm->refcount = fs->refcount = sighand->refcount = 2;
+
+    struct task *threads[2];
+    for (int index = 0; index < 2; index++) {
+        struct task *task = threads[index] = task_create_(NULL);
+        task_set_mm(task, mm);
+        task->fs = fs;
+        task->sighand = sighand;
+        task->group = group;
+        task->tgid = threads[0]->pid;
+        lock(&pids_lock);
+        list_add_tail(&group->threads, &task->group_links);
+        unlock(&pids_lock);
+    }
+    struct task *leader = group->leader = threads[0];
+    *pid = leader->pid;
+
+    int result = 1;
+    bool ended = false;
+    if (leader_ended) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, proc_check_exit, leader) != 0)
+            goto out;
+        pthread_join(thread, NULL);
+        ended = true;
+    }
+
+    struct proc_entry entry = {.meta = stat, .pid = leader->pid};
+    struct proc_data data = {0};
+    result = stat->show(&entry, &data);
+    size_t length = data.size < size ? data.size : size - 1;
+    if (length > 0)
+        memcpy(line, data.data, length);
+    line[length] = 0;
+    free(data.data);
+
+    if (ended) {
+        char path[MAX_PATH] = "";
+        entry.meta = cwd;
+        *cwd_result = cwd->readlink(&entry, path);
+    }
+
+out:
+    for (int index = ended ? 1 : 0; index < 2; index++) {
+        mm_release(mm);
+        sighand_release(sighand);
+    }
+    /* The check gives the process no working directory, so fs_info_release
+     * has no files to close here. */
+    free(fs);
+    lock(&pids_lock);
+    task_destroy(threads[0]);
+    task_destroy(threads[1]);
+    unlock(&pids_lock);
+    free(group);
     return result;
 }
 #endif

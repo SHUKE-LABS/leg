@@ -252,6 +252,21 @@ while the task lets its files go, and it holds for the exit of a task as
 well: the files of a task that exits are detached under the lock of the
 tasks, so the walk of the /proc sees either the files of the task or none.
 
+## `fs/proc/pid.c`: a process that outlives its main thread
+
+When the main thread of a process exits and another thread still runs, the
+leader stays in the task table and is not a zombie yet, but `do_exit` already
+cleared its `sighand` and its `fs`. Upstream reads both without a check, so
+`ps`, which reads `/proc/<pid>/stat`, took the host down.
+
+- `/proc/<pid>/stat` shows 0 for the ignored and caught signals of such a
+  process. The other fields are unchanged.
+- `/proc/<pid>/cwd` of such a process gets `ESRCH`.
+
+`do_exit` clears `sighand` under `pids_lock`, which the read holds, but it
+releases `fs` without that lock. A read of `cwd` at the moment the thread exits
+can therefore still race.
+
 ## `fs/IshBridgeSocketHook.c`, `fs/sock.c`: the capability bridge endpoint
 
 The LegHost guest reaches the host's capability listener at one fixed path,
@@ -318,3 +333,42 @@ Two changes reach `FUTEX_WAIT` as well. A waiter that a wake already took off
 the queue returns 0, not `ETIMEDOUT`. The condition of the wait is made with
 `cond_init`, as `util/sync.h` asks; without it a timed wait ends at once when
 the kernel is built on Linux.
+
+## `kernel/time.c`: a sleep of the guest ends with a signal
+
+`sys_nanosleep` called the `nanosleep` of the host. The wait of the host does
+not end when a signal of the guest arrives, so a guest that slept could not be
+stopped: the kill of the host stayed pending, the sleep ran to its end, and
+the host that stopped such a session gave up after five seconds and reported
+that the guest of the session did not stop.
+
+The sleep waits in the kernel now, the way the other waits of the kernel do:
+
+- The wait is on the condition of the task (`current->pause`) under the lock
+  of the signals of the task (`current->sighand->lock`), with the time that is
+  left as the timeout, the way `sys_rt_sigtimedwait` waits. A signal of the
+  task ends the wait of the condition, and the signal ends the wait of the
+  guest.
+- The deadline of the sleep is a monotonic deadline, read before the first
+  wait. The wait is taken again with the time that is left until the deadline
+  passes, because `wait_for` answers 0 for a wake without a signal and
+  `_ETIMEDOUT` before it looks for a signal.
+- A signal that ends the wait answers `EINTR`, and the time that is left of
+  the sleep is written to the guest, the way a Linux guest is told. The time
+  that is left is computed from the same clock as the deadline and never goes
+  below zero.
+- The check of the host on the request is kept. The seconds of the guest are
+  read as a signed 32-bit value: `struct timespec_` holds them in an
+  unsigned `dword_t`, and a negative second must not become a sleep of
+  decades. A negative second and a nanosecond part outside 0..999999999 are
+  `EINVAL`.
+
+## `kernel/init.c`: `establish_signal_handlers` is not static
+
+The kernel interrupts the thread of a task with `SIGUSR1` of the host when a
+signal of the guest arrives for it, so the host needs the handler of that
+signal: without it the default action of the signal would take the host down.
+The runtime installs the handler when it boots. A host that drives the kernel
+without booting it, such as the check of the sleep of the guest in the
+LegHost app, installs the handler itself, so the function is not static any
+more and is declared in `kernel/init.h`.
