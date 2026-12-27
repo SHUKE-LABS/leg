@@ -19,6 +19,22 @@ use leg_ui_client::{
 use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+/// The bound a wait that only needs an event to happen gets. These tests
+/// spawn real supervisor and native processes, so a loaded runner can take
+/// far longer to reach an event than a few seconds: the red run on the Intel
+/// Mac took 245 s for this suite where a fast run took 91 s, and the nested
+/// `cargo build` beside it took 3m03s against 57 s. The bound costs nothing
+/// while the event arrives on time and only spends time when the test is
+/// already failing.
+const EVENT_WAIT: Duration = Duration::from_secs(60);
+
+/// The bound a wait for the client's answer to a start gets. Every wait
+/// inside a start is bounded: `CHECK_TIMEOUT` caps each capability check at
+/// 30 s in `src/resolve.rs` and `START_TIMEOUT` caps the startup handshake
+/// at 10 s in `src/client.rs`, so a start answers within 70 s. This
+/// outlasts that.
+const START_ANSWER_WAIT: Duration = Duration::from_secs(90);
+
 #[derive(Clone)]
 struct ReplyGate(Arc<(Mutex<bool>, Condvar)>);
 
@@ -1438,38 +1454,24 @@ fn main() {
         ))
         .expect("start new session");
     let started = cwd.join("preallocated-started");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !started.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "new leg did not reach its startup gate"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_file(&started, EVENT_WAIT);
 
-    let (same_tx, same_rx) = std::sync::mpsc::sync_channel(1);
-    let same_leg = leg.clone();
-    let same_supervisor = supervisor.clone();
-    let same_store = store.clone();
-    let same_cwd = cwd.clone();
-    let same_thread = thread::spawn(move || {
-        let result = client(Some(same_leg), &same_supervisor, &same_store).start(TurnRequest::new(
-            "same session must be busy",
-            same_cwd,
-            LegSession::Existing("sess-100-200-1".into()),
-        ));
-        let _ = same_tx.send(result);
-    });
-    let same_result = same_rx.recv_timeout(Duration::from_secs(2));
-    if same_result.is_err() {
-        fs::write(cwd.join("release-preallocated"), "release").unwrap();
-        let _ = same_thread.join();
-        let _ = new_turn.wait();
-        panic!("same-ID Existing start waited behind the new-session lock");
-    }
-    match same_result.unwrap() {
+    // The new session's native stays blocked until the release file below
+    // exists, so the new session keeps its session lock for this whole
+    // check. An answer that arrives before that release therefore proves the
+    // Existing start did not wait behind the new-session lock; the answer
+    // itself is the assertion.
+    match client(Some(leg.clone()), &supervisor, &store).start(TurnRequest::new(
+        "same session must be busy",
+        cwd.clone(),
+        LegSession::Existing("sess-100-200-1".into()),
+    )) {
         Err(StartError::Busy) => {}
-        Err(error) => panic!("same-ID Existing start returned the wrong error: {error}"),
+        Err(error) => {
+            fs::write(cwd.join("release-preallocated"), "release").unwrap();
+            let _ = new_turn.wait();
+            panic!("same-ID Existing start returned the wrong error: {error}");
+        }
         Ok(mut turn) => {
             fs::write(cwd.join("release-preallocated"), "release").unwrap();
             let _ = turn.wait();
@@ -1477,33 +1479,23 @@ fn main() {
             panic!("same-ID Existing start unexpectedly acquired the session lock");
         }
     }
-    same_thread.join().expect("same-ID start thread");
 
-    let (other_tx, other_rx) = std::sync::mpsc::sync_channel(1);
-    let other_leg = leg.clone();
-    let other_supervisor = supervisor.clone();
-    let other_store = store.clone();
-    let other_cwd = cwd.clone();
-    let other_thread = thread::spawn(move || {
-        let result =
-            client(Some(other_leg), &other_supervisor, &other_store).start(TurnRequest::new(
-                "unrelated existing session",
-                other_cwd,
-                LegSession::Existing("sess-unrelated-99".into()),
-            ));
-        let _ = other_tx.send(result);
-    });
-    let other_result = other_rx.recv_timeout(Duration::from_secs(2));
-    if other_result.is_err() {
-        fs::write(cwd.join("release-preallocated"), "release").unwrap();
-        let _ = other_thread.join();
-        let _ = new_turn.wait();
-        panic!("unrelated Existing start waited behind the new-session lock");
-    }
-    let mut other_turn = other_result
-        .unwrap()
-        .expect("unrelated Existing session proceeds");
-    other_thread.join().expect("unrelated start thread");
+    // An unrelated session must start while the new session holds its own
+    // lock, so this start answers before the release file exists.
+    let mut other_turn = match client(Some(leg.clone()), &supervisor, &store).start(
+        TurnRequest::new(
+            "unrelated existing session",
+            cwd.clone(),
+            LegSession::Existing("sess-unrelated-99".into()),
+        ),
+    ) {
+        Ok(turn) => turn,
+        Err(error) => {
+            fs::write(cwd.join("release-preallocated"), "release").unwrap();
+            let _ = new_turn.wait();
+            panic!("unrelated Existing start did not proceed: {error}");
+        }
+    };
     assert_success(
         other_turn
             .wait()
@@ -1546,6 +1538,15 @@ fn assert_display_probe_allows_start(id: &'static str, session: LegSession) {
         leg_ui_client::CatalogRunState::Idle
     );
 
+    // The fixture leg and the supervisor wrapper are built before the probe
+    // process starts: a `rustc` compile inside the probe's budget would
+    // spend that budget on the machine instead of on the probe.
+    let leg = scratch.path().join("fixture-leg");
+    write_fixture_leg(&leg, None, None);
+    let wrapper_started = scratch.path().join("supervisor-wrapper-started");
+    let wrapper = scratch.path().join("supervisor-wrapper");
+    write_supervisor_wrapper(&wrapper, &supervisor_binary(), &wrapper_started);
+
     let ready = scratch.path().join("probe-ready");
     let release = scratch.path().join("probe-release");
     let _release_on_drop = ReleaseFile(release.clone());
@@ -1558,13 +1559,7 @@ fn assert_display_probe_allows_start(id: &'static str, session: LegSession) {
         .env("LEG_UI_PROBE_RACE_RELEASE", &release)
         .spawn()
         .expect("spawn display probe process");
-    wait_for_file(&ready, Duration::from_secs(5));
-
-    let leg = scratch.path().join("fixture-leg");
-    write_fixture_leg(&leg, None, None);
-    let wrapper_started = scratch.path().join("supervisor-wrapper-started");
-    let wrapper = scratch.path().join("supervisor-wrapper");
-    write_supervisor_wrapper(&wrapper, &supervisor_binary(), &wrapper_started);
+    wait_for_file(&ready, EVENT_WAIT);
 
     let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
@@ -1580,9 +1575,9 @@ fn assert_display_probe_allows_start(id: &'static str, session: LegSession) {
         let _ = result_tx.send(result);
     });
     started_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(EVENT_WAIT)
         .expect("start attempt began");
-    wait_for_file(&wrapper_started, Duration::from_secs(5));
+    wait_for_file(&wrapper_started, EVENT_WAIT);
     let early_result = result_rx.recv_timeout(Duration::from_millis(300));
 
     fs::write(&release, "release").expect("release probe process");
@@ -1611,7 +1606,7 @@ fn assert_display_probe_allows_start(id: &'static str, session: LegSession) {
         "{early_description}"
     );
     let mut turn = result_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(START_ANSWER_WAIT)
         .expect("supervisor proceeds after the display probe")
         .expect("display probe must not make the new turn busy");
     start_thread.join().expect("join start thread");
@@ -1815,7 +1810,9 @@ fn display_probe_race_process_worker() {
         .expect("lock probe coordination guard");
     primary.lock_exclusive().expect("hold display probe lock");
     fs::write(ready, "ready").expect("signal held display probe");
-    wait_until(Duration::from_secs(10), || release.exists());
+    // The parent releases the probe only after its own checks, and those take
+    // longer than a few seconds on a loaded runner.
+    wait_until(EVENT_WAIT, || release.exists());
     FileExt::unlock(&primary).expect("release primary probe lock");
     FileExt::unlock(&coordination).expect("release probe coordination guard");
 }
@@ -2084,7 +2081,7 @@ fn create_crash_draft(
 }
 
 fn wait_for_session_handoff(state: &Path, draft_id: &str, session_id: &str) {
-    wait_until(Duration::from_secs(5), || {
+    wait_until(EVENT_WAIT, || {
         fs::read(state.join("catalog.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -2478,13 +2475,13 @@ fn delayed_stale_supervisor_and_controller_leave_new_pending_attempt_untouched()
         handoff_pause: Some((&old_handoff_ready, &old_handoff_release)),
         pre_turn_start: None,
     });
-    wait_for_file(&old_ready, Duration::from_secs(5));
-    wait_for_file(&old_handoff_ready, Duration::from_secs(5));
+    wait_for_file(&old_ready, EVENT_WAIT);
+    wait_for_file(&old_handoff_ready, EVENT_WAIT);
     wait_for_file(
         &state.join("sessions").join(format!("{old_session}.jsonl")),
-        Duration::from_secs(5),
+        EVENT_WAIT,
     );
-    wait_until(Duration::from_secs(5), || {
+    wait_until(EVENT_WAIT, || {
         fs::read_to_string(&invocation_log)
             .ok()
             .is_some_and(|log| log.lines().count() == 1)
@@ -2540,7 +2537,7 @@ fn delayed_stale_supervisor_and_controller_leave_new_pending_attempt_untouched()
         handoff_pause: None,
         pre_turn_start: Some((&new_turn_start_ready, &new_turn_start_release)),
     });
-    wait_until(Duration::from_secs(5), || {
+    wait_until(EVENT_WAIT, || {
         fs::read(&catalog_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -2559,11 +2556,11 @@ fn delayed_stale_supervisor_and_controller_leave_new_pending_attempt_untouched()
     );
 
     fs::write(&old_handoff_release, "release").expect("release stale handoff");
-    wait_for_file(&new_ready, Duration::from_secs(5));
-    wait_for_file(&new_turn_start_ready, Duration::from_secs(5));
+    wait_for_file(&new_ready, EVENT_WAIT);
+    wait_for_file(&new_turn_start_ready, EVENT_WAIT);
     wait_for_session_handoff(&state, &draft_id, new_session);
-    wait_for_file(&old_result, Duration::from_secs(5));
-    let old_status = wait_for_child_status(&mut old_controller, Duration::from_secs(5));
+    wait_for_file(&old_result, EVENT_WAIT);
+    let old_status = wait_for_child_status(&mut old_controller, EVENT_WAIT);
     assert!(
         old_status.success(),
         "stale controller worker: {old_status}"
@@ -2573,7 +2570,7 @@ fn delayed_stale_supervisor_and_controller_leave_new_pending_attempt_untouched()
         !old_outcome.contains("Succeeded"),
         "superseded attempt unexpectedly succeeded: {old_outcome}"
     );
-    wait_until(Duration::from_secs(5), || {
+    wait_until(EVENT_WAIT, || {
         !process_is_running(old_supervisor_pid)
     });
 
@@ -2604,8 +2601,8 @@ fn delayed_stale_supervisor_and_controller_leave_new_pending_attempt_untouched()
     );
 
     fs::write(&new_turn_start_release, "release").expect("release newer turn_start");
-    wait_for_file(&new_result, Duration::from_secs(5));
-    let new_status = wait_for_child_status(&mut new_controller, Duration::from_secs(5));
+    wait_for_file(&new_result, EVENT_WAIT);
+    let new_status = wait_for_child_status(&mut new_controller, EVENT_WAIT);
     assert!(new_status.success(), "new controller worker: {new_status}");
     assert!(
         fs::read_to_string(&new_result)
