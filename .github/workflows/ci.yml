@@ -665,6 +665,7 @@ jobs:
             -only-testing:LegHostUITests/LegHostUITests/testResizingWhileTheGuestReapsCommandsDoesNotDeadlock \
             -only-testing:LegHostUITests/LegHostUITests/testARealShortcutJSONResultCrossesTheHostAndGuestBoundary \
             -only-testing:LegHostUITests/LegHostUITests/testAnApprovedShortcutRunSurvivesTheShortcutsApp \
+            -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundInterruptsTheTurnAndKeepsTheTrail \
             -only-testing:LegHostTests/ShortcutTests
 
       - name: Upload Xcode test result
