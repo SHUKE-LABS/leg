@@ -35,6 +35,8 @@ final class GuestTerminalViewTests: XCTestCase {
 
     private static let upright = CGSize(width: 390, height: 760)
     private static let landscape = CGSize(width: 844, height: 330)
+    /// The smallest font that is comfortable to read on an upright phone.
+    private static let readableFont = 12
 
     private var window: UIWindow!
     private var controller: GuestHostController!
@@ -91,6 +93,17 @@ final class GuestTerminalViewTests: XCTestCase {
                        GuestTerminalSize(columns: after.columns, rows: after.rows))
     }
 
+    func testAnUprightTerminalIsReadable() async throws {
+        try await loadTerminal(size: Self.upright, asSink: true)
+        try await settle()
+
+        let upright = try await fit()
+        XCTAssertGreaterThanOrEqual(upright.font, Self.readableFont, "the text is too small: \(upright)")
+        XCTAssertTrue(upright.holdsTheGuest, "the grid is too small for the guest: \(upright)")
+    }
+
+    /// The height limits the font in landscape and the width limits it
+    /// upright, so the terminal has to fit again after each rotation.
     func testTheFontFollowsARotation() async throws {
         try await loadTerminal(size: Self.upright, asSink: true)
         try await settle()
@@ -98,13 +111,32 @@ final class GuestTerminalViewTests: XCTestCase {
 
         try await resizeView(to: Self.landscape)
         let landscape = try await fit()
-        XCTAssertGreaterThan(landscape.font, upright.font)
+        XCTAssertNotEqual(landscape.font, upright.font)
         XCTAssertTrue(landscape.holdsTheGuest, "the grid is too small for the guest: \(landscape)")
 
         try await resizeView(to: Self.upright)
         let back = try await fit()
-        XCTAssertLessThan(back.font, landscape.font)
-        XCTAssertTrue(back.holdsTheGuest, "the grid is too small for the guest: \(back)")
+        XCTAssertEqual(back, upright)
+    }
+
+    /// The keyboard takes height from the terminal. The second height leaves
+    /// too little for 24 rows of the upright font, so the font has to shrink.
+    func testTheGridHoldsTheGuestWhileTheKeyboardIsShown() async throws {
+        try await loadTerminal(size: Self.upright, asSink: true)
+        try await settle()
+        let hidden = try await fit()
+
+        for height in [420.0, 300.0] {
+            try await resizeView(to: CGSize(width: Self.upright.width, height: height))
+            let shown = try await fit()
+            XCTAssertTrue(shown.holdsTheGuest, "the grid is too small for the guest at \(height): \(shown)")
+        }
+        let shrunk = try await fit()
+        XCTAssertLessThan(shrunk.font, hidden.font)
+
+        try await resizeView(to: Self.upright)
+        let back = try await fit()
+        XCTAssertEqual(back, hidden)
     }
 
     // MARK: Helpers
@@ -141,14 +173,14 @@ final class GuestTerminalViewTests: XCTestCase {
         try await Task.sleep(nanoseconds: 2_000_000_000)
     }
 
-    /// Changes the size of the view as a rotation does, and waits until the
-    /// page was laid out again and fitted.
+    /// Changes the size of the view as a rotation or the keyboard does, and
+    /// waits until the page was laid out again and fitted.
     private func resizeView(to size: CGSize) async throws {
-        let width = "term.scrollPort_.getScreenWidth()"
-        let before = try await evaluate(width) as? Double
+        let page = "term.scrollPort_.getScreenWidth() + 'x' + term.scrollPort_.getScreenHeight()"
+        let before = try await evaluate(page) as? String
         view.frame.size = size
         try await waitUntil("the page did not follow the view") {
-            try await self.evaluate(width) as? Double != before
+            try await self.evaluate(page) as? String != before
         }
         try await settle()
     }

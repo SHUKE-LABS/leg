@@ -247,9 +247,8 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
     /// Reports the size of the terminal to the host.
     ///
     /// The terminal is made big enough for the guest program first: the font
-    /// is scaled down until the grid holds the size the guest asks for. A
-    /// guest program that needs 80 columns and 24 rows would otherwise
-    /// refuse to run on a phone screen.
+    /// is scaled down until the grid holds the size the guest asks for. The
+    /// guest program would otherwise refuse to run on a small screen.
     func reportSize() {
         guard !isFitting else { return }
         isFitting = true

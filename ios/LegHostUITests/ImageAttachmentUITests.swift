@@ -70,8 +70,8 @@ final class ImageAttachmentUITests: XCTestCase {
         XCTAssertTrue(waitForOutput("SHA=497790947d466676"), "the guest does not see the handed-over image")
         XCTAssertTrue(waitForState("attachments=0,handoffs=1"), "the image was not handed over")
         XCTAssertTrue(waitForOutput("leghost-attachment/v1"), "the notice did not reach the terminal")
-        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Application Support"))
-            .firstMatch.exists, "a host path reached the terminal")
+        XCTAssertFalse(GuestScreen.shows("Application Support", in: GuestScreen.text(app)),
+                       "a host path reached the terminal")
     }
 
     /// An image whose bytes do not match its type is refused with an
@@ -122,7 +122,7 @@ final class ImageAttachmentUITests: XCTestCase {
         XCTAssertTrue(waitForScreen("IOS_FIXTURE_FINAL_RESPONSE"), "the answer is not in the terminal")
         let screen = GuestScreen.text(app)
         for leak in ["iVBORw0KGgo", "IHDR", "leghost-attachment", "Application Support", "CoreSimulator"] {
-            XCTAssertFalse(screen.contains(leak), "the terminal shows \(leak)")
+            XCTAssertFalse(GuestScreen.shows(leak, in: screen), "the terminal shows \(leak)")
         }
     }
 
@@ -150,7 +150,7 @@ final class ImageAttachmentUITests: XCTestCase {
     }
 
     private func waitForOutput(_ text: String, timeout: TimeInterval = 60) -> Bool {
-        waitForText(text, timeout: timeout)
+        waitForScreen(text, timeout: timeout)
     }
 
     /// Waits for the guest terminal to show the words of `text` in order.

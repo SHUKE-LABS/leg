@@ -43,7 +43,9 @@ RELAUNCH_TEST="LegHostUITests/LegHostFixtureUITests/testTheRelaunchKeepsTheWorks
 BACKGROUND_TEST="LegHostUITests/LegHostFixtureUITests/testTheBackgroundInterruptsTheTurnAndKeepsTheTrail"
 RETRY_TEST="LegHostUITests/LegHostFixtureUITests/testTheRetryAfterAnInterruptionKeepsTheStateOfTheTurn"
 STOPPED_GUEST_TEST="LegHostUITests/LegHostFixtureUITests/testTheStoppedGuestCannotWriteAfterTheRetry"
-PROVIDER_ERROR_MARKER="provider server error (500, api_error): IOS_FIXTURE_PROVIDER_ERROR"
+# A marker has to fit on one row of a 48 column terminal: the guest breaks
+# longer texts over rows, and the transcript then holds them in pieces.
+PROVIDER_ERROR_MARKER="IOS_FIXTURE_PROVIDER_ERROR"
 UNREACHABLE_MARKER="transport error:"
 RUNTIME_FAILURE_MARKER="IOS_GUEST_RUNTIME_ERROR"
 DERIVED_DATA="${ROOT}/build/dd"
@@ -214,12 +216,17 @@ scan_artifacts() {
 # The markers of a turn that reached the fixture.
 check_turn_markers() {
     local label="$1"
-    for marker in IOS_FIXTURE_STREAM_TEXT IOS_FIXTURE_TOOL_RESULT IOS_FIXTURE_FINAL_RESPONSE; do
+    for marker in IOS_FIXTURE_STREAM_TEXT IOS_FIXTURE_FINAL_RESPONSE; do
         if ! grep -F -q "${marker}" "${TRANSCRIPT}" 2>/dev/null; then
             echo "error: the terminal transcript of ${label} does not hold ${marker}" >&2
             status=1
         fi
     done
+    # The terminal shortens the row of the tool call when it is narrow.
+    if ! grep -F -q "IOS_FIXTURE_TOOL_RESULT" "${TRAIL}" 2>/dev/null; then
+        echo "error: the exchange trail of ${label} does not hold the tool result" >&2
+        status=1
+    fi
     if ! grep -F -q "IOS_FIXTURE_TURN" "${TRAIL}" 2>/dev/null; then
         echo "error: the exchange trail of ${label} does not hold the prompt of the turn" >&2
         status=1

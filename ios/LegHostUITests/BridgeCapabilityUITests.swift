@@ -228,8 +228,7 @@ final class BridgeCapabilityUITests: XCTestCase {
 
     /// Waits for the terminal to show `text` as output.
     private func waitForOutput(_ text: String, timeout: TimeInterval = 60) -> Bool {
-        let found = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
-            .waitForExistence(timeout: timeout)
+        let found = GuestScreen.waitFor(text, in: app, timeout: timeout)
         if !found {
             report("no output \"\(text)\"")
         }
