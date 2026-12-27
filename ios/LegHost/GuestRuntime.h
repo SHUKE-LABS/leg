@@ -38,7 +38,7 @@ int guest_runtime_boot(const char *root_data_dir);
 int guest_runtime_adopt_host_tree(const char *path);
 
 /*
- * Runs `program` on a pseudo terminal.
+ * Runs `program` on a pseudo terminal, in `/root`.
  *
  * `arguments` holds the program name followed by its arguments as one buffer
  * of NUL separated strings, and `argument_count` counts those strings.

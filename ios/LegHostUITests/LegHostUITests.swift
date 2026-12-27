@@ -116,10 +116,13 @@ final class LegHostUITests: XCTestCase {
         let terminal = app.otherElements["guest-terminal"]
         XCTAssertTrue(terminal.waitForExistence(timeout: 60), "the terminal is missing")
 
-        // The guest program is on the screen: it asks for a workspace.
-        let prompt = app.staticTexts
-            .matching(NSPredicate(format: "label CONTAINS %@", "workspace")).firstMatch
-        XCTAssertTrue(prompt.waitForExistence(timeout: 60), "the guest program did not draw its screen")
+        // A fresh guest opens on the first-run warning. Esc leads to the
+        // question for the workspace, which shows what is typed.
+        XCTAssertTrue(waitForTerminalText(GuestScreen.warningPrompt, timeout: 60),
+                      "the guest program did not open on the first-run warning")
+        app.buttons["guest-key-escape"].tap()
+        XCTAssertTrue(waitForTerminalText(GuestScreen.workspacePrompt, timeout: 60),
+                      "Esc on the first-run warning did not ask for a workspace")
 
         let portraitSize = settledTerminalSize()
 
@@ -193,7 +196,8 @@ final class LegHostUITests: XCTestCase {
         let terminal = app.otherElements["guest-terminal"]
         XCTAssertTrue(terminal.waitForExistence(timeout: 60), "the terminal is missing")
 
-        // The guest program is on the screen: it asks for a workspace.
+        // The guest program is on the screen: the first-run warning names the
+        // workspace.
         let prompt = app.staticTexts
             .matching(NSPredicate(format: "label CONTAINS %@", "workspace")).firstMatch
         XCTAssertTrue(prompt.waitForExistence(timeout: 60), "the guest program did not draw its screen")
@@ -252,6 +256,20 @@ final class LegHostUITests: XCTestCase {
         // output it waits for.
         app.typeText("mkdir -p /root/a/b && test -d /root/a/b && echo MKDIR''_OK\n")
         XCTAssertTrue(waitForTerminalText("MKDIR_OK", timeout: 60), "mkdir -p did not make the folder")
+    }
+
+    /// The guest program starts in the home directory of the guest, so
+    /// `leg-tui` does not take `/` as the workspace of a new session.
+    func testTheSessionStartsInTheHomeDirectory() {
+        app.terminate()
+        app.launchArguments = Self.launchArguments + ["-leghost-reset", "-leghost-program", "/bin/sh"]
+        app.launch()
+
+        XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
+                      "the terminal is missing")
+        GuestKeyboard.focus(app)
+        app.typeText("test \"$(pwd)\" = /root && echo HOME''_OK\n")
+        XCTAssertTrue(waitForTerminalText("HOME_OK", timeout: 60), "the session did not start in /root")
     }
 
     /// The bridge of the ios-mobile bundle runs in the imported guest.
@@ -478,7 +496,7 @@ final class LegHostFixtureUITests: XCTestCase {
         app = nil
     }
 
-    /// The guest asks for a workspace, sends one prompt and the fixture
+    /// The guest gets a workspace, sends one prompt and the fixture
     /// answers it: a text, one bash tool call and the final text.
     ///
     /// The fixture accepted exactly two requests, both with the status 200,
@@ -1175,6 +1193,13 @@ enum GuestKeyboard {
 
 /// The screen of the guest program, read through the accessibility tree.
 enum GuestScreen {
+    /// A line of the picker of the sessions.
+    static let pickerPrompt = "Enter reopen"
+    /// A line of the screen that asks for a workspace.
+    static let workspacePrompt = "Enter a path and press Enter to select it."
+    /// A line of the first-run warning.
+    static let warningPrompt = "Press Enter to acknowledge and open the composer."
+
     /// The text of the guest terminal.
     ///
     /// The terminal is read as one snapshot of its own tree. The guest
@@ -1233,12 +1258,11 @@ enum GuestScreen {
     /// Opens the composer of the guest TUI.
     ///
     /// The guest program opens the picker of the sessions when the catalog of
-    /// the guest holds a session, and it asks for a workspace when the run
-    /// starts without one. A new session is made in the picker, so the guest
-    /// asks for the workspace of that session. The guest program shows the
-    /// first-run warning then, unless a previous run already acknowledged it,
-    /// and it offers the composer after it. The helper fills in the workspace,
-    /// acknowledges the warning, and verifies the caller's draft input.
+    /// the guest holds a session, and a new session made there gets the start
+    /// directory as its workspace. With an empty catalog it opens a draft in
+    /// the start directory and shows the first-run warning. The helper leaves
+    /// that warning with Esc to choose `/tmp` as the workspace, acknowledges
+    /// the warning, and verifies the caller's draft input.
     ///
     /// The screen of the guest is read in one loop, so the terminal is read
     /// once per round and not once per screen that is waited for: the
@@ -1254,35 +1278,38 @@ enum GuestScreen {
         XCTAssertTrue(terminal.waitForExistence(timeout: 60), "the terminal is missing")
 
         let deadline = Date().addingTimeInterval(180)
-        let pickerPrompt = "Enter reopen"
-        let workspacePrompt = "Enter a path and press Enter to select it."
-        let warningPrompt = "Press Enter to acknowledge and open the composer."
         var created = false
+        var leftWarning = false
         var asked = false
         var warningSubmitted = false
         var onboardingReady = false
         while !onboardingReady && Date() < deadline {
             let screen = text(app)
-            if !asked {
-                if !created && shows(pickerPrompt, in: screen) {
-                    // A new session is made in the picker of the sessions,
-                    // and the guest asks for the workspace of that session.
+            if shows(pickerPrompt, in: screen) {
+                if !created {
                     GuestKeyboard.focus(app)
                     app.typeText("n")
                     created = true
-                } else if shows(workspacePrompt, in: screen) {
+                }
+            } else if shows(workspacePrompt, in: screen) {
+                if leftWarning && !asked {
                     GuestKeyboard.focus(app)
                     app.typeText("/tmp")
                     app.typeText("\n")
                     asked = true
                 }
             } else if shows(warningPrompt, in: screen) {
-                if !warningSubmitted {
+                if !created && !asked {
+                    if !leftWarning {
+                        app.buttons["guest-key-escape"].tap()
+                        leftWarning = true
+                    }
+                } else if !warningSubmitted {
                     GuestKeyboard.focus(app)
                     app.typeText("\n")
                     warningSubmitted = true
                 }
-            } else if !shows(pickerPrompt, in: screen) && !shows(workspacePrompt, in: screen) {
+            } else if created || asked {
                 // The warning is a modal drawn over the conversation. Its
                 // background still contains the catalog header, so the
                 // header alone cannot prove that the composer is active.
@@ -1290,9 +1317,11 @@ enum GuestScreen {
             }
             if !onboardingReady { usleep(3_000_000) }
         }
-        XCTAssertTrue(asked, "the guest program did not ask for a workspace")
+        XCTAssertTrue(created || leftWarning,
+                      "the guest program did not open on the sessions or on the first-run warning")
+        XCTAssertTrue(created || asked, "Esc on the first-run warning did not ask for a workspace")
         XCTAssertTrue(onboardingReady, "the guest onboarding did not finish")
-        guard asked && onboardingReady else { return }
+        guard onboardingReady else { return }
 
         // Prove that the hidden keyboard is attached to the live composer,
         // rather than merely seeing the conversation header behind a modal.

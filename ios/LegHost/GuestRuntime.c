@@ -47,6 +47,8 @@ extern const char *uname_hostname_override;
 
 #define GUEST_OUTPUT_CAPACITY (256 * 1024)
 #define GUEST_CONSOLE_TTYS 64
+/* The HOME of the guest environment (see GuestHostController). */
+#define GUEST_START_DIRECTORY "/root"
 
 static pthread_mutex_t output_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t output_space = PTHREAD_COND_INITIALIZER;
@@ -298,6 +300,20 @@ int guest_runtime_adopt_host_tree(const char *path) {
 
 /* ---------------------------------------------------------------- session */
 
+/* Moves the current task to the start directory of a session. `leg-tui` uses
+ * the directory it starts in as the workspace of a new session. A root without
+ * the directory still gets its session, which then starts in `/`. */
+static void enter_start_directory(void) {
+    struct fd *directory = generic_open(GUEST_START_DIRECTORY, O_RDONLY_ | O_DIRECTORY_, 0);
+    if (IS_ERR(directory)) {
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR,
+                         "[LegHost] the session starts in /: opening %{public}s returned %d",
+                         GUEST_START_DIRECTORY, (int) PTR_ERR(directory));
+        return;
+    }
+    fs_chdir(current->fs, directory);
+}
+
 int guest_runtime_start_session(const char *program, const char *arguments,
                                 size_t argument_count, const char *environment) {
     if (program == NULL || arguments == NULL || argument_count == 0)
@@ -353,6 +369,7 @@ int guest_runtime_start_session(const char *program, const char *arguments,
         os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR, "[LegHost] the bridge endpoint could not be made");
         err = GUEST_RUNTIME_BRIDGE_ERROR;
     } else {
+        enter_start_directory();
         /* The kernel copies the argument vector and the environment into the
          * new process, so both can be released right afterwards. */
         err = do_execve(program, argument_count, arguments, environment);

@@ -19,7 +19,13 @@ pinned guest bundle and the pinned Alpine root. On launch it
    iSH importer,
 5. verifies the imported root and publishes it as the persistent active root,
 6. boots the vendored iSH runtime on that root, opens a pseudo terminal and
-   runs `/usr/local/bin/leg-tui` on it.
+   runs `/usr/local/bin/leg-tui` on it, in `/root`.
+
+`leg-tui` uses the directory it starts in as the workspace of a new session,
+so a new session gets `/root`. On the first run, Esc on the warning chooses
+another workspace; in the picker of the sessions, `W` changes it. A session
+that is opened again keeps its workspace. When `/root` cannot be opened, the
+host logs it and the guest program starts in `/`.
 
 The pinned Alpine root has no `bash`, and the guest program runs its
 commands with `bash -lc`, so the provisioner stages a shim at
@@ -809,11 +815,12 @@ seconds, so the turn is still running when the host stops the session.
 
 ### The turn
 
-The guest program asks for a workspace, shows the first-run warning and then
-offers the composer. The simulator test
+With an empty catalog the guest program opens a draft in `/root`, shows the
+first-run warning and then offers the composer. The simulator test
 
-1. types `/tmp` and presses Enter to select the workspace,
-2. presses Enter to acknowledge the first-run warning, when it is shown,
+1. presses Esc on the warning, types `/tmp` and presses Enter to select
+   another workspace,
+2. presses Enter to acknowledge the first-run warning,
 3. types `IOS_FIXTURE_TURN`,
 4. presses the send control (`send`, Enter) the host offers above the
    terminal.
@@ -826,8 +833,8 @@ spells the paths out instead.
 
 A fixture run starts from a known state only when it is told to. The
 `-leghost-fixture-reset` control removes the state the guest program keeps
-between runs: the catalog of the guest program, so the run asks for a
-workspace again and shows the first-run warning again, the exchange trail of
+between runs: the catalog of the guest program, so the run starts with a new
+draft in `/root` and shows the first-run warning again, the exchange trail of
 the last run, and the durable ledger of the requests, so the count of the
 requests of the run is the count of that run. Without the control the run
 keeps all of them: the guest program finds the workspace it was given, the
