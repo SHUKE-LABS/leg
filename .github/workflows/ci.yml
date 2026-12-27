@@ -813,6 +813,24 @@ jobs:
           ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" \
             --class "LegHostUITests/${TEST_CLASS}" "${tests[@]}"
 
+      - name: "TEMPORARY (#391): the log of one turn holds no futex failure"
+        if: ${{ matrix.shard == 'ui-transport' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          start="$(date '+%Y-%m-%d %H:%M:%S')"
+          ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" testTheSuccessScenarioCompletesOneTurn
+          log="${RUNNER_TEMP}/leghost-391.log"
+          xcrun simctl spawn "${SIMULATOR_UDID}" log show --info --debug --start "${start}" \
+            --predicate 'process == "LegHost"' >"${log}"
+          echo "start: ${start}"
+          echo "LegHost lines: $(grep -c 'LegHost' "${log}" || true)"
+          echo "unsupported futex operation 137: $(grep -c 'unsupported futex operation 137' "${log}" || true)"
+          echo "guest kernel lines by message:"
+          grep -oE '(FIXME|stub|missing)[^0-9]*[0-9]*' "${log}" | sort | uniq -c | sort -rn | head -20 || true
+          grep -q 'LegHost' "${log}"
+          ! grep -q 'unsupported futex operation 137' "${log}" || exit 1
+
       - name: Upload Xcode test results
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
