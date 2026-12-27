@@ -1,10 +1,14 @@
 #include "kernel/calls.h"
+#include "util/timer.h"
 
 #define FUTEX_WAIT_ 0
 #define FUTEX_WAKE_ 1
 #define FUTEX_REQUEUE_ 3
+#define FUTEX_WAIT_BITSET_ 9
 #define FUTEX_PRIVATE_FLAG_ 128
+#define FUTEX_CLOCK_REALTIME_ 256
 #define FUTEX_CMD_MASK_ ~(FUTEX_PRIVATE_FLAG_)
+#define FUTEX_BITSET_MATCH_ANY_ 0xffffffff
 
 struct futex {
     atomic_uint refcount;
@@ -90,7 +94,9 @@ static int futex_load(struct futex *futex, dword_t *out) {
     return 0;
 }
 
-static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
+// The wait ends after the relative timeout, or once clock reaches the absolute
+// deadline. At most one of the two is given; with neither the wait is unbounded.
+static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout, const struct timespec *deadline, clockid_t clock) {
     struct futex *futex = futex_get(uaddr);
     int err = 0;
     dword_t tmp;
@@ -100,12 +106,30 @@ static int futex_wait(addr_t uaddr, dword_t val, struct timespec *timeout) {
         err = _EAGAIN;
     else {
         struct futex_wait wait;
-        wait.cond = COND_INITIALIZER;
+        cond_init(&wait.cond);
         wait.futex = futex;
         list_add_tail(&futex->queue, &wait.queue);
-        err = wait_for(&wait.cond, &futex_lock, timeout);
+        struct timespec remaining;
+        do {
+            if (deadline != NULL) {
+                remaining = timespec_subtract(*deadline, timespec_now(clock));
+                if (!timespec_positive(remaining)) {
+                    err = _ETIMEDOUT;
+                    break;
+                }
+                timeout = &remaining;
+            }
+            err = wait_for(&wait.cond, &futex_lock, timeout);
+            // A wake takes the waiter off the queue, even if the timeout
+            // expired before this thread got the lock back.
+            if (err == _ETIMEDOUT && list_null(&wait.queue))
+                err = 0;
+            // The host may time the wait on another clock than the deadline,
+            // so go back and check the deadline before reporting a timeout.
+        } while (deadline != NULL && err == _ETIMEDOUT);
         futex = wait.futex;
         list_remove_safe(&wait.queue);
+        cond_destroy(&wait.cond);
     }
     futex_put(futex);
     STRACE("%d end futex(FUTEX_WAIT)", current->pid);
@@ -148,6 +172,20 @@ static int futex_wakelike(int op, addr_t uaddr, dword_t wake_max, dword_t requeu
     return woken;
 }
 
+// Only the match-any bitset is supported, so every wake matches the waiter.
+static dword_t futex_wait_bitset(addr_t uaddr, dword_t val, addr_t deadline_addr, clockid_t clock) {
+    if (deadline_addr == 0)
+        return futex_wait(uaddr, val, NULL, NULL, clock);
+    struct timespec_ deadline_;
+    if (user_get(deadline_addr, deadline_))
+        return _EFAULT;
+    // nsec is unsigned here, so this rejects a negative one too
+    if ((sdword_t) deadline_.sec < 0 || deadline_.nsec >= 1000000000)
+        return _EINVAL;
+    struct timespec deadline = convert_timespec(deadline_);
+    return futex_wait(uaddr, val, NULL, &deadline, clock);
+}
+
 int futex_wake(addr_t uaddr, dword_t wake_max) {
     return futex_wakelike(FUTEX_WAKE_, uaddr, wake_max, 0, 0);
 }
@@ -167,7 +205,16 @@ dword_t sys_futex(addr_t uaddr, dword_t op, dword_t val, addr_t timeout_or_val2,
     switch (op & FUTEX_CMD_MASK_) {
         case FUTEX_WAIT_:
             STRACE("futex(FUTEX_WAIT, %#x, %d, 0x%x {%ds %dns}) = ...\n", uaddr, val, timeout_or_val2, timeout.tv_sec, timeout.tv_nsec);
-            return futex_wait(uaddr, val, timeout_or_val2 ? &timeout : NULL);
+            return futex_wait(uaddr, val, timeout_or_val2 ? &timeout : NULL, NULL, CLOCK_MONOTONIC);
+        case FUTEX_WAIT_BITSET_:
+        case FUTEX_WAIT_BITSET_ | FUTEX_CLOCK_REALTIME_:
+            STRACE("futex(FUTEX_WAIT_BITSET, %#x, %d, 0x%x, %#x) = ...\n", uaddr, val, timeout_or_val2, val3);
+            if (val3 == 0)
+                return _EINVAL;
+            if (val3 != FUTEX_BITSET_MATCH_ANY_)
+                break;
+            return futex_wait_bitset(uaddr, val, timeout_or_val2,
+                    op & FUTEX_CLOCK_REALTIME_ ? CLOCK_REALTIME : CLOCK_MONOTONIC);
         case FUTEX_WAKE_:
             STRACE("futex(FUTEX_WAKE, %#x, %d)", uaddr, val);
             return futex_wakelike(op & FUTEX_CMD_MASK_, uaddr, val, 0, 0);

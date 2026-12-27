@@ -32,8 +32,10 @@
 #include "fs/tty.h"
 #include "kernel/calls.h"
 #include "kernel/fs.h"
+#include "kernel/futex.h"
 #include "kernel/init.h"
 #include "kernel/task.h"
+#include "kernel/time.h"
 #include "util/sync.h"
 
 #if DEBUG
@@ -870,5 +872,90 @@ int guest_runtime_check_exit_walk_race(int rounds, int tasks) {
     }
     free(check.tasks);
     return rounds;
+}
+
+/* The guest page of the futex check: the futex word, the deadline and the
+ * time the guest clock shows. */
+#define FUTEX_CHECK_PAGE 0x10000
+#define FUTEX_CHECK_WORD (FUTEX_CHECK_PAGE << PAGE_BITS)
+#define FUTEX_CHECK_DEADLINE (FUTEX_CHECK_WORD + 16)
+#define FUTEX_CHECK_NOW (FUTEX_CHECK_WORD + 32)
+
+#define FUTEX_CHECK_WAIT_BITSET_PRIVATE (9 | 128)
+#define FUTEX_CHECK_CLOCK_REALTIME 256
+
+struct futex_check_waker {
+    struct task *task;
+    atomic_bool stop;
+};
+
+static void *futex_check_wake(void *context) {
+    struct futex_check_waker *waker = context;
+    current = waker->task;
+    /* The wake counts the waiters it ended, so it is repeated until the call
+     * under test is one of them. */
+    while (!atomic_load(&waker->stop) && futex_wake(FUTEX_CHECK_WORD, 1) == 0)
+        usleep(1000);
+    current = NULL;
+    return NULL;
+}
+
+static int64_t futex_check_now(dword_t clock) {
+    struct timespec_ now = {0};
+    sys_clock_gettime(clock, FUTEX_CHECK_NOW);
+    (void) user_get(FUTEX_CHECK_NOW, now);
+    return (int64_t) now.sec * 1000000000 + now.nsec;
+}
+
+int guest_runtime_check_futex_wait_bitset(struct guest_futex_wait_check check, int64_t *elapsed_ns) {
+    int result = 1;
+    struct task *previous = current;
+    struct task *task = task_create_(NULL);
+    if (task == NULL)
+        return result;
+    task_set_mm(task, mm_new());
+    task->sighand = sighand_new();
+    current = task;
+
+    write_wrlock(&task->mem->lock);
+    int err = pt_map_nothing(task->mem, FUTEX_CHECK_PAGE, 1, P_READ | P_WRITE);
+    write_wrunlock(&task->mem->lock);
+    if (err < 0)
+        goto out;
+
+    dword_t clock = check.realtime ? CLOCK_REALTIME_ : CLOCK_MONOTONIC_;
+    int64_t start = futex_check_now(clock);
+    int64_t deadline_ns = start + (int64_t) check.deadline_ms * 1000000;
+    struct timespec_ deadline = {
+        .sec = (dword_t) (deadline_ns / 1000000000),
+        .nsec = (dword_t) (deadline_ns % 1000000000),
+    };
+    if (check.raw_deadline)
+        deadline = (struct timespec_) {.sec = check.raw_sec, .nsec = check.raw_nsec};
+    if (user_put(FUTEX_CHECK_DEADLINE, deadline))
+        goto out;
+
+    struct futex_check_waker waker = {.task = task};
+    pthread_t waker_thread;
+    if (check.wake && pthread_create(&waker_thread, NULL, futex_check_wake, &waker) != 0)
+        goto out;
+
+    dword_t op = FUTEX_CHECK_WAIT_BITSET_PRIVATE | (check.realtime ? FUTEX_CHECK_CLOCK_REALTIME : 0);
+    result = (int) sys_futex(FUTEX_CHECK_WORD, op, check.value, FUTEX_CHECK_DEADLINE, 0, check.bitset);
+    *elapsed_ns = futex_check_now(clock) - start;
+
+    if (check.wake) {
+        atomic_store(&waker.stop, true);
+        pthread_join(waker_thread, NULL);
+    }
+
+out:
+    current = previous;
+    mm_release(task->mm);
+    sighand_release(task->sighand);
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
+    return result;
 }
 #endif

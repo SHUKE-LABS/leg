@@ -11,7 +11,9 @@
 #ifndef LEGHOST_GUEST_RUNTIME_H
 #define LEGHOST_GUEST_RUNTIME_H
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Called after guest output was queued, from the guest thread. */
 typedef void (*guest_output_notify_callback)(void *context);
@@ -145,6 +147,28 @@ int guest_runtime_check_exit_walk_race(int rounds, int tasks);
 /* The host name copied into the guest uname structure must fit its fixed
  * field, even when the host supplies a longer name. */
 int guest_runtime_check_uname_hostname_bounds(void);
+
+/* One FUTEX_WAIT_BITSET call of a guest task on a futex word that holds 0. */
+struct guest_futex_wait_check {
+    /* The value the call expects in the word. */
+    uint32_t value;
+    uint32_t bitset;
+    /* The deadline is on CLOCK_REALTIME instead of CLOCK_MONOTONIC. */
+    bool realtime;
+    /* The deadline, from the time the guest clock shows before the call. */
+    int32_t deadline_ms;
+    /* Passes raw_sec and raw_nsec as the deadline instead. */
+    bool raw_deadline;
+    uint32_t raw_sec;
+    uint32_t raw_nsec;
+    /* Another thread wakes the futex once the call waits on it. */
+    bool wake;
+};
+
+/* Makes the call and returns its guest result: 0 or a negative Linux errno.
+ * elapsed_ns is the time the call took on the clock of the deadline. Returns 1
+ * when the check itself could not be set up. */
+int guest_runtime_check_futex_wait_bitset(struct guest_futex_wait_check check, int64_t *elapsed_ns);
 #endif
 
 #endif /* LEGHOST_GUEST_RUNTIME_H */
