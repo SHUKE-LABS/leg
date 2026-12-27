@@ -1,4 +1,5 @@
 import Darwin
+import UIKit
 import XCTest
 @testable import LegHost
 
@@ -763,6 +764,195 @@ final class BridgeListenerTests: XCTestCase {
         XCTAssertNil(ledger.records[BridgeApprovalLedger.key(first)])
         ledger.discardAll()
         XCTAssertTrue(ledger.records.isEmpty)
+    }
+
+    // MARK: A Shortcut run in the background
+
+    /// The real adapter and the real hold behind the real listener, with a
+    /// fake opener, background task and interruption.
+    @MainActor
+    private final class ShortcutHost {
+        nonisolated static let name = "Background run"
+
+        let adapter: ShortcutsAdapter
+        private(set) var hold: ShortcutBackgroundHold!
+        private(set) var openedURLs: [URL] = []
+        /// What the host did, in order.
+        var events: [String] = []
+        private(set) var expireTask: (@MainActor () -> Void)?
+        private let suite = "LegHost.BridgeListenerTests.\(UUID().uuidString)"
+
+        init() throws {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let registry = ShortcutRegistrationStore(defaults: defaults)
+            try registry.save(name: Self.name, inputKind: .text)
+            var opened: (URL) -> Void = { _ in }
+            adapter = ShortcutsAdapter(registry: registry, confirmation: { _, _ in true },
+                                       opener: { url in opened(url); return true })
+            hold = ShortcutBackgroundHold(
+                beginTask: { [weak self] expired in
+                    self?.events.append("begin")
+                    self?.expireTask = expired
+                    return UIBackgroundTaskIdentifier(rawValue: 7)
+                },
+                endTask: { [weak self] task in self?.events.append("end \(task.rawValue)") },
+                interrupt: { [weak self] in
+                    self?.events.append("interrupt")
+                    // The teardown of the session cancels what is pending.
+                    self?.adapter.cancelAll()
+                })
+            opened = { [weak self] url in self?.openedURLs.append(url) }
+            adapter.onRunStarted = { [weak self] in self?.hold.runStarted($0) }
+        }
+
+        func removeDefaults() {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+
+        /// Opens LegHost the way a successful Shortcut does.
+        func callBack(run index: Int) throws {
+            let query = URLComponents(url: openedURLs[index], resolvingAgainstBaseURL: false)?.queryItems
+            let success = try XCTUnwrap(query?.first { $0.name == "x-success" }?.value)
+            hold.cameForward()
+            adapter.handleCallback(try XCTUnwrap(URL(string: success + "&result=done")))
+        }
+    }
+
+    private static let shortcutInput: BridgeJSON = .object([
+        "name": .string(ShortcutHost.name), "input": .object(["text": .string("hello")]),
+    ])
+
+    /// Replaces the listener with one that serves the Shortcuts adapter.
+    @MainActor
+    private func startShortcutHost() throws -> ShortcutHost {
+        let host = try ShortcutHost()
+        listener.beginShutdown()
+        listener.finishShutdown()
+        listener = BridgeListener(generation: 8, adapters: [ShortcutsAdapter.capability: host.adapter],
+                                  registrar: registrar,
+                                  stagingRoot: root.appendingPathComponent("staging"),
+                                  managedRoot: root.appendingPathComponent("managed"))
+        listener.onReply = { status in
+            // The answer of the approval comes before the run.
+            guard status != "approval_required" else { return }
+            DispatchQueue.main.async { host.events.append("reply \(status)") }
+        }
+        listener.onSettled = { operationID in
+            DispatchQueue.main.async {
+                host.hold.runSettled(operationID)
+                host.events.append("settled")
+            }
+        }
+        try listener.start()
+        return host
+    }
+
+    /// The exchange of a guest that does not hold the main thread.
+    private func exchangeInBackground(_ line: Data) async throws -> BridgeJSON? {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(with: Result { try self.exchange(line) })
+            }
+        }
+    }
+
+    /// Approves a run and starts it; the task ends with the guest's answer.
+    @MainActor
+    private func startRun(on host: ShortcutHost, timeoutMs: Int) async throws -> Task<BridgeJSON?, Error> {
+        let approval = try await exchangeInBackground(frame("shortcuts.invoke", Self.shortcutInput))
+        let token = try XCTUnwrap(approval?["result"]?["approval_token"]?.stringValue)
+        let line = frame("shortcuts.invoke", Self.shortcutInput, token: token, timeoutMs: timeoutMs)
+        let opened = host.openedURLs.count
+        let answer = Task { try await self.exchangeInBackground(line) }
+        try await waitUntil("the run did not open the Shortcuts app") { host.openedURLs.count == opened + 1 }
+        return answer
+    }
+
+    @MainActor
+    private func waitUntil(_ message: String, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(10)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail(message) }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    @MainActor
+    func testACallbackInTheBackgroundReachesTheGuestAndKeepsTheSession() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        let answer = try await startRun(on: host, timeoutMs: 5_000)
+        host.hold.enteredBackground()
+        try host.callBack(run: 0)
+
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "ok")
+        XCTAssertEqual(reply?["result"]?["value"]?.stringValue, "done")
+        try await waitUntil("the run did not settle") { host.events.last == "settled" }
+        XCTAssertEqual(host.events, ["begin", "reply ok", "end 7", "settled"])
+    }
+
+    @MainActor
+    func testADeadlineInTheBackgroundAnswersTheGuestBeforeTheInterruption() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        let answer = try await startRun(on: host, timeoutMs: 1_000)
+        host.hold.enteredBackground()
+
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "error")
+        XCTAssertEqual(reason(reply), "timeout")
+        try await waitUntil("the task did not end") { host.events.last == "end 7" }
+        XCTAssertEqual(host.events, ["begin", "reply error", "settled",
+                                     "interrupt", "end 7"])
+    }
+
+    @MainActor
+    func testAnExpiredBackgroundTaskInterruptsTheSessionAndEndsOnce() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        let answer = try await startRun(on: host, timeoutMs: 5_000)
+        host.hold.enteredBackground()
+        let expire = try XCTUnwrap(host.expireTask)
+        expire()
+        expire()
+
+        // The interruption cancels the run; its settling changes nothing.
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "cancelled")
+        try await waitUntil("the run did not settle") { host.events.last == "settled" }
+        XCTAssertEqual(host.events.filter { $0 == "interrupt" }.count, 1)
+        XCTAssertEqual(host.events.filter { $0 == "end 7" }.count, 1)
+    }
+
+    @MainActor
+    func testTheSessionIsHeldUntilTheLastOfTwoRunsSettles() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        let first = try await startRun(on: host, timeoutMs: 2_000)
+        let second = try await startRun(on: host, timeoutMs: 4_000)
+        host.hold.enteredBackground()
+
+        let firstReply = try await first.value
+        XCTAssertEqual(reason(firstReply), "timeout")
+        try await waitUntil("the first run did not settle") { host.events.last == "settled" }
+        XCTAssertFalse(host.events.contains("interrupt"), "the first answer interrupted the second run")
+        XCTAssertFalse(host.events.contains("end 7"), "the first answer released the task of the second run")
+
+        let secondReply = try await second.value
+        XCTAssertEqual(reason(secondReply), "timeout")
+        try await waitUntil("the task did not end") { host.events.last == "end 7" }
+        XCTAssertEqual(host.events.filter { $0 == "begin" }.count, 1)
+        XCTAssertEqual(host.events.suffix(3), ["settled", "interrupt", "end 7"])
+    }
+
+    @MainActor
+    func testTheBackgroundInterruptsAtOnceWithoutAPendingRun() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        host.hold.enteredBackground()
+        try await waitUntil("the session was not interrupted") { !host.events.isEmpty }
+        XCTAssertEqual(host.events, ["interrupt"])
     }
 
     // MARK: The iSH hook

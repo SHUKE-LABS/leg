@@ -31,6 +31,9 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     private let opener: (URL) async -> Bool
     private var callbacks: [String: AsyncStream<ShortcutCallback>.Continuation] = [:]
     private var timeoutTasks: [String: Task<Void, Never>] = [:]
+    /// Called with the operation id right before an approved run opens the
+    /// Shortcuts app.
+    var onRunStarted: ((_ operationID: String) -> Void)?
 
     init(registry: ShortcutRegistrationStore,
          confirmation: @escaping (String, String) async -> Bool = { name, summary in
@@ -94,7 +97,7 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         let validation = try validate(input.input, for: registration.inputKind)
         if Task.isCancelled { throw BridgeFailure.cancelled }
         return try await invoke(registration: registration, input: validation,
-                                deadline: context.deadline)
+                                context: context)
     }
 
     private func registration(for input: ShortcutsInvokeInput) throws -> ShortcutRegistration {
@@ -257,7 +260,7 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
 
     private func invoke(registration: ShortcutRegistration,
                         input: ValidatedInput,
-                        deadline: Date) async throws -> BridgeJSON {
+                        context: BridgeOperationContext) async throws -> BridgeJSON {
         if Task.isCancelled { throw BridgeFailure.cancelled }
         let callbackState = UUID().uuidString
         let url: URL?
@@ -276,8 +279,9 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                 "invalid_shortcut_url",
                 "the registered Shortcut URL could not be built")
         }
+        onRunStarted?(context.operationID)
         let callbackStream = registerCallback(callbackState: callbackState,
-                                              timeout: max(0, deadline.timeIntervalSinceNow))
+                                              timeout: max(0, context.deadline.timeIntervalSinceNow))
         guard await opener(url) else {
             finishCallback(callbackState, result: .error("shortcuts_unavailable"))
             throw BridgeFailure.unavailable(
@@ -373,6 +377,101 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         guard let continuation = callbacks.removeValue(forKey: callbackState) else { return }
         continuation.yield(result)
         continuation.finish()
+    }
+}
+
+/// Keeps the guest session up in the background while an approved Shortcut run
+/// waits for its answer.
+///
+/// Opening the Shortcuts app puts LegHost in the background, where the host
+/// interrupts the session. A pending run holds that interruption back under a
+/// background task of iOS. The hold ends with the last pending run, or when
+/// iOS expires the task.
+@MainActor
+final class ShortcutBackgroundHold {
+    typealias BeginTask = @MainActor (_ expired: @escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier
+
+    private let beginTask: BeginTask
+    private let endTask: @MainActor (UIBackgroundTaskIdentifier) -> Void
+    private let interrupt: @MainActor () async -> Void
+    /// The runs whose answer the guest does not have yet.
+    private var pendingRuns: Set<String> = []
+    private var task = UIBackgroundTaskIdentifier.invalid
+    private var inBackground = false
+
+    init(beginTask: @escaping BeginTask = { expired in
+             UIApplication.shared.beginBackgroundTask(withName: "LegHost.shortcut-run") {
+                 Task { @MainActor in expired() }
+             }
+         },
+         endTask: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void = { task in
+             UIApplication.shared.endBackgroundTask(task)
+         },
+         interrupt: @escaping @MainActor () async -> Void) {
+        self.beginTask = beginTask
+        self.endTask = endTask
+        self.interrupt = interrupt
+    }
+
+    /// An approved run is about to open the Shortcuts app.
+    func runStarted(_ operationID: String) {
+        pendingRuns.insert(operationID)
+        guard task == .invalid else { return }
+        task = beginTask { [weak self] in self?.taskExpired() }
+    }
+
+    /// The guest has the answer of a run, or can no longer take it. An
+    /// operation that is not a pending run is ignored.
+    func runSettled(_ operationID: String) {
+        guard pendingRuns.remove(operationID) != nil, pendingRuns.isEmpty else { return }
+        if inBackground {
+            interruptSession()
+        } else {
+            releaseTask()
+        }
+    }
+
+    /// The app went to the background.
+    func enteredBackground() {
+        inBackground = true
+        // Without a task iOS may suspend the app at any moment, so the
+        // session stops here as it does without a run.
+        if pendingRuns.isEmpty || task == .invalid { interruptSession() }
+    }
+
+    /// The app came forward, or a URL is bringing it forward.
+    func cameForward() {
+        inBackground = false
+    }
+
+    private func taskExpired() {
+        guard task != .invalid else { return }
+        if inBackground {
+            interruptSession()
+        } else {
+            releaseTask()
+        }
+    }
+
+    /// Interrupts the session and ends the task once that is done.
+    ///
+    /// The runs and the task leave the state first: the interruption settles
+    /// the runs that are left, and must not start over.
+    private func interruptSession() {
+        pendingRuns.removeAll()
+        let held = task
+        task = .invalid
+        Task {
+            await interrupt()
+            if held != .invalid { endTask(held) }
+        }
+    }
+
+    private func releaseTask() {
+        guard task != .invalid else { return }
+        let held = task
+        task = .invalid
+        endTask(held)
     }
 }
 
