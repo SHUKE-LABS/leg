@@ -81,6 +81,9 @@ final class LegHostUITests: XCTestCase {
         Data(resizeExitScript.utf8).base64EncodedString()
 
     private var app: XCUIApplication!
+    /// Set by a test that breaks the guest root: the root outlives the test,
+    /// and the next test may reuse it.
+    private var importsNewRootAfterwards = false
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -95,6 +98,13 @@ final class LegHostUITests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        if importsNewRootAfterwards {
+            app.terminate()
+            app.launchArguments = ["-leghost-reset"] + Self.launchArguments
+            app.launch()
+            XCTAssertTrue(app.staticTexts["guest-root-state"].waitForExistence(timeout: startTimeout),
+                          "the host did not import a new root")
+        }
         app = nil
     }
 
@@ -270,6 +280,32 @@ final class LegHostUITests: XCTestCase {
         GuestKeyboard.focus(app)
         app.typeText("test \"$(pwd)\" = /root && echo HOME''_OK\n")
         XCTAssertTrue(waitForTerminalText("HOME_OK", timeout: 60), "the session did not start in /root")
+    }
+
+    /// A guest without a usable `/root` still gets its session, in `/`.
+    func testTheSessionStartsInSlashWithoutAHomeDirectory() {
+        importsNewRootAfterwards = true
+        let shell = Self.launchArguments + ["-leghost-program", "/bin/sh"]
+        app.terminate()
+        app.launchArguments = ["-leghost-reset"] + shell
+        app.launch()
+        XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
+                      "the terminal is missing")
+        GuestKeyboard.focus(app)
+        // The host makes a missing /root again when it installs its Skill,
+        // so a file takes the place of the directory.
+        app.typeText("cd / && mv /root /home/old && : > /root && echo HOME''_GONE\n")
+        XCTAssertTrue(waitForTerminalText("HOME_GONE", timeout: 60), "the shell did not replace /root")
+
+        app.terminate()
+        app.launchArguments = shell
+        app.launch()
+        XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
+                      "the session did not start without /root")
+        XCTAssertEqual(app.staticTexts["guest-root-state"].label, "reused verified root")
+        GuestKeyboard.focus(app)
+        app.typeText("test -f /root && test \"$(pwd)\" = / && echo SLASH''_OK\n")
+        XCTAssertTrue(waitForTerminalText("SLASH_OK", timeout: 60), "the session did not start in /")
     }
 
     /// The bridge of the ios-mobile bundle runs in the imported guest.
