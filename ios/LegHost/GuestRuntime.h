@@ -38,7 +38,7 @@ int guest_runtime_boot(const char *root_data_dir);
 int guest_runtime_adopt_host_tree(const char *path);
 
 /*
- * Runs `program` on a pseudo terminal.
+ * Runs `program` on a pseudo terminal, in `/root`.
  *
  * `arguments` holds the program name followed by its arguments as one buffer
  * of NUL separated strings, and `argument_count` counts those strings.
@@ -70,7 +70,8 @@ void guest_runtime_clear_output(void);
 /* Writes guest input into the terminal. Returns the number of bytes taken. */
 int guest_runtime_write_input(const void *data, size_t length);
 
-/* Reports the new terminal size to the guest. */
+/* Reports the new terminal size to the guest. Without a session it returns
+ * -ENOTTY and keeps the size for the next session. */
 int guest_runtime_resize(int columns, int rows);
 
 /* Ends the session and releases the terminal. */
@@ -116,6 +117,10 @@ int guest_runtime_stop_session(void);
 int guest_runtime_running_tasks(void);
 
 #if DEBUG
+/* Makes the sessions of this process look for a start directory that is not
+ * there. */
+void guest_runtime_lose_start_directory(void);
+
 /*
  * The check of the cleanup of a session that failed and the walk of the
  * files of the tasks.
@@ -208,6 +213,11 @@ int guest_runtime_check_vector_instruction(const uint8_t *code, size_t length,
  * up. */
 int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_t size,
                                   int *cwd_result);
+
+/* Opens the fakefs root whose `data` directory is root_data_dir the way the
+ * boot does, reads the mode the guest sees for `/`, and closes the root.
+ * Returns 0, or a negative guest errno. */
+int guest_runtime_check_root_mode(const char *root_data_dir, uint32_t *mode);
 
 /* The check of a guest that waits for data while the signal of the host is
  * blocked.

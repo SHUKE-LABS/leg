@@ -334,6 +334,21 @@ the queue returns 0, not `ETIMEDOUT`. The condition of the wait is made with
 `cond_init`, as `util/sync.h` asks; without it a timed wait ends at once when
 the kernel is built on Linux.
 
+## `tools/fakefs.c`, `fs/fake-db.c`: the type of the root entry
+
+An archive without an entry for `/` gets one from the importer. Upstream writes
+it with mode `0755` and no type, so `stat("/")` did not say directory and
+busybox `mkdir -p` failed for every absolute path. LegHost leaves `/` out of
+the archive it imports, so every root had such an entry.
+
+- `tools/fakefs.c`: the importer writes the entry with mode `040755`.
+- `fs/fake-db.c`: `fake_db_init` adds the directory type to a root entry that
+  has no type, because LegHost keeps an imported root across app updates. It
+  does not write an entry that has a type.
+
+`guest_provision_test.c` checks the import, and `GuestRuntimeKernelTests` the
+repair.
+
 ## `kernel/time.c`: a sleep of the guest ends with a signal
 
 `sys_nanosleep` called the `nanosleep` of the host. The wait of the host does

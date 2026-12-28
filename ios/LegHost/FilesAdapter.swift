@@ -324,22 +324,7 @@ final class FilesAdapter: BridgeCapabilityAdapter {
         stagedOperations += 1
         let transfer = try BridgeTransfer(staging: context.paths.staging, limit: limit)
         defer { transfer.discard() }
-        var buffer = [UInt8](repeating: 0, count: BridgeTransfer.chunkBytes)
-        var first = true
-        while true {
-            try flag.check()
-            let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
-            if first {
-                sourceReads += 1
-                first = false
-            }
-            if count < 0 {
-                if errno == EINTR { continue }
-                throw BridgeFailure.posix(errno, "the source could not be read")
-            }
-            if count == 0 { break }
-            try transfer.append(buffer[0..<count])
-        }
+        try transfer.appendAll(from: descriptor, flag: flag) { [self] in sourceReads += 1 }
         let staged = try transfer.finish()
         try flag.check()
         try commit(staged)
@@ -369,20 +354,27 @@ final class BridgeTransfer {
 
     let directory: URL
     let limit: Int64
+    /// The name of the payload in the staging directory.
+    private let payloadFileName: String
     private var descriptor: Int32
     private var context = sha256_ctx()
     private(set) var size: Int64 = 0
 
     /// Creates the staging directory and an empty payload in it.
-    init(staging: URL, limit: Int64 = BridgeLimits.maxTransferBytes) throws {
+    ///
+    /// The payload carries the name of the file it holds, so a staged file
+    /// keeps the name and the type of the file it came from.
+    init(staging: URL, limit: Int64 = BridgeLimits.maxTransferBytes,
+         payloadName: String = BridgeTransfer.payloadName) throws {
         directory = staging
         self.limit = limit
+        self.payloadFileName = payloadName
         do {
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         } catch {
             throw BridgeFailure.from(error)
         }
-        descriptor = open(staging.appendingPathComponent(Self.payloadName).path,
+        descriptor = open(staging.appendingPathComponent(payloadName).path,
                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {
             let code = errno
@@ -396,7 +388,7 @@ final class BridgeTransfer {
         if descriptor >= 0 { close(descriptor) }
     }
 
-    var payload: URL { directory.appendingPathComponent(Self.payloadName) }
+    var payload: URL { directory.appendingPathComponent(payloadFileName) }
 
     /// Adds one chunk; a chunk that would pass the bound is refused before
     /// any of it is written.
@@ -412,6 +404,30 @@ final class BridgeTransfer {
             try BridgeFileSystem.writeAll(descriptor, base, raw.count)
         }
         size += Int64(chunk.count)
+    }
+
+    /// Reads `descriptor` to its end and adds every byte to the transfer.
+    ///
+    /// The read stops at the cancel flag. `onFirstRead` runs after the first
+    /// read, so a caller can count the sources it opened.
+    func appendAll(from descriptor: Int32, flag: BridgeCancelFlag,
+                   onFirstRead: (() -> Void)? = nil) throws {
+        var buffer = [UInt8](repeating: 0, count: BridgeTransfer.chunkBytes)
+        var first = true
+        while true {
+            try flag.check()
+            let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+            if first {
+                first = false
+                onFirstRead?()
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw BridgeFailure.posix(errno, "the source could not be read")
+            }
+            if count == 0 { break }
+            try append(buffer[0..<count])
+        }
     }
 
     /// Flushes the payload, then reads it back and checks its size and digest.

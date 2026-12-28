@@ -19,7 +19,13 @@ pinned guest bundle and the pinned Alpine root. On launch it
    iSH importer,
 5. verifies the imported root and publishes it as the persistent active root,
 6. boots the vendored iSH runtime on that root, opens a pseudo terminal and
-   runs `/usr/local/bin/leg-tui` on it.
+   runs `/usr/local/bin/leg-tui` on it, in `/root`.
+
+`leg-tui` uses the directory it starts in as the workspace of a new session,
+so a new session gets `/root`. On the first run, Esc on the warning chooses
+another workspace; in the picker of the sessions, `W` changes it. A session
+that is opened again keeps its workspace. When `/root` cannot be opened, the
+host logs it and the guest program starts in `/`.
 
 The pinned Alpine root has no `bash`, and the guest program runs its
 commands with `bash -lc`, so the provisioner stages a shim at
@@ -56,9 +62,11 @@ iPhone 12 with the keyboard hidden. The guest keeps that minimum when the
 software keyboard covers the screen. A font that proved too large is not tried
 again until the terminal changes its size. The terminal has no scrolling of its
 own: it returns to the current screen of the guest after every output and every
-resize. A second launch verifies the guest bundle marker
-and the four fixed program paths and reuses the root instead of importing it
-again.
+resize. `leg-tui` draws its first screen before it handles `SIGWINCH`, so the
+host reports a changed size again: one second after the change and one second
+after the next output of the guest. A second launch verifies the guest bundle
+marker and the four fixed program paths and reuses the root instead of
+importing it again.
 
 The terminal input is not written to the device log: no `NSLog` or `os_log`
 call in `ios/LegHost` takes the text or the bytes of the input, in any build
@@ -382,7 +390,7 @@ part of the guest.
 
 The running iOS host implements the `shortcuts.invoke` capability. Open
 **Shortcuts settings**, enter the exact case-sensitive name of an existing
-Shortcut, and choose whether it accepts text or a JSON object. The
+Shortcut, and choose whether it accepts text, a JSON object, or a file. The
 host stores only this registration metadata. It never discovers, creates,
 edits, enables, schedules, or silently runs personal automations.
 
@@ -395,10 +403,15 @@ reason `shortcut_not_registered` plus the registration instructions.
 Every invocation shows a host confirmation containing the exact name and an
 input summary. The host then opens Apple's public
 `shortcuts://x-callback-url/run-shortcut` endpoint. Text and JSON inputs use
-`input=text` and `text`. File input is out of scope for this slice because
-Apple's public URL scheme has no documented file parameter; the follow-up is
-tracked in
-[#312](https://github.com/SHUKE-LABS/leg/issues/312). Text and JSON inputs and
+`input=text` and `text`. A file input uses `input=clipboard`: the guest names
+the file by the `copy_id` and the `relative_path` of a managed copy, the host
+copies it into its own staging area, and the host puts one local-only item on
+the clipboard for the Shortcuts app to read. The item carries the content of
+the file under the type of the file and the name of the file; it holds no path
+of the host. The confirmation names the file and says that the clipboard is
+overwritten. The item expires at the deadline of the request, and the host
+removes it when the run ends, unless another app has written to the clipboard
+since. Text and JSON inputs and
 callback results are capped at 32 KiB;
 callback waits are capped at 30 seconds.
 Callback URLs carry a host-generated one-time state value rather than the
@@ -407,7 +420,11 @@ The host returns structured `ok`, `denied`, `cancelled`, `unavailable`, or
 `error` statuses. Missing output,
 unknown Shortcut, and an unavailable Shortcuts app map to
 `error/missing_result`, `unavailable/shortcut_not_found`, and
-`unavailable/shortcuts_unavailable` respectively.
+`unavailable/shortcuts_unavailable` respectively. A file that is not a managed
+copy is `denied/invalid_selection`, a file over the 256 MiB transfer limit is
+`error/size_limit`, a copy that fails is `error/io_failure` or
+`error/insufficient_space`, and a clipboard that does not take the item is
+`error/pasteboard_failed`.
 
 An approved run opens the Shortcuts app, which puts LegHost in the background.
 The host holds the session there with a background task until the last pending
@@ -420,8 +437,9 @@ once.
 The adapter uses no private Shortcuts database entitlement and grants no
 automatic permission. The host confirmation is mandatory for every run, and
 individual Shortcut actions may display Apple's own permission prompts. The
-guest/model sees the registered name and bounded text/JSON input shape it
-requested, the approval review, and the structured Shortcut result or error.
+guest/model sees the registered name and the bounded text/JSON input shape it
+requested, or the `copy_id` and `relative_path` of the managed copy it named
+for a file, the approval review, and the structured Shortcut result or error.
 It never receives Shortcut source or an unregistered automation list.
 
 The pinned SHA-256 is the `SHA256SUMS` entry the `v0.54.0` release publishes
@@ -783,6 +801,7 @@ memory and it never becomes a place where a credential is stored.
 | `-leghost-no-provider` | The run has no provider configuration at all. |
 | `-leghost-provider-reset` | A DEBUG UI test clears the provider item once before its first launch; the retry after a successful setup keeps the newly saved item. |
 | `-leghost-runtime-failure` | The guest runtime is asked for a program that is not there. |
+| `-leghost-start-directory-missing` | The start directory of the session is not there, so the session starts in `/`. |
 | `-leghost-fixture-reset` | The run starts from a known state: the catalog of the guest, the exchange trail and the durable ledger of the requests are cleared. The control belongs to the launch, so a retry after an interruption keeps the state of the run that was stopped. |
 | `-leghost-interrupt-after-request` | The run stops the session as soon as the fixture accepts the request of the turn. The path is the one of the background, so the session is stopped at the boundary the host controls and the trail of the stopped turn is written out, without the app having to go to the background. |
 | `-leghost-runtime-missing` | The run reports the pinned runtime files as missing. |
@@ -828,11 +847,12 @@ seconds, so the turn is still running when the host stops the session.
 
 ### The turn
 
-The guest program asks for a workspace, shows the first-run warning and then
-offers the composer. The simulator test
+With an empty catalog the guest program opens a draft in `/root`, shows the
+first-run warning and then offers the composer. The simulator test
 
-1. types `/tmp` and presses Enter to select the workspace,
-2. presses Enter to acknowledge the first-run warning, when it is shown,
+1. presses Esc on the warning, types `/tmp` and presses Enter to select
+   another workspace,
+2. presses Enter to acknowledge the first-run warning,
 3. types `IOS_FIXTURE_TURN`,
 4. presses the send control (`send`, Enter) the host offers above the
    terminal.
@@ -845,8 +865,8 @@ spells the paths out instead.
 
 A fixture run starts from a known state only when it is told to. The
 `-leghost-fixture-reset` control removes the state the guest program keeps
-between runs: the catalog of the guest program, so the run asks for a
-workspace again and shows the first-run warning again, the exchange trail of
+between runs: the catalog of the guest program, so the run starts with a new
+draft in `/root` and shows the first-run warning again, the exchange trail of
 the last run, and the durable ledger of the requests, so the count of the
 requests of the run is the count of that run. Without the control the run
 keeps all of them: the guest program finds the workspace it was given, the
