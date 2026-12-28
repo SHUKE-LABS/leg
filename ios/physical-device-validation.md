@@ -85,6 +85,31 @@ person does only the steps in this table:
 A step for a person has no timer and readable text, and its result is checked
 before the next one shows. Dry-run a new step on the Simulator first.
 
+The passcode at **Enable UI Automation** needs a retry loop around it, and the
+loop has to run *before* the person is asked. An attempt of the test runner
+gives up after 60 s, and the screen of the passcode stays up about 5 min 20 s,
+so a passcode that is typed while no attempt runs may be lost with the screen.
+The loop of the run of 2026-12-28 was:
+
+```bash
+# the same short test, over and over, until it gets past the passcode
+while [ "$(date +%s)" -lt "$end" ]; do
+    xcodebuild test-without-building -collect-test-diagnostics never \
+        -xctestrun "$XCTESTRUN" -destination "platform=iOS,id=<device-udid>" \
+        -only-testing:LegHostUITests/<the-short-test> > build/probe.log 2>&1
+    grep -aqE "^Test Case.*passed" build/probe.log && break
+done
+```
+
+The attempt that prints `Timed out while enabling automation mode.` is the one
+that says the screen is up and waiting for the person. The loop joins the open
+screen; the next attempt is the one that gets in.
+
+Ask the person only after an attempt of the current build has failed with that
+message. A rebuilt runner does not always ask again: the runner of 22:31 on
+2026-12-28 got in without a new entry, because the trust of the earlier one
+was still good.
+
 ## The checklist
 
 Every item was run on the device of the table above on the day of the table.
@@ -303,3 +328,21 @@ device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28).
 | Unsupported model | **fail** ([#409](https://github.com/SHUKE-LABS/leg/issues/409)) | the turn stays on `Running`, with no refusal, and the draft loses the image |
 | Cleanup | pass | both attachment directories are empty 8 s after the app went to the background, after a relaunch, and after a relaunch that followed a killed host |
 | The device log | pass for LegHost | as in [The capability bridge on the device](#the-capability-bridge-on-the-device) |
+
+## The file handoff to a Shortcut on the device
+
+The run for [#312](https://github.com/SHUKE-LABS/leg/issues/312), on the
+device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28). The
+tests of these rows are local and not in the repository. The guest sends the
+requests through the pinned `leg-bridge`; XCUITest answers the system prompts
+and the pickers.
+
+| Item | Result | Evidence |
+| --- | --- | --- |
+| The registration takes the File kind | pass | the form shows `Accepted input, File` and the explanation "A file of the guest workspace, handed over through the clipboard."; the saved row shows "File" |
+| The import of the file | pass | `import=ok`: the copy of the picked file is in the workspace of the guest with its SHA-256 and its size |
+| The item on the pasteboard | pass | the local build wrote a log of the item: the Shortcuts app asked for it, the provider answered the 10044 bytes of the file in the same second, and the item was cleared at the end of the run |
+| The paste prompt | pass | iOS asked for nothing: no "Allow Paste" and no "Allow Once" appeared while the Shortcuts app was in front |
+| The file reaches the Shortcut | not run | the first round trip ended with `error`/`missing_result`, because the action of the Shortcut of the phone had both of its parameters unset ("Get [Detail] from [File]" with no detail and no input); the action was set to the name and to the Shortcut Input, and the run again waits for the phone to be unlocked |
+| The cancellation of the run | not run | the phone locked before the run; the run waits for a time that the owner of the phone chooses |
+| The timeout of the run | not run | as the cancellation |
