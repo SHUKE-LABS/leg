@@ -728,9 +728,11 @@ async def run(
                 await capability_page.locator("#attachment-input").set_input_files(
                     {"name": "known-local.png", "mimeType": "image/png", "buffer": ONE_PIXEL_PNG}
                 )
+                # The send shortcut does nothing while the image upload is in progress.
+                await capability_page.locator("#attachment-list .attachment-item").wait_for(state="visible")
                 await capability_page.locator("#prompt").fill("TRIAL-IMAGE-KNOWN-LOCAL")
                 provider_before_local_rejection = common.fixture_status(provider_authority)
-                await capability_page.get_by_role("button", name="Send").click()
+                await common.send_with_keyboard(capability_page)
                 local_failure = await asyncio.to_thread(
                     common.wait_completed_submission,
                     capability_authority,
@@ -802,7 +804,10 @@ async def run(
                 await page.get_by_role("button", name="Retry same send").wait_for(state="visible")
                 await page.reload(wait_until="load")
                 await wait_theme(page, "fixture")
-                await page.get_by_role("button", name="Retry same send").wait_for(state="visible")
+                # The button shows before the history loads, and the history then moves it.
+                await page.locator("#send-error").get_by_text(
+                    "The host has not accepted this send", exact=False
+                ).wait_for()
                 await page.get_by_role("button", name="Retry same send").click()
                 recovered_image = await asyncio.to_thread(
                     common.wait_completed_submission, authority, token, session_image, 5
@@ -1000,7 +1005,8 @@ async def run(
                 assert await page.locator("#stop-turn").is_enabled()
                 assert await page.get_by_role("button", name="Send").is_disabled()
                 assert await page.get_by_text("The first live text is visible", exact=False).count() == 1
-                assert len([item for item in requests if item[1].endswith("/submit")]) == before_active_actions["submit"]
+                # The explicit replay above is the only additional submit.
+                assert len([item for item in requests if item[1].endswith("/submit")]) == before_active_actions["submit"] + 1
                 assert len([item for item in requests if item[1].endswith("/stop")]) == before_active_actions["stop"]
                 assert await page.locator("#stop-turn").is_enabled()
                 before_stop = len([item for item in requests if item[1].endswith("/stop")])
