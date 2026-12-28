@@ -46,9 +46,11 @@ iPhone 12 with the keyboard hidden. The guest keeps that minimum when the
 software keyboard covers the screen. A font that proved too large is not tried
 again until the terminal changes its size. The terminal has no scrolling of its
 own: it returns to the current screen of the guest after every output and every
-resize. A second launch verifies the guest bundle marker
-and the four fixed program paths and reuses the root instead of importing it
-again.
+resize. `leg-tui` draws its first screen before it handles `SIGWINCH`, so the
+host reports a changed size again: one second after the change and one second
+after the next output of the guest. A second launch verifies the guest bundle
+marker and the four fixed program paths and reuses the root instead of
+importing it again.
 
 The terminal input is not written to the device log: no `NSLog` or `os_log`
 call in `ios/LegHost` takes the text or the bytes of the input, in any build

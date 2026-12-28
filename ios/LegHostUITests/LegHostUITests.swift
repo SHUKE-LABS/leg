@@ -288,9 +288,14 @@ final class LegHostUITests: XCTestCase {
     /// The terminal of the host can report its size before the session starts.
     /// The session has that size without another resize, so the test leaves the
     /// keyboard closed.
+    ///
+    /// The script handles SIGWINCH only after its first output, the way
+    /// `leg-tui` does. It misses the signal of the size it started with, so
+    /// the host has to report the size once more.
     func testTheSessionStartsWithTheSizeOfTheTerminal() {
         // The wait lets a report that comes after the start arrive as well.
-        let script = "sleep 5; set -- $(stty size); echo GRID_$2x$1; exec cat"
+        let script = "sleep 5; set -- $(stty size); echo GRID_$2x$1; "
+            + "trap 'echo SIZE_AGAIN' WINCH; while :; do sleep 1; done"
         app.terminate()
         app.launchArguments = Self.launchArguments + [
             "-leghost-reset", "-leghost-program", "/bin/sh",
@@ -303,6 +308,8 @@ final class LegHostUITests: XCTestCase {
         let size = app.staticTexts["guest-terminal-size"].label
         XCTAssertTrue(waitForTerminalText("GRID_\(size)", timeout: 10),
                       "the guest does not have the size of the terminal, \(size)")
+        XCTAssertTrue(waitForTerminalText("SIZE_AGAIN", timeout: 30),
+                      "the host did not report the size again after the first output")
     }
 
     /// The bridge of the ios-mobile bundle runs in the imported guest.
