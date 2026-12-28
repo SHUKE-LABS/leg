@@ -291,7 +291,9 @@ package is removed only after the journal records the new one. On the next
 start, recovery keeps a package that was swapped in, promotes a complete
 staged package over an empty target or a valid managed one, and otherwise
 drops what was staged. Recovery removes only the installer's own directory
-entries; it never deletes the target or anything in the user's workspace.
+entries; it never deletes the target or anything in the user's workspace. The
+empty `.leg-skill-install/` is removed as well: the guest cannot see it, and
+`rm -r ~/.agents` would fail on it.
 
 ## Non-goals
 
