@@ -748,11 +748,14 @@ jobs:
               testImagesFromEverySourceReachTheGuestAsOpaqueNotices
               testARejectedImageStagesNothing
               testAnInsertedImageReachesTheProviderAsOneOrderedTurn
+              testTheImageOfAModelThatTakesNoImageIsRefusedAndTheDraftIsKept
           # The narrowest screen the terminal has to be readable on: 390x844.
           - shard: ui-turn
             class: LegHostFixtureUITests
             device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-12
-            tests: testTheSuccessScenarioCompletesOneTurn
+            tests: >-
+              testTheSuccessScenarioCompletesOneTurn
+              testTheStoppedGuestCannotWriteAfterManyRetries
     name: ios-bridge-lifecycle (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@v5

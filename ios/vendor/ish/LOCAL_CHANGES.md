@@ -372,3 +372,26 @@ The runtime installs the handler when it boots. A host that drives the kernel
 without booting it, such as the check of the sleep of the guest in the
 LegHost app, installs the handler itself, so the function is not static any
 more and is declared in `kernel/init.h`.
+
+## `kernel/task.c`: a guest thread takes the signal that ends its wait
+
+The kernel interrupts the thread of a task with `SIGUSR1` of the host when a
+signal of the guest arrives for it, so that a task that waits in a system
+call of the host wakes up. A signal that is blocked stays pending, and a
+thread of the host that blocks `SIGUSR1` passes that mask to the threads it
+starts: every thread of the guest inherits the mask of the thread that
+started the guest, and a guest thread that waits for data waits for ever,
+because the signal that ends the wait never arrives.
+
+The iOS host starts the guest on a worker of libdispatch, and those workers
+block `SIGUSR1`. A turn of the guest that failed at its start therefore never
+ended: the reader of the supervisor kept the pipes of the output, and the
+program of the guest stayed on `Running` for ever.
+
+- `kernel/task.c`: `task_thread` unblocks `SIGUSR1` for itself before it runs
+  the task, so the mask of the thread that started the guest does not matter.
+- `kernel/task.c`: the comment above `tasks_end_data_waits` says what is
+  true now. The read of the host is interrupted by a signal, and the walk
+  stays for the wait that a signal does not reach: a task that is between the
+  last check of a pending signal and the start of its read waits for data
+  that never comes.
