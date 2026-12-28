@@ -804,7 +804,10 @@ async def run(
                 await page.get_by_role("button", name="Retry same send").wait_for(state="visible")
                 await page.reload(wait_until="load")
                 await wait_theme(page, "fixture")
-                await page.get_by_role("button", name="Retry same send").wait_for(state="visible")
+                # The button shows before the history loads, and the history then moves it.
+                await page.locator("#send-error").get_by_text(
+                    "The host has not accepted this send", exact=False
+                ).wait_for()
                 await page.get_by_role("button", name="Retry same send").click()
                 recovered_image = await asyncio.to_thread(
                     common.wait_completed_submission, authority, token, session_image, 5
