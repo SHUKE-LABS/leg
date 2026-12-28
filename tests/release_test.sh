@@ -1978,6 +1978,63 @@ test_web_trial_notices_cover_companion_graph() (
         fail "TUI reference notice includes terminal dependencies"
 )
 
+# The refusals of the iOS archive script come before it needs any Apple tool.
+test_ios_archive_refuses_incomplete_inputs() (
+    set -euo pipefail
+    local dir script output status
+    dir="$(mktemp -d)"
+    trap 'rm -rf "${dir}"' EXIT
+    unset LEGHOST_TEAM_ID LEGHOST_PROFILE LEGHOST_KEYCHAIN LEGHOST_ASC_KEY_ID LEGHOST_ASC_ISSUER_ID
+
+    refuses() {
+        local expected="$1"
+        shift
+        status=0
+        output="$(bash "${script}" --output "${dir}/out" "$@" 2>&1)" || status="$?"
+        assert_eq 2 "${status}" "archive-release.sh $* is refused"
+        [[ "${output}" == *"${expected}"* ]] || fail "archive-release.sh $* says '${expected}': ${output}"
+        [[ ! -e "${dir}/out" ]] || fail "a refused archive writes nothing"
+    }
+
+    script="${ROOT}/ios/scripts/archive-release.sh"
+    refuses "unknown option --nope" --nope
+    refuses "ten character team ID" --profile p
+    refuses "App Store profile" --team ABCDE12345
+    refuses "--upload needs a signed archive" --unsigned --upload
+    refuses "LEGHOST_ASC_KEY_ID" --team ABCDE12345 --profile p --upload
+
+    git init -q "${dir}/repo"
+    mkdir -p "${dir}/repo/ios/scripts"
+    cp "${script}" "${dir}/repo/ios/scripts/"
+    git -C "${dir}/repo" add .
+    git -C "${dir}/repo" -c user.name=t -c user.email=t@example.invalid commit -qm one
+    git -C "${dir}/repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m two
+    git clone -q --depth 1 "file://${dir}/repo" "${dir}/shallow"
+    script="${dir}/shallow/ios/scripts/archive-release.sh"
+    refuses "the checkout is shallow" --unsigned
+    touch "${dir}/repo/stray"
+    script="${dir}/repo/ios/scripts/archive-release.sh"
+    refuses "the checkout has changes" --unsigned
+)
+
+test_ish_mobile_notices_use_the_given_source() (
+    set -euo pipefail
+    local dir target
+    dir="$(mktemp -d)"
+    trap 'rm -rf "${dir}"' EXIT
+    target=i686-unknown-linux-musl
+    git -C "${ROOT}" archive HEAD | tar -x -C "${dir}"
+    bash "${ROOT}/scripts/release.sh" ish-mobile-notices "${target}" "${dir}" >"${dir}/first.txt"
+    bash "${ROOT}/scripts/release.sh" ish-mobile-notices "${target}" "${dir}" >"${dir}/second.txt"
+    cmp -s "${dir}/first.txt" "${dir}/second.txt" || fail "iOS guest notice generation is reproducible"
+    grep -q '^THIRD-PARTY NOTICES FOR leg iOS guest bundle$' "${dir}/first.txt" || \
+        fail "iOS guest notice identifies its bundle"
+    grep -q '^Crate: crossterm ' "${dir}/first.txt" || fail "iOS guest notice includes terminal dependencies"
+    rm -r "${dir}/companions/leg-tui"
+    ! bash "${ROOT}/scripts/release.sh" ish-mobile-notices "${target}" "${dir}" >/dev/null 2>&1 || \
+        fail "iOS guest notice reads the given source"
+)
+
 tests=(
     test_ish_bundle_is_reproducible_and_verified
     test_ish_bundle_rejects_wrong_binaries
@@ -2026,6 +2083,8 @@ tests=(
     test_third_party_notices_fixture_rendering
     test_third_party_notices_cover_release_graph
     test_web_trial_notices_cover_companion_graph
+    test_ish_mobile_notices_use_the_given_source
+    test_ios_archive_refuses_incomplete_inputs
 )
 
 for test_name in "${tests[@]}"; do

@@ -96,7 +96,8 @@ user to register the exact name. Registration stores only the name and input
 kind, never Shortcut source or an arbitrary URL.
 
 The mobile `shortcuts` Skill is staged at
-`/root/.agents/skills/shortcuts/SKILL.md` during iOS guest provisioning. It
+`/root/.agents/skills/shortcuts/SKILL.md` during iOS guest provisioning, and a
+launch that finds it missing or changed writes it again. It
 calls only `shortcuts.invoke`, asks for missing names or input, follows the
 approval token flow, and reports the final status. The host opens Apple's
 public `shortcuts://x-callback-url/run-shortcut` endpoint with `x-success`,

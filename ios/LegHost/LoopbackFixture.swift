@@ -74,7 +74,7 @@ final class LoopbackFixture {
     /// Called after the fixture accepted or rejected a request.
     var onObservationChanged: (() -> Void)?
 
-    private let queue = DispatchQueue(label: "com.shukelabs.leg.ioshost.fixture")
+    private let queue = DispatchQueue(label: "com.shukelabs.leg.fixture")
     private let lock = NSLock()
     private var listener: NWListener?
     private var connections: [NWConnection] = []

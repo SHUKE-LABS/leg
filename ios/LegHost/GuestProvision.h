@@ -109,6 +109,9 @@ struct guest_provision_result {
     char active_root[GUEST_PATH_MAX];
     /* Digest of the guest bundle marker, for logging and for the tests. */
     char marker_sha256[SHA256_HEX_LEN + 1];
+    /* Why the Shortcut Skill of a reused root could not be brought back to the
+     * bundled one, or empty. The root is good; the next run tries again. */
+    char skill_error[512];
 };
 
 /*
@@ -118,6 +121,11 @@ struct guest_provision_result {
  * `<roots_dir>/root.active`, staging directories in `<roots_dir>/root.staging.*`
  * and the merged staging archive next to them. Both inputs are verified
  * against `pins` before anything is imported.
+ *
+ * An active root that matches the pins and holds the guest programs is reused.
+ * A Shortcut Skill that is missing or differs from the bundled one does not
+ * replace it: the bundled Skill is written into it. The caller has to adopt
+ * GUEST_SHORTCUT_SKILL_PATH before the guest can see a Skill written that way.
  *
  * Returns a `guest_provision_status`; on failure `error` holds a
  * human-readable reason and no active root is left behind.

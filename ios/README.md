@@ -28,6 +28,22 @@ commands with `bash -lc`, so the provisioner stages a shim at
 verified with the other staged files, and a root that was imported before
 the shim existed is imported again.
 
+Importing a root deletes the one before it, with the sessions, the packages
+and every other file in the guest. At launch the host decides by what differs:
+
+| Difference | Root |
+| --- | --- |
+| The pinned archives or the compatibility contract in the marker, `/etc/leg/guest-bundle.json` | replaced |
+| A guest program in `/usr/local/bin`, or the `bash` shim | replaced |
+| The marker is missing or unreadable | replaced |
+| The Shortcut Skill, `/root/.agents/skills/shortcuts/SKILL.md`, is missing, changed, or not the one in the app | kept; the Skill of the app is written into it |
+| Any other file | kept |
+
+A change the user makes to the Shortcut Skill is therefore not kept. When the
+Skill cannot be written, for example because `/root/.agents` is a file, the
+host logs why, starts the guest on the same root, and tries again at the next
+launch.
+
 The terminal is [hterm](https://github.com/ish-app/libapps) in a `WKWebView`:
 the guest output is written into it, the keyboard (software or hardware) is
 forwarded to the guest terminal, and the terminal size is reported to the
@@ -61,7 +77,7 @@ a boundary it controls instead.
 
 | What | Where | What clears it |
 | --- | --- | --- |
-| The guest root | `Library/Application Support/LegHost/roots/root.active` | `-leghost-reset`, or removing the app |
+| The guest root | `Library/Application Support/LegHost/roots/root.active` | **About → Reset guest**, `-leghost-reset` in a Debug build, or removing the app |
 | The workspace catalog of the guest | `<root>/data/root/.local/state/leg-ui` | `-leghost-fixture-reset` |
 | The exchange trail of the guest | `<root>/data/tmp/leg-ios-fixture/exchange.jsonl` | `-leghost-fixture-reset` |
 | The durable request ledger | `Library/Application Support/LegHost/test-artifacts/request-ledger.jsonl` | `-leghost-fixture-reset` |
@@ -424,12 +440,11 @@ closed on an archive that does not match it.
 
 ## Prerequisites
 
-- macOS with Xcode 26.1 (iOS 26.1 SDK and simulator runtime). The build host
-  used for this slice is `mbp15` (Intel, macOS 15.7.2).
+- macOS with Xcode. CI builds with Xcode 27.3 and the iOS 27.3 simulator.
 - `xcode-select` may point at the Command Line Tools; every build command sets
   `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
-- A physical iOS device and a signing team for a device build. The device
-  validation runs on an iPhone 12 (iOS 18.6.2); its checklist is in
+- A physical iOS device and a signing team for a device build. The device runs
+  on an iPhone 12 are recorded in
   [`physical-device-validation.md`](physical-device-validation.md).
 - An ELF linker for the i386 vDSO that the vendored runtime embeds: `ld.lld`
   (Homebrew `lld`) or the `rust-lld` that ships with a rustup toolchain. Xcode
@@ -443,8 +458,8 @@ closed on an archive that does not match it.
 | --- | --- |
 | Deployment target | iOS 16.0 (`IPHONEOS_DEPLOYMENT_TARGET`) |
 | Device family | iPhone and iPad (`TARGETED_DEVICE_FAMILY = 1,2`) |
-| Bundled identifier | `com.shukelabs.leg.ioshost` |
-| Signing | Automatic development signing (`CODE_SIGN_STYLE = Automatic`) |
+| Bundled identifier | `com.shukelabs.leg` |
+| Signing | Automatic development signing (`CODE_SIGN_STYLE = Automatic`); a release is signed by [`scripts/archive-release.sh`](RELEASE.md) |
 | Architectures | `x86_64` and `arm64` simulator slices, `arm64` device slice (the device slice is built and validated on an iPhone 12, iOS 18.6.2, see [`physical-device-validation.md`](physical-device-validation.md)) |
 
 ## Build
@@ -491,7 +506,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 xcrun simctl boot "iPhone 17 Pro"
 xcrun simctl install "iPhone 17 Pro" \
     build/dd/Build/Products/Release-iphonesimulator/LegHost.app
-xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg.ioshost
+xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg
 ```
 
 The first launch verifies the pinned inputs, imports the guest root and
@@ -503,32 +518,34 @@ The provisioned root lives in the app container, under
 from the simulator and install it again:
 
 ```
-xcrun simctl uninstall "iPhone 17 Pro" com.shukelabs.leg.ioshost
+xcrun simctl uninstall "iPhone 17 Pro" com.shukelabs.leg
 ```
 
-That removes the active root, so the next launch imports it again. The same
-can be done without removing the app: the `-leghost-reset` launch argument
-makes the host remove the provisioned root before it imports it again.
+That removes the active root, so the next launch imports it again. **About →
+Reset guest** does the same at the next launch without removing the app.
+
+A Release build reads no launch argument. In a Debug build `-leghost-reset`
+removes the provisioned root before the host imports it again:
 
 ```
-xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg.ioshost -leghost-reset
+xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg -leghost-reset
 ```
 
 The host runs `/usr/local/bin/leg-tui` in the guest. The simulator tests need
-a guest program they can make spawn a helper process, so they launch the host
-with another program:
+a guest program they can make spawn a helper process, so they launch a Debug
+build with another program:
 
 ```
-xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg.ioshost \
+xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg \
     -leghost-program /bin/sh
 ```
 
-A debug build also takes arguments for that program, one per repeated
+A Debug build also takes arguments for that program, one per repeated
 `-leghost-program-arg`, in order. The simulator tests run the bridge of the
 bundle with them:
 
 ```
-xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg.ioshost \
+xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg \
     -leghost-program /usr/local/bin/leg-bridge -leghost-program-arg --help
 ```
 
@@ -568,16 +585,16 @@ and the launch work from a plain ssh session.
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 xcrun devicectl device install app --device <device> \
     build/dd-device/Build/Products/Release-iphoneos/LegHost.app
-xcrun devicectl device process launch --device <device> com.shukelabs.leg.ioshost
-xcrun devicectl device uninstall app --device <device> com.shukelabs.leg.ioshost
+xcrun devicectl device process launch --device <device> com.shukelabs.leg
+xcrun devicectl device uninstall app --device <device> com.shukelabs.leg
 ```
 
-The launch controls of the host follow a `--`, or `devicectl` reads them as
+The launch controls of a Debug build follow a `--`, or `devicectl` reads them as
 options of its own:
 
 ```
 xcrun devicectl device process launch --device <device> \
-    com.shukelabs.leg.ioshost -- -leghost-fixture success -leghost-provider anthropic
+    com.shukelabs.leg -- -leghost-fixture success -leghost-provider anthropic
 ```
 
 ### The provider configuration of a device build
@@ -630,7 +647,8 @@ before or after it made its own, is not removed, and that a cleanup that
 cannot look the endpoint up keeps its record, its retry leaves a socket that
 replaced the endpoint, and the next start replaces the socket;
 `SkillRelaunchUITests` checks the Skill install across a
-relaunch.
+relaunch, and that deleting `~/.agents` keeps the root and brings the Shortcut
+Skill back.
 
 ```
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -690,7 +708,7 @@ reads the newly stored item.
 
 | Field | Value |
 | --- | --- |
-| Service | `com.shukelabs.leg.ioshost.provider` |
+| Service | `com.shukelabs.leg.provider` |
 | Account | `default` |
 | Accessibility | `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` |
 
@@ -1000,7 +1018,8 @@ runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
 
 The provisioner is covered by host side fixtures that need neither the
 network nor a simulator: they build their own pinned inputs and exercise the
-valid path, the staged mobile Shortcut Skill and its digest-based reuse, a one byte corruption of each input, every bundle off the
+valid path, a root kept and repaired when its Shortcut Skill is missing,
+changed, outdated or blocked, a one byte corruption of each input, every bundle off the
 ios-mobile contract (a missing manifest or `leg-bridge`, an extra file, the
 generic bundle, a wrong target, `leg_version`, `bundle_kind` or version
 command, a manifest digest that disagrees with the archive, a malformed,
@@ -1053,15 +1072,26 @@ names the four guest programs by file name, so the strings `leg-tui` and
 `leg-bridge` are in the binary; they are the names of the programs the guest
 root must hold, not code of them.
 
-## Out of scope
+## TestFlight, privacy and limits
 
-The native Photos and Files adapters, and App Store metadata, are later slices
-of `#255`. Shortcut creation, editing, enabling, scheduling, private Shortcuts
-database access, and arbitrary automation generation remain out of scope.
-Photos edits, deletes and shares, and App Store metadata remain later slices of
-`#255`.
-The provider support of this slice is the Anthropic Messages protocol; the
-OpenAI wire variants are covered only as the rejection cases of the fixture.
-The host does not run in the background: iOS decides when the app is
-suspended, and the host stops the session at the boundary it controls
-instead.
+The app is installed from TestFlight, or from a build of this directory. It is
+not on the App Store, and acceptance by App Review is Apple's decision.
+[`RELEASE.md`](RELEASE.md) has the release command, the device checklist, the
+manual steps and the known bugs of the candidate. [`PRIVACY.md`](PRIVACY.md)
+says what leaves the device, what stays on it and how to delete it.
+
+| Permission | Asked when |
+| --- | --- |
+| Photo library, full or limited | the guest first searches or copies a video |
+| Local network | the provider address or a guest command names a device on the network |
+| Paste from another app | you tap **Paste image** |
+
+**About** shows the version, the notices and the privacy text, and resets the
+guest. The runtime mounts the guest root once per process, so the reset happens
+at the next start. It deletes the guest root and keeps the provider item and the
+registered Shortcuts.
+
+The host does not create, edit, enable or schedule Shortcuts, does not edit,
+delete or share photos, and does not keep the guest running in the background.
+It speaks only the Anthropic Messages protocol; the OpenAI wire variants are
+covered as the rejection cases of the fixture.

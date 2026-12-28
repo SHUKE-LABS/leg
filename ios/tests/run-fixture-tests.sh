@@ -89,7 +89,7 @@ for test in "${tests[@]}"; do
     sleep 5
     xcrun simctl boot "${udid}" >/dev/null 2>&1
     xcrun simctl bootstatus "${udid}" -b >/dev/null 2>&1
-    xcrun simctl terminate "${udid}" com.shukelabs.leg.ioshost >/dev/null 2>&1 || true
+    xcrun simctl terminate "${udid}" com.shukelabs.leg >/dev/null 2>&1 || true
     sleep 2
     if ! xcodebuild test-without-building \
         -project "${PROJECT}" \

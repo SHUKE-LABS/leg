@@ -356,12 +356,14 @@ xcodebuild -project ios/LegHost.xcodeproj -scheme LegHost -sdk iphonesimulator \
     -configuration Release -derivedDataPath build/dd build
 xcrun simctl install "iPhone 17 Pro" \
     build/dd/Build/Products/Release-iphonesimulator/LegHost.app
-xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg.ioshost
-xcrun simctl uninstall "iPhone 17 Pro" com.shukelabs.leg.ioshost
+xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg
+xcrun simctl uninstall "iPhone 17 Pro" com.shukelabs.leg
 ```
 
 The last command resets the host: it removes the provisioned guest root, so
-the next launch imports it again. See [ios/README.md](ios/README.md) for the
+the next launch imports it again. **About → Reset guest** in the app does the
+same and keeps the provider settings. [ios/RELEASE.md](ios/RELEASE.md) has the
+TestFlight release. See [ios/README.md](ios/README.md) for the
 pinned inputs, the build, install and signing commands, the host fixtures and
 the UI tests.
 
@@ -389,24 +391,21 @@ from a plain ssh session:
 ```
 xcrun devicectl device install app --device <device> \
     build/dd-device/Build/Products/Release-iphoneos/LegHost.app
-xcrun devicectl device process launch --device <device> com.shukelabs.leg.ioshost
-xcrun devicectl device uninstall app --device <device> com.shukelabs.leg.ioshost
+xcrun devicectl device process launch --device <device> com.shukelabs.leg
+xcrun devicectl device uninstall app --device <device> com.shukelabs.leg
 ```
 
-The launch controls of the host follow a `--`, or `devicectl` reads them as
+The launch controls of a Debug build follow a `--`, or `devicectl` reads them as
 options of its own:
 
 ```
 xcrun devicectl device process launch --device <device> \
-    com.shukelabs.leg.ioshost -- -leghost-fixture success -leghost-provider anthropic
+    com.shukelabs.leg -- -leghost-fixture success -leghost-provider anthropic
 ```
 
 A Release build on a clean device stops at the provider boundary with
-`IOS_PROVIDER_CONFIG_MISSING`: the host reads the provider configuration from
-the Keychain of the device, and it has no UI to write that item yet (the
-settings UI is a later slice), so nothing is provisioned, booted or started.
-The guest path on a device is proved with the DEBUG build and the loopback
-fixture.
+`IOS_PROVIDER_CONFIG_MISSING` and shows the provider form. Nothing is
+provisioned, booted or started before a valid provider is saved.
 
 The guest data lives in the container of the app. A relaunch keeps it: the
 verified root, the workspace of the guest, the trail and the durable ledger of

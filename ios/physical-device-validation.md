@@ -6,6 +6,10 @@ the run. The file names no credential, no device identifier and no team
 identifier: the device and the team are placeholders, and the evidence is the
 output of the commands and of the tests.
 
+The bundle ID was `com.shukelabs.leg.ioshost` in every run recorded here. It is
+`com.shukelabs.leg` since the first TestFlight candidate; use that one to run a
+command again.
+
 ## The device and the build
 
 | What | Value |
