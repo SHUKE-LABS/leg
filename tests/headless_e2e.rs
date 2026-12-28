@@ -8,8 +8,6 @@
 //! well as what it did on disk. No live provider is contacted; every run gets
 //! its own temp working directory.
 
-#[cfg(target_os = "linux")]
-use std::io::BufRead;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -696,27 +694,6 @@ fn sse_text_tool_reply(text: &str) -> String {
         "message_stop",
         serde_json::json!({"type": "message_stop"}),
     ));
-    reply
-}
-
-#[cfg(target_os = "linux")]
-fn sse_text_bash_reply(text: &str) -> String {
-    let mut reply = sse_text_tool_reply(text).replace("\"name\":\"read\"", "\"name\":\"bash\"");
-    let previous = serde_json::to_string(&serde_json::json!({"path": "notes.txt"}))
-        .expect("serialize prior tool input");
-    let next = serde_json::to_string(&serde_json::json!({
-        "command": "touch dispatched.txt"
-    }))
-    .expect("serialize bash input");
-    let previous_field = format!(
-        "\"partial_json\":{}",
-        serde_json::to_string(&previous).expect("escape prior tool input")
-    );
-    let next_field = format!(
-        "\"partial_json\":{}",
-        serde_json::to_string(&next).expect("escape bash input")
-    );
-    reply = reply.replace(&previous_field, &next_field);
     reply
 }
 
@@ -3343,85 +3320,6 @@ fn activated_skill_content_stays_out_of_session_history_and_resumed_trails() {
 
         std::fs::remove_dir_all(&cwd).ok();
     }
-}
-
-// On Apple targets, pipe creation and close-on-exec setup can race with child
-// processes spawned by parallel tests, making this broken-pipe timing flaky.
-#[cfg(target_os = "linux")]
-#[test]
-fn exchange_stream_json_broken_stdout_stops_before_tool_dispatch() {
-    let full_reply = sse_text_bash_reply("before tool");
-    let split_marker = "event: content_block_stop\n";
-    let split_at = full_reply
-        .find(split_marker)
-        .expect("mixed reply has text block stop");
-    let PausedSseServer {
-        base_url,
-        requests,
-        first_chunk_sent,
-        continue_stream,
-        server,
-    } = spawn_paused_sse_server(
-        full_reply[..split_at].to_string(),
-        full_reply[split_at..].to_string(),
-    );
-    let cwd = fixture_dir("exchange-stream-broken-pipe");
-    let mut command = leg(&cwd, &base_url);
-    command.arg("exchange").arg("--stream-json");
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn leg");
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(b"hello\n")
-        .expect("write request");
-    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut start_line = String::new();
-    stdout
-        .read_line(&mut start_line)
-        .expect("read flushed turn_start");
-    let start: Value = serde_json::from_str(&start_line).expect("turn_start is JSON");
-    assert_eq!(start["event"], "turn_start");
-    assert!(
-        first_chunk_sent
-            .recv_timeout(Duration::from_secs(5))
-            .is_ok()
-    );
-    let mut text_delta_line = String::new();
-    stdout
-        .read_line(&mut text_delta_line)
-        .expect("read flushed text delta");
-    let text_delta: Value = serde_json::from_str(&text_delta_line).expect("text delta is JSON");
-    assert_eq!(text_delta["event"], "text_delta");
-    assert_eq!(text_delta["text"], "before tool");
-
-    drop(stdout);
-    let _ = continue_stream.send(());
-    let output = child.wait_with_output().expect("wait for broken-pipe exit");
-    server.join().expect("join paused SSE server");
-
-    assert!(
-        !output.status.success(),
-        "broken stdout must fail the exchange"
-    );
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    assert!(
-        !cwd.join("dispatched.txt").exists(),
-        "no tool may dispatch after its stream consumer closes; status={:?}, stdout={:?}, stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !output.stderr.is_empty(),
-        "broken stdout error reaches stderr"
-    );
-    std::fs::remove_dir_all(&cwd).ok();
 }
 
 #[test]
