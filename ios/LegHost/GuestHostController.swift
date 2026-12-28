@@ -105,6 +105,11 @@ struct HostLaunchOptions {
     var lowStorage = false
     /// Whether the run resets the state of the fixture.
     var fixtureReset = false
+    /// Whether the start directory of the session is missing.
+    ///
+    /// The control is DEBUG-only: the host imports a root without `/root`
+    /// again before a session starts, so a test cannot remove the directory.
+    var startDirectoryMissing = false
     /// Whether the run starts the session without the capability bridge.
     ///
     /// The control is DEBUG-only: the simulator tests check what the guest
@@ -221,6 +226,8 @@ struct HostLaunchOptions {
                 }
             case "-leghost-runtime-failure":
                 options.program = HostLaunchOptions.missingProgram
+            case "-leghost-start-directory-missing":
+                options.startDirectoryMissing = true
             case "-leghost-runtime-missing":
                 options.runtimeFilesMissing = true
             case "-leghost-runtime-corrupt":
@@ -596,6 +603,12 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// written to the terminal as soon as it loads, so the first screen of
     /// the guest program is not lost.
     private var pendingOutput = ""
+
+    /// Whether the size changed and the guest wrote nothing since then.
+    private var repeatsSizeAfterOutput = false
+
+    /// The time after which the host repeats the report of a size.
+    private static let sizeRepeatDelay: TimeInterval = 1
 
     /// The launch controls of this run.
     private var options = HostLaunchOptions.current()
@@ -1274,7 +1287,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// The state a fixture run starts from.
     ///
     /// The state the guest program keeps between runs is the catalog of the
-    /// guest program, so it asks for a workspace again, and the exchange
+    /// guest program, so it starts with a new draft, and the exchange
     /// trail of the last run. Both are removed on the reset launch only: an
     /// ordinary relaunch and a retry after an interruption keep the
     /// workspace and the trail of the run before them, so a session can be
@@ -1479,6 +1492,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         let program = options.program
         let guestArguments = self.guestArguments(for: program)
         let guestEnvironment = self.guestEnvironment()
+        #if DEBUG
+        if options.startDirectoryMissing {
+            guest_runtime_lose_start_directory()
+        }
+        #endif
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 // The kernel takes the argument vector and the environment as
@@ -2001,6 +2019,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     private func writeToTerminal(_ text: String) {
         writeToTranscript(text)
+        if repeatsSizeAfterOutput {
+            repeatsSizeAfterOutput = false
+            repeatSize()
+        }
         guard terminalReady else {
             // The terminal is not ready yet: hold the output back, so the
             // first screen of the guest program is not lost.
@@ -2049,8 +2071,27 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guard columns > 0, rows > 0 else { return }
         let guestColumns = max(columns, GuestTerminalSize.minimumColumns)
         let guestRows = max(rows, GuestTerminalSize.minimumRows)
-        terminalSize = GuestTerminalSize(columns: guestColumns, rows: guestRows)
+        let size = GuestTerminalSize(columns: guestColumns, rows: guestRows)
+        if size != terminalSize {
+            repeatsSizeAfterOutput = true
+            repeatSize()
+        }
+        terminalSize = size
         guest_runtime_resize(Int32(guestColumns), Int32(guestRows))
+    }
+
+    /// Reports the size of the terminal again after a short time.
+    ///
+    /// `leg-tui` reads the size, draws its first screen and only then handles
+    /// SIGWINCH. The signal of a change in between is lost, and the screen
+    /// would keep the old size until the next key. The host cannot see when
+    /// the guest is ready, so it repeats a new size after the change and after
+    /// the first output that follows it.
+    private func repeatSize() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.sizeRepeatDelay) { [weak self] in
+            guard let self else { return }
+            guest_runtime_resize(Int32(self.terminalSize.columns), Int32(self.terminalSize.rows))
+        }
     }
 
     // MARK: - Terminal

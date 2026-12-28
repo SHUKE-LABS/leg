@@ -49,6 +49,8 @@ extern const char *uname_hostname_override;
 
 #define GUEST_OUTPUT_CAPACITY (256 * 1024)
 #define GUEST_CONSOLE_TTYS 64
+/* The HOME of the guest environment (see GuestHostController). */
+static const char *start_directory = "/root";
 
 static pthread_mutex_t output_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t output_space = PTHREAD_COND_INITIALIZER;
@@ -71,6 +73,12 @@ static pthread_mutex_t notify_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool runtime_booted = false;
 
 static struct tty *session_tty = NULL;
+/* The last size the host reported. The terminal of the host can report its size
+ * before the session has a terminal, and it does not report it again, so the
+ * next session starts with this size. The mutex keeps a report and the start of
+ * a session apart. */
+static pthread_mutex_t session_size_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct winsize_ session_size = {.col = 80, .row = 24};
 
 /* The pid of the process the session runs. Only its exit ends the session: a
  * helper process the guest program spawns exits on its own, and the session
@@ -300,6 +308,26 @@ int guest_runtime_adopt_host_tree(const char *path) {
 
 /* ---------------------------------------------------------------- session */
 
+/* Moves the current task to the start directory of a session. `leg-tui` uses
+ * the directory it starts in as the workspace of a new session. A root without
+ * the directory still gets its session, which then starts in `/`. */
+static void enter_start_directory(void) {
+    struct fd *directory = generic_open(start_directory, O_RDONLY_ | O_DIRECTORY_, 0);
+    if (IS_ERR(directory)) {
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR,
+                         "[LegHost] the session starts in /: opening %{public}s returned %d",
+                         start_directory, (int) PTR_ERR(directory));
+        return;
+    }
+    fs_chdir(current->fs, directory);
+}
+
+#if DEBUG
+void guest_runtime_lose_start_directory(void) {
+    start_directory = "/leghost-missing-start-directory";
+}
+#endif
+
 int guest_runtime_start_session(const char *program, const char *arguments,
                                 size_t argument_count, const char *environment) {
     if (program == NULL || arguments == NULL || argument_count == 0)
@@ -343,11 +371,12 @@ int guest_runtime_start_session(const char *program, const char *arguments,
     tty_release(tty);
     unlock(&ttys_lock);
 
-    session_tty = tty;
-
     /* The guest program asks for the terminal size as soon as it starts, so
-     * the terminal gets a usable size before the program runs. */
-    tty_set_winsize(tty, (struct winsize_) {.col = 80, .row = 24});
+     * the terminal gets its size before the program runs. */
+    pthread_mutex_lock(&session_size_mutex);
+    session_tty = tty;
+    tty_set_winsize(tty, session_size);
+    pthread_mutex_unlock(&session_size_mutex);
 
     /* The endpoint of the capability bridge is a file of the guest, so it is
      * made in the task context of the session, before the program runs. */
@@ -355,6 +384,7 @@ int guest_runtime_start_session(const char *program, const char *arguments,
         os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR, "[LegHost] the bridge endpoint could not be made");
         err = GUEST_RUNTIME_BRIDGE_ERROR;
     } else {
+        enter_start_directory();
         /* The kernel copies the argument vector and the environment into the
          * new process, so both can be released right afterwards. */
         err = do_execve(program, argument_count, arguments, environment);
@@ -413,14 +443,16 @@ int guest_runtime_write_input(const void *data, size_t length) {
 }
 
 int guest_runtime_resize(int columns, int rows) {
-    struct tty *tty = session_tty;
-    if (tty == NULL)
-        return -ENOTTY;
     if (columns <= 0 || rows <= 0)
         return -EINVAL;
 
-    tty_set_winsize(tty, (struct winsize_) {.col = columns, .row = rows});
-    return 0;
+    pthread_mutex_lock(&session_size_mutex);
+    session_size = (struct winsize_) {.col = columns, .row = rows};
+    struct tty *tty = session_tty;
+    if (tty != NULL)
+        tty_set_winsize(tty, session_size);
+    pthread_mutex_unlock(&session_size_mutex);
+    return tty != NULL ? 0 : -ENOTTY;
 }
 
 void guest_runtime_shutdown(void) {
@@ -1328,6 +1360,23 @@ out:
     unlock(&pids_lock);
     free(group);
     return result;
+}
+
+int guest_runtime_check_root_mode(const char *root_data_dir, uint32_t *mode) {
+    /* The mount is not in the list of mounts, so the root of a guest that
+     * runs in this process is left alone. The mount replaces its source, so
+     * the source is allocated. */
+    struct mount mount = {.point = "", .source = strdup(root_data_dir), .info = "", .fs = &fakefs};
+    int err = fakefs.mount(&mount);
+    if (err == 0) {
+        struct statbuf stat = {0};
+        err = fakefs.stat(&mount, "", &stat);
+        *mode = stat.mode;
+        fakefs.umount(&mount);
+        close(mount.root_fd);
+    }
+    free((void *) mount.source);
+    return err;
 }
 
 /* The page of the guest that holds the code of the threads of the check. */

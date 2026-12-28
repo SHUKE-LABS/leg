@@ -178,6 +178,19 @@ static void sqlite_func_change_prefix(sqlite3_context *context, int argc, sqlite
 extern int fakefs_rebuild(struct fakefs_db *fs, int root_fd);
 extern int fakefs_migrate(struct fakefs_db *fs, int root_fd);
 
+// An older importer wrote the root entry without a type, so stat("/") did not
+// say that it is a directory.
+static void repair_root_type(struct fakefs_db *fs) {
+    struct ish_stat stat;
+    inode_t inode;
+    db_begin_write(fs);
+    if (path_read_stat(fs, "", &stat, &inode) && !(stat.mode & S_IFMT)) {
+        stat.mode |= S_IFDIR;
+        inode_write_stat(fs, inode, &stat);
+    }
+    db_commit(fs);
+}
+
 int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
     int err = sqlite3_open_v2(db_path, &fs->db, SQLITE_OPEN_READWRITE, NULL);
     if (err != SQLITE_OK) {
@@ -263,6 +276,8 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
             "where (path >= ? and path < ?) or path = ?");
     fs->stmt.path_from_inode = db_prepare(fs, "select path from paths where inode = ?");
     fs->stmt.try_cleanup_inode = db_prepare(fs, "delete from stats where inode = ? and not exists (select 1 from paths where inode = stats.inode)");
+
+    repair_root_type(fs);
     return 0;
 }
 

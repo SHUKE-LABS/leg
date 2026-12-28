@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import LegHost
 
@@ -227,6 +228,67 @@ final class GuestRuntimeKernelTests: XCTestCase {
         let stat = procStat(leaderEnded: false)
         XCTAssertEqual(stat.fields.first, "\(stat.pid)")
         XCTAssertEqual(stat.fields.dropFirst(32).prefix(2), ["\(1 << 1)", "\(1 << 10)"])
+    }
+
+    /// Runs `sql` on the database at `url` and returns the rows, with the
+    /// columns of a row joined by spaces.
+    @discardableResult
+    private func rows(_ url: URL, _ sql: String) throws -> [String] {
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        XCTAssertEqual(sqlite3_open(url.path, &database), SQLITE_OK)
+        var rows: [String] = []
+        let status = withUnsafeMutablePointer(to: &rows) { rows in
+            sqlite3_exec(database, sql, { context, count, values, _ in
+                let row = (0..<Int(count)).map { values?[$0].map { String(cString: $0) } ?? "" }
+                context!.assumingMemoryBound(to: [String].self).pointee.append(row.joined(separator: " "))
+                return 0
+            }, rows, nil)
+        }
+        XCTAssertEqual(status, SQLITE_OK, String(cString: sqlite3_errmsg(database)))
+        return rows
+    }
+
+    /// A root that an older LegHost imported holds mode 0755 for `/`, without
+    /// a type. The first open adds the type and nothing else.
+    func testOpeningARootRepairsARootEntryWithoutAType() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let note = data.appendingPathComponent("note")
+        try Data("kept".utf8).write(to: note)
+
+        // A stat is the mode, the owner, the group and the device, each as 32
+        // little-endian bits.
+        let untyped = "ED010000" + String(repeating: "0", count: 24)
+        let directory = "ED410000" + String(repeating: "0", count: 24)
+        let file = "A4810000" + String(repeating: "0", count: 24)
+        let database = root.appendingPathComponent("meta.db")
+        try rows(database, """
+            create table meta (id integer unique default 0, db_inode integer);
+            create table stats (inode integer primary key, stat blob);
+            create table paths (path blob primary key, inode integer references stats(inode));
+            create index inode_to_path on paths (inode, path);
+            insert into stats values (1, x'\(untyped)'), (2, x'\(file)');
+            insert into paths values (x'', 1), (cast('/note' as blob), 2);
+            pragma user_version = 3;
+            """)
+        // With another inode the open rebuilds the database, as it does for a
+        // root that was copied.
+        let inode = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: database.path)[.systemFileNumber] as? Int)
+        try rows(database, "insert into meta (db_inode) values (\(inode))")
+
+        for open in ["first", "second"] {
+            var mode: UInt32 = 0
+            XCTAssertEqual(guest_runtime_check_root_mode(data.path, &mode), 0, open)
+            XCTAssertEqual(mode, 0o040755, open)
+            XCTAssertEqual(
+                try rows(database, "select inode, cast(path as text), hex(stat) from paths natural join stats order by inode"),
+                ["1  \(directory)", "2 /note \(file)"], open)
+            XCTAssertEqual(try String(contentsOf: note, encoding: .utf8), "kept", open)
+        }
     }
 
     /// A guest that waits for data ends when its threads take the signal of
