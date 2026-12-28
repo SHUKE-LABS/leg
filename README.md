@@ -527,12 +527,13 @@ The internal summary that replaces the dropped turns is bounded by the room
 the retained history leaves, so the request that serves the turn always fits
 the budget of the route that carries it.
 If the active user turn's own tool chain exceeds
-`LEG_CONTEXT_KEEP_RECENT_TOKENS` while still fitting the usable budget, leg
-additionally splits it at an assistant tool-call boundary: the original active
-user message stays once as the anchor, the kept tail is complete
-tool-call/result rounds within the keep-recent budget, and the dropped span
-prefix is summarized together with the older turns. Active spans that cannot
-fit the usable budget with any legal cut still return `kind: context_window`.
+`LEG_CONTEXT_KEEP_RECENT_TOKENS`, leg additionally splits it at an assistant
+tool-call boundary, even when the whole chain exceeds the usable budget: the
+original active user message stays once as the anchor, the kept tail is complete
+tool-call/result rounds sized by the keep-recent budget and always within the
+usable budget, and the dropped span prefix is summarized together with the older
+turns. When a chain over the usable budget does not fit even with only its latest
+round kept, leg returns `kind: context_window` without a summary request.
 The internal summary call has no tools and may return at most
 `min(4096, LEG_CONTEXT_RESERVE_TOKENS)` tokens. Leg injects that summary as a
 system-context prefix. A provider context-window rejection triggers at most one
