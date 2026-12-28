@@ -228,5 +228,26 @@ final class GuestRuntimeKernelTests: XCTestCase {
         XCTAssertEqual(stat.fields.first, "\(stat.pid)")
         XCTAssertEqual(stat.fields.dropFirst(32).prefix(2), ["\(1 << 1)", "\(1 << 10)"])
     }
+
+    /// A guest that waits for data ends when its threads take the signal of
+    /// the host.
+    ///
+    /// The kernel interrupts the thread of a task with SIGUSR1 of the host
+    /// when a signal of the guest arrives for it, and a task that waits in a
+    /// read of the host wakes up when the guest is killed. A thread of the
+    /// host that blocks SIGUSR1 passes that mask to the threads it starts,
+    /// and the threads of the guest are started by the thread that starts the
+    /// guest: a guest thread that waits for data waits for ever when that
+    /// thread blocks the signal.
+    ///
+    /// The check starts a guest from a thread that blocks SIGUSR1. The guest
+    /// has a second thread that waits in a read on an open, empty pipe, and
+    /// its main thread ends the group of the guest. The group of the guest
+    /// ends when its last task is gone, so the parent sees the exit only
+    /// when the reader died with the leader.
+    func testAGuestThatWaitsForDataEndsWhenTheSignalIsBlocked() {
+        XCTAssertEqual(guest_runtime_check_blocked_signal_exit(), 0,
+                       "the guest did not end while its reader waited for data")
+    }
     #endif
 }

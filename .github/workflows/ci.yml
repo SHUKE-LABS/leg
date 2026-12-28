@@ -759,6 +759,7 @@ jobs:
               testImagesFromEverySourceReachTheGuestAsOpaqueNotices
               testARejectedImageStagesNothing
               testAnInsertedImageReachesTheProviderAsOneOrderedTurn
+              testTheImageOfAModelThatTakesNoImageIsRefusedAndTheDraftIsKept
           - shard: ui-about
             class: AboutUITests
             tests: testTheNoticesAreReadableAndTheGuestIsResetAtTheNextLaunch
@@ -766,7 +767,9 @@ jobs:
           - shard: ui-turn
             class: LegHostFixtureUITests
             device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-12
-            tests: testTheSuccessScenarioCompletesOneTurn
+            tests: >-
+              testTheSuccessScenarioCompletesOneTurn
+              testTheStoppedGuestCannotWriteAfterManyRetries
     name: ios-bridge-lifecycle (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@v5

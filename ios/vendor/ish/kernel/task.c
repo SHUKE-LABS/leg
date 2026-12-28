@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -113,6 +114,18 @@ void task_run_current(void) {
 }
 
 static void *task_thread(void *task) {
+    /* The kernel interrupts the thread of a task with SIGUSR1 of the host
+     * when a signal of the guest arrives for it. A signal that is blocked
+     * stays pending, and a thread of the host that blocks SIGUSR1 passes
+     * that mask to the threads it starts: a guest that waits for data would
+     * wait for ever, because the signal that ends the wait never arrives.
+     * The thread of the task unblocks the signal itself, so the mask of the
+     * thread that started the guest does not matter. */
+    sigset_t sigusr1;
+    sigemptyset(&sigusr1);
+    sigaddset(&sigusr1, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &sigusr1, NULL);
+
     current = task;
     update_thread_name();
     task_run_current();
@@ -122,12 +135,17 @@ static void *task_thread(void *task) {
 /* Ends the waits of the tasks of the guest that wait for data.
  *
  * A task of the guest that waits for data sleeps in a read of the host, and
- * the read of the host is not interrupted by a signal: the signal of the kill
- * does not end that wait. The wait ends when the data comes: a byte is
- * written into every pipe of the guest, and every socket of the guest is shut
- * down. The task that waits wakes up, and the syscall that ends its wait
- * runs. The kill that waits for the task lands before the task runs another
+ * the read of the host is interrupted by a signal: the kernel interrupts the
+ * thread of a task with SIGUSR1 of the host, so the read returns EINTR, and
+ * the kill that waits for the task lands before the task runs another
  * instruction of the guest.
+ *
+ * The walk is still needed, because a signal does not reach every wait: a
+ * task that is between the last check of a pending signal and the start of
+ * its read waits for data that never comes. That wait ends when the data
+ * comes: a byte is written into every pipe of the guest, and every socket of
+ * the guest is shut down. The task that waits wakes up, and the syscall that
+ * ends its wait runs.
  *
  * The files of a task belong to the task, and the task frees them when it
  * exits. The walk holds pids_lock, and every path that lets go of the files

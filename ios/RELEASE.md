@@ -104,8 +104,6 @@ result of each row, the iOS version and the build with the release.
 - The provider has to speak the Anthropic Messages protocol.
 - [#399](https://github.com/SHUKE-LABS/leg/issues/399): `mkdir -p` with an
   absolute path fails in the guest.
-- [#409](https://github.com/SHUKE-LABS/leg/issues/409): a turn that fails before
-  it starts can stay on **Running**.
 - [#419](https://github.com/SHUKE-LABS/leg/issues/419): changing or deleting the
   Shortcut Skill in the guest erases the guest at the next start.
 

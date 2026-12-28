@@ -322,7 +322,8 @@ device run:
 bash ios/tests/run-fixture-tests.sh
 bash ios/tests/run-fixture-tests.sh --class LegHostUITests/ImageAttachmentUITests \
   testImagesFromEverySourceReachTheGuestAsOpaqueNotices testARejectedImageStagesNothing \
-  testAnInsertedImageReachesTheProviderAsOneOrderedTurn
+  testAnInsertedImageReachesTheProviderAsOneOrderedTurn \
+  testTheImageOfAModelThatTakesNoImageIsRefusedAndTheDraftIsKept
 bash ios/tests/run-host-tests.sh
 xcodebuild test -project ios/LegHost.xcodeproj -scheme LegHost \
   -destination 'platform=iOS,id=<device-udid>' -derivedDataPath build/dd-device
