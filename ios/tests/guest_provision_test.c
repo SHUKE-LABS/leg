@@ -8,7 +8,8 @@
  * partial state, and a verified reuse of an existing root. The ios-mobile
  * contract cases reject every bundle that differs from the six-file mobile
  * bundle the pins describe, including the generic iSH bundle. The mobile
- * Shortcut Skill is also staged and checked as part of the valid path.
+ * Shortcut Skill is also staged and checked as part of the valid path, and a
+ * root whose Skill is missing, changed, outdated or not writable is kept.
  */
 
 #include <dirent.h>
@@ -665,6 +666,133 @@ static int run_pinned_mode(int argc, char **argv) {
     return 1;
 }
 
+/* ---------------------------------------------------------- Skill repair */
+
+/* Whether the marker records exactly one Skill, with the digest of `skill`. */
+static bool marker_records_skill(const char *marker_path, const char *skill) {
+    char digest[SHA256_HEX_LEN + 1];
+    char *marker = read_file(marker_path);
+    if (marker == NULL)
+        return false;
+    digest_of(skill, digest);
+    const char *record = strstr(marker, "\"" GUEST_SHORTCUT_SKILL_PATH "\"");
+    const char *end = record != NULL ? strchr(record, '}') : NULL;
+    const char *found = record != NULL ? strstr(record, digest) : NULL;
+    bool ok = found != NULL && end != NULL && found < end &&
+              strstr(end, "\"" GUEST_SHORTCUT_SKILL_PATH "\"") == NULL;
+    free(marker);
+    return ok;
+}
+
+static bool same_contents(const char *left, const char *right) {
+    char *a = read_file(left);
+    char *b = read_file(right);
+    bool same = a != NULL && b != NULL && strcmp(a, b) == 0;
+    free(a);
+    free(b);
+    return same;
+}
+
+/*
+ * A Shortcut Skill that is missing, changed or outdated is written again into
+ * the root, and one that cannot be written leaves the root alone. The files of
+ * the user stay in every case.
+ */
+static void check_skill_repair(const struct guest_pins *pins, const char *bundle, const char *alpine,
+                               const char *work) {
+    enum repair { DELETED, CHANGED, OTHER_BUNDLED, UNRECORDED, BLOCKED, CASES };
+    static const char *const labels[CASES] = {"skill-deleted", "skill-changed", "skill-other-bundled",
+                                              "skill-unrecorded", "skill-blocked"};
+    for (int i = 0; i < CASES; i++) {
+        const char *label = labels[i];
+        char roots[1024], skill[1024], agents[1200], installed[1200], marker[1200], kept[1200];
+        snprintf(roots, sizeof(roots), "%s/roots-%s", work, label);
+        snprintf(skill, sizeof(skill), "%s/%s.md", work, label);
+        snprintf(agents, sizeof(agents), "%s/root.active/data/root/.agents", roots);
+        snprintf(installed, sizeof(installed), "%s/root.active/data" GUEST_SHORTCUT_SKILL_PATH, roots);
+        snprintf(marker, sizeof(marker), "%s/root.active/data" GUEST_MARKER_PATH, roots);
+        snprintf(kept, sizeof(kept), "%s/root.active/data/root/kept.txt", roots);
+        write_file(skill, "---\nname: shortcuts\n---\n\nThe first bundled Skill.\n");
+
+        struct guest_provision_options options = {.shortcut_skill_path = skill};
+        struct guest_provision_result first = {0}, again = {0};
+        char error[1024];
+        int status = guest_provision(pins, bundle, alpine, roots, &options, &first, error, sizeof(error));
+        CHECK(status == GUEST_PROVISION_OK, "%s: the first run failed: %s", label, error);
+        write_file(kept, "a file of the user\n");
+
+        switch (i) {
+        case DELETED: remove_directory(agents); break;
+        case CHANGED: write_file(installed, "changed by the user\n"); break;
+        case OTHER_BUNDLED: write_file(skill, "---\nname: shortcuts\n---\n\nThe second.\n"); break;
+        case UNRECORDED:
+            CHECK(rewrite_in_file(marker, GUEST_SHORTCUT_SKILL_PATH, "/root/.agents/skills/shortcuts/OTHER.md"),
+                  "%s: cannot edit the marker", label);
+            break;
+        case BLOCKED:
+            remove_directory(agents);
+            write_file(agents, "not a directory\n");
+            break;
+        }
+
+        status = guest_provision(pins, bundle, alpine, roots, &options, &again, error, sizeof(error));
+        CHECK(status == GUEST_PROVISION_OK, "%s: the second run failed: %s", label, error);
+        CHECK(again.reused, "%s: the root was not reused", label);
+        char *user_file = read_file(kept);
+        CHECK(user_file != NULL && strcmp(user_file, "a file of the user\n") == 0,
+              "%s: the file of the user is gone or changed", label);
+        free(user_file);
+        if (!again.reused)
+            continue;
+
+        if (i == BLOCKED) {
+            CHECK(strstr(again.skill_error, "/root/.agents is not a directory") != NULL,
+                  "%s: the failure is not reported: '%s'", label, again.skill_error);
+            char *blocker = read_file(agents);
+            CHECK(blocker != NULL && strcmp(blocker, "not a directory\n") == 0,
+                  "%s: the file in the way was touched", label);
+            free(blocker);
+            /* The next run tries again, and works once the file is gone. */
+            unlink(agents);
+            status = guest_provision(pins, bundle, alpine, roots, &options, &again, error, sizeof(error));
+            CHECK(status == GUEST_PROVISION_OK && again.reused, "%s: the third run lost the root", label);
+            CHECK(path_exists(kept), "%s: the third run lost the file of the user", label);
+        }
+
+        CHECK(again.skill_error[0] == '\0', "%s: the repair failed: %s", label, again.skill_error);
+        CHECK(same_contents(installed, skill), "%s: the guest does not hold the bundled Skill", label);
+        CHECK(marker_records_skill(marker, skill), "%s: the marker does not record the bundled Skill", label);
+        char digest[SHA256_HEX_LEN + 1];
+        digest_of(marker, digest);
+        CHECK(strcmp(digest, again.marker_sha256) == 0, "%s: the result has another marker digest", label);
+
+        if (i == OTHER_BUNDLED) {
+            /* The repaired marker is the one an import of this Skill writes:
+             * no record is lost or changed on the way. */
+            char fresh_roots[1100], fresh_marker[1200];
+            snprintf(fresh_roots, sizeof(fresh_roots), "%s-fresh", roots);
+            snprintf(fresh_marker, sizeof(fresh_marker), "%s/root.active/data" GUEST_MARKER_PATH, fresh_roots);
+            struct guest_provision_result fresh = {0};
+            status = guest_provision(pins, bundle, alpine, fresh_roots, &options, &fresh, error, sizeof(error));
+            CHECK(status == GUEST_PROVISION_OK && !fresh.reused, "%s: the import failed: %s", label, error);
+            CHECK(same_contents(marker, fresh_marker), "%s: the repaired marker differs from an import", label);
+        }
+
+        /* Nothing is left to repair, and nothing staged is left behind. */
+        struct guest_provision_result last = {0};
+        status = guest_provision(pins, bundle, alpine, roots, &options, &last, error, sizeof(error));
+        CHECK(status == GUEST_PROVISION_OK && last.reused, "%s: the last run lost the root", label);
+        CHECK(strcmp(last.marker_sha256, again.marker_sha256) == 0, "%s: the marker changed again", label);
+        DIR *dir = opendir(roots);
+        struct dirent *entry;
+        while (dir != NULL && (entry = readdir(dir)) != NULL)
+            CHECK(entry->d_name[0] == '.' || strcmp(entry->d_name, "root.active") == 0,
+                  "%s: %s was left behind", label, entry->d_name);
+        if (dir != NULL)
+            closedir(dir);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--pinned") == 0)
         return run_pinned_mode(argc, argv);
@@ -806,19 +934,7 @@ int main(int argc, char **argv) {
     CHECK(strcmp(second.active_root, result.active_root) == 0,
           "the reused root is at a different path");
 
-    /* Changing the mobile Skill invalidates the active root and stages the
-     * new content instead of reusing stale instructions. */
-    write_file(shortcut_skill_path,
-               "---\nname: shortcuts\ndescription: changed fixture\n---\n\nUse only shortcuts.invoke.\n");
-    struct guest_provision_result changed_skill;
-    status = guest_provision(&pins, bundle_path, alpine_path, roots, &shortcut_options,
-                             &changed_skill, error, sizeof(error));
-    CHECK(status == GUEST_PROVISION_OK, "the run after changing the Skill failed: %s", error);
-    CHECK(!changed_skill.reused, "a changed mobile Skill must not be reused");
-    char *staged_skill = read_file("roots/root.active/data/root/.agents/skills/shortcuts/SKILL.md");
-    CHECK(staged_skill != NULL && strstr(staged_skill, "changed fixture") != NULL,
-          "the changed mobile Skill was not staged");
-    free(staged_skill);
+    check_skill_repair(&pins, bundle_path, alpine_path, work);
 
     check_host_tree_adoption(result.active_root);
 
