@@ -1,4 +1,5 @@
 import XCTest
+import UniformTypeIdentifiers
 @testable import LegHost
 
 /// Focused tests for the host-owned Shortcut registration and the unified
@@ -498,6 +499,280 @@ final class ShortcutTests: XCTestCase {
         }
     }
 
+    // MARK: The file handoff
+
+    func testTheFileInputKindNamesTheFileAndWarnsAboutTheClipboard() async throws {
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        let clipboard = FakeClipboard()
+        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true },
+                                       clipboard: clipboard)
+        let (context, root) = try fileContext()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let review = try await adapter.preview(fileRequest(), context: context)
+
+        XCTAssertEqual(review["shortcut"]?.stringValue, "File shortcut")
+        XCTAssertEqual(review["input"]?.stringValue,
+                       "file report.pdf passes through the clipboard and overwrites "
+                           + "the current clipboard contents")
+        XCTAssertTrue(clipboard.providers.isEmpty, "the preview touched the clipboard")
+    }
+
+    func testTheFileInputKindTakesOnlyAManagedCopy() async throws {
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true })
+        let (context, root) = try fileContext()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cases: [BridgeJSON] = [
+            .object(["text": .string("hello")]),
+            .object(["copy_id": .string(Self.copyID)]),
+            .object(["relative_path": .string("\(Self.copyID)/report.pdf")]),
+            .object(["copy_id": .string("Not an id"),
+                     "relative_path": .string("Not an id/report.pdf")]),
+            .object(["copy_id": .string(Self.copyID),
+                     "relative_path": .string("\(Self.copyID)/../elsewhere.pdf")]),
+        ]
+        for input in cases {
+            do {
+                _ = try await adapter.preview(request(name: "File shortcut", input: input),
+                                               context: context)
+                XCTFail("a file Shortcut accepted \(input)")
+            } catch let error as BridgeFailure {
+                XCTAssertEqual(error.reason, "invalid_input")
+            }
+        }
+    }
+
+    func testAMissingManagedCopyIsRefusedBeforeTheConfirmation() async throws {
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        var confirmationCalled = false
+        let adapter = ShortcutsAdapter(registry: store,
+                                       confirmation: { _, _ in
+                                           confirmationCalled = true
+                                           return true
+                                       })
+        let (context, root) = try fileContext(copy: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            _ = try await adapter.preview(fileRequest(), context: context)
+            XCTFail("a missing managed copy was previewed")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "invalid_selection")
+        }
+        XCTAssertFalse(confirmationCalled)
+    }
+
+    func testTheClipboardShortcutURLCarriesTheClipboardAndNoPath() throws {
+        let url = try XCTUnwrap(ShortcutsAdapter.clipboardShortcutURL(
+            name: "File shortcut",
+            callbackState: "callback-state-3"))
+        let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map {
+            ($0.name, $0.value ?? "")
+        })
+
+        XCTAssertEqual(components.scheme, "shortcuts")
+        XCTAssertEqual(components.host, "x-callback-url")
+        XCTAssertEqual(components.path, "/run-shortcut")
+        XCTAssertEqual(query["name"], "File shortcut")
+        XCTAssertEqual(query["input"], "clipboard")
+        XCTAssertNil(query["text"], "the file input carried a text parameter")
+        XCTAssertNil(query["file"], "the file input carried an undocumented parameter")
+        XCTAssertEqual(query["x-success"], "legshortcuts://success?state=callback-state-3")
+        XCTAssertEqual(query["x-cancel"], "legshortcuts://cancel?state=callback-state-3")
+        XCTAssertEqual(query["x-error"], "legshortcuts://error?state=callback-state-3")
+    }
+
+    func testTheFileReachesTheClipboardAsOneLocalItem() async throws {
+        let clipboard = FakeClipboard()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        _ = try await adapter.perform(fileRequest(), context: context)
+
+        XCTAssertEqual(clipboard.writtenProviders.count, 1)
+        let provider = try XCTUnwrap(clipboard.writtenProviders.first)
+        let expected = try XCTUnwrap(UTType(filenameExtension: "pdf")?.identifier)
+        XCTAssertEqual(provider.registeredTypeIdentifiers, [expected])
+        XCTAssertFalse(provider.registeredTypeIdentifiers.contains("public.file-url"),
+                       "the item carried a path of the host")
+        XCTAssertEqual(provider.suggestedName, "report.pdf")
+        XCTAssertTrue(clipboard.localOnly)
+        XCTAssertEqual(clipboard.expirationDate, context.deadline)
+    }
+
+    func testTheClipboardItemGoesWhenTheShortcutAnswers() async throws {
+        let clipboard = FakeClipboard()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        _ = try await adapter.perform(fileRequest(), context: context)
+
+        XCTAssertEqual(clipboard.clearCount, 1)
+        XCTAssertTrue(clipboard.providers.isEmpty)
+    }
+
+    func testTheClipboardItemGoesWhenTheRunIsCancelled() async throws {
+        let clipboard = FakeClipboard()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let task = Task { @MainActor in
+            try await adapter.perform(fileRequest(), context: context)
+        }
+        while clipboard.providers.isEmpty { await Task.yield() }
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            XCTFail("the cancelled run completed")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error, .cancelled)
+        }
+        XCTAssertEqual(clipboard.clearCount, 1)
+    }
+
+    func testTheClipboardItemGoesWhenTheRunIsCancelledWhileTheClipboardSettles() async throws {
+        let clipboard = FakeClipboard()
+        // The clipboard settles late, as the clipboard of the device does.
+        clipboard.settleDelay = 0.2
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let task = Task { @MainActor in
+            try await adapter.perform(fileRequest(), context: context)
+        }
+        while clipboard.providers.isEmpty { await Task.yield() }
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            XCTFail("the cancelled run completed")
+        } catch let error as BridgeFailure {
+            // The wait for the clipboard does not end early on a
+            // cancellation, so the run knows what the clipboard holds.
+            XCTAssertEqual(error, .cancelled)
+        }
+        XCTAssertEqual(clipboard.clearCount, 1)
+    }
+
+    func testTheClipboardItemGoesWhenTheRunTimesOut() async throws {
+        let clipboard = FakeClipboard()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false,
+                                                      timeout: 1)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            _ = try await adapter.perform(fileRequest(), context: context)
+            XCTFail("a run without a callback was accepted")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "timeout")
+        }
+        XCTAssertEqual(clipboard.clearCount, 1)
+    }
+
+    func testTheClipboardItemGoesWhenTheSessionIsTornDown() async throws {
+        let clipboard = FakeClipboard()
+        let opened = RunSignal()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false,
+                                                      onOpen: { opened.opened = true })
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let task = Task { @MainActor in
+            try await adapter.perform(fileRequest(), context: context)
+        }
+        // The run waits for its answer only after the Shortcut was opened, so
+        // the teardown finds the run of the guest.
+        while !opened.opened { await Task.yield() }
+        adapter.cancelAll()
+
+        do {
+            _ = try await task.value
+            XCTFail("the torn-down run completed")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error, .cancelled)
+        }
+        XCTAssertEqual(clipboard.clearCount, 1)
+    }
+
+    func testTheClipboardItemGoesWhenTheShortcutsAppIsNotAvailable() async throws {
+        let clipboard = FakeClipboard()
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true },
+                                       opener: { _ in false }, clipboard: clipboard)
+        let (context, root) = try fileContext()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            _ = try await adapter.perform(fileRequest(), context: context)
+            XCTFail("an unavailable Shortcuts app was accepted")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "shortcuts_unavailable")
+        }
+        XCTAssertEqual(clipboard.clearCount, 1)
+    }
+
+    func testAnotherAppsWriteKeepsTheClipboard() async throws {
+        let clipboard = FakeClipboard()
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        let (context, root) = try fileContext()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var adapter: ShortcutsAdapter!
+        adapter = ShortcutsAdapter(
+            registry: store,
+            confirmation: { _, _ in true },
+            opener: { url in
+                guard let state = Self.callbackState(in: url, callbackName: "x-success"),
+                      let callback = URL(string: "legshortcuts://success?state=\(state)&result=done") else {
+                    return false
+                }
+                // Another app writes to the clipboard while the run waits.
+                clipboard.anotherAppWrites()
+                Task { @MainActor in adapter.handleCallback(callback) }
+                return true
+            },
+            clipboard: clipboard)
+
+        _ = try await adapter.perform(fileRequest(), context: context)
+
+        XCTAssertEqual(clipboard.clearCount, 0, "the clipboard of another app was cleared")
+    }
+
+    func testTheRefusalLeavesTheClipboardAlone() async throws {
+        let clipboard = FakeClipboard()
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in false },
+                                       clipboard: clipboard)
+        let (context, root) = try fileContext()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            _ = try await adapter.preview(fileRequest(), context: context)
+            XCTFail("the refused Shortcut was previewed")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "user_refused")
+        }
+        XCTAssertTrue(clipboard.providers.isEmpty)
+        XCTAssertEqual(clipboard.clearCount, 0)
+    }
+
+    func testAClipboardThatDoesNotTakeTheItemIsAPasteboardFailure() async throws {
+        let clipboard = FakeClipboard()
+        clipboard.accepts = false
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            _ = try await adapter.perform(fileRequest(), context: context)
+            XCTFail("a clipboard that took no item was accepted")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "pasteboard_failed")
+        }
+        XCTAssertEqual(clipboard.clearCount, 0)
+    }
+
     // MARK: Helpers
 
     private let defaultsSuite = "LegHost.ShortcutTests.\(UUID().uuidString)"
@@ -563,6 +838,69 @@ final class ShortcutTests: XCTestCase {
             paths: BridgeOperationPaths(staging: root, managedRoot: root))
     }
 
+    /// The id of the managed copy the file tests use.
+    private static let copyID = "0123456789abcdef0123456789abcdef"
+
+    /// A context with a managed copy of `report.pdf` in it.
+    private func fileContext(copy: Bool = true, timeout: TimeInterval = 5)
+        throws -> (BridgeOperationContext, URL) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shortcut-file-test-\(UUID().uuidString)", isDirectory: true)
+        let managedRoot = root.appendingPathComponent("managed", isDirectory: true)
+        let staging = root.appendingPathComponent("staging", isDirectory: true)
+        if copy {
+            let copyDirectory = managedRoot.appendingPathComponent(Self.copyID, isDirectory: true)
+            try FileManager.default.createDirectory(at: copyDirectory,
+                                                    withIntermediateDirectories: true)
+            try Data("a file for the Shortcut".utf8)
+                .write(to: copyDirectory.appendingPathComponent("report.pdf"))
+        }
+        let context = BridgeOperationContext(
+            generation: "test-generation",
+            operationID: "test-operation",
+            deadline: Date().addingTimeInterval(timeout),
+            paths: BridgeOperationPaths(staging: staging, managedRoot: managedRoot))
+        return (context, root)
+    }
+
+    /// An adapter for a file Shortcut, its context, and the root of its
+    /// managed copy.
+    ///
+    /// The opener answers the run at once when `answers` is set; otherwise
+    /// the run waits for a callback that never comes.
+    private func fileAdapter(clipboard: FakeClipboard, answers: Bool = true,
+                             timeout: TimeInterval = 5,
+                             onOpen: (() -> Void)? = nil)
+        throws -> (ShortcutsAdapter, BridgeOperationContext, URL) {
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        let (context, root) = try fileContext(timeout: timeout)
+        var adapter: ShortcutsAdapter!
+        adapter = ShortcutsAdapter(
+            registry: store,
+            confirmation: { _, _ in true },
+            opener: { url in
+                onOpen?()
+                guard answers else { return true }
+                guard let state = Self.callbackState(in: url, callbackName: "x-success"),
+                      let callback = URL(string: "legshortcuts://success?state=\(state)&result=done") else {
+                    return false
+                }
+                Task { @MainActor in adapter.handleCallback(callback) }
+                return true
+            },
+            clipboard: clipboard)
+        return (adapter, context, root)
+    }
+
+    /// The request of a file Shortcut: the copy id and the path of the
+    /// managed copy.
+    private func fileRequest(copyID: String = ShortcutTests.copyID,
+                              name: String = "report.pdf") -> BridgeCapabilityRequest {
+        request(name: "File shortcut",
+                input: .object(["copy_id": .string(copyID),
+                                "relative_path": .string("\(copyID)/\(name)")]))
+    }
+
     private static func callbackState(in url: URL, callbackName: String) -> String? {
         guard let callbackString = URLComponents(url: url,
                                                  resolvingAgainstBaseURL: false)?
@@ -571,4 +909,57 @@ final class ShortcutTests: XCTestCase {
         return URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == "state" })?.value
     }
+}
+
+/// A clipboard of the test.
+///
+/// It counts its change at the end of the event loop, as the clipboard of the
+/// device does, so a count read in the turn of the write is the count before
+/// it. It can take the write of another app.
+final class FakeClipboard: ShortcutClipboard, @unchecked Sendable {
+    /// How many times the clipboard changed.
+    private(set) var changeCount = 0
+    /// The item the clipboard holds now.
+    private(set) var providers: [NSItemProvider] = []
+    /// The item of the last write, even after the clipboard was emptied.
+    private(set) var writtenProviders: [NSItemProvider] = []
+    /// Whether the last write was local only.
+    private(set) var localOnly = false
+    /// When the item of the last write expires.
+    private(set) var expirationDate: Date?
+    /// How many times the clipboard was emptied.
+    private(set) var clearCount = 0
+    /// Whether the clipboard takes the item at all.
+    var accepts = true
+    /// How long the clipboard takes to count its change.
+    var settleDelay: TimeInterval = 0
+
+    func setItemProviders(_ providers: [NSItemProvider], localOnly: Bool, expirationDate: Date?) {
+        self.providers = providers
+        self.writtenProviders = providers
+        self.localOnly = localOnly
+        self.expirationDate = expirationDate
+        guard accepts else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay) { [self] in
+            changeCount += 1
+        }
+    }
+
+    func clearItems() {
+        providers = []
+        clearCount += 1
+        changeCount += 1
+    }
+
+    /// The write of another app.
+    func anotherAppWrites() {
+        providers = []
+        changeCount += 1
+    }
+}
+
+/// A flag the test waits on: the run has opened the Shortcut and waits for
+/// its answer.
+final class RunSignal: @unchecked Sendable {
+    var opened = false
 }

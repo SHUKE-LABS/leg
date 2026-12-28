@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import UniformTypeIdentifiers
 
 /// The callback outcome from Apple's Shortcuts x-callback URL.
 private enum ShortcutCallback {
@@ -7,6 +8,31 @@ private enum ShortcutCallback {
     case cancelled
     case error(ShortcutCallbackError)
 }
+
+/// The clipboard the file handoff writes to.
+///
+/// The general clipboard is the one Apple's Shortcuts app reads. A test uses
+/// a fake, so a test never touches the clipboard of the device.
+protocol ShortcutClipboard: AnyObject {
+    /// How many times the clipboard changed.
+    var changeCount: Int { get }
+    /// Puts one item on the clipboard.
+    func setItemProviders(_ providers: [NSItemProvider], localOnly: Bool, expirationDate: Date?)
+    /// Empties the clipboard.
+    func clearItems()
+}
+
+extension UIPasteboard {
+    /// Empties the clipboard.
+    ///
+    /// The host never reads the clipboard: a read asks the user for the
+    /// paste, and the host asks once, for the run itself.
+    func clearItems() {
+        items = []
+    }
+}
+
+extension UIPasteboard: ShortcutClipboard {}
 
 /// The error a Shortcuts callback reported.
 ///
@@ -40,12 +66,21 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     // escapes quotes, backslashes, and control characters again.
     static let maximumReviewSummaryBytes = 2 * 1024
     static let maximumReviewBytes = BridgeLimits.maxReviewBytes
+    /// The bound of the file a run hands over to a Shortcut.
+    static let maximumFileBytes = BridgeLimits.maxTransferBytes
+    /// How long the host waits for the clipboard to take the item.
+    static let clipboardSettleSeconds: TimeInterval = 0.5
+    /// The gap between two reads of the count of the clipboard.
+    static let clipboardPollSeconds: TimeInterval = 0.02
 
     private let registry: ShortcutRegistrationStore
     private let confirmation: (String, String) async -> Bool
     private let opener: (URL) async -> Bool
+    private let clipboard: ShortcutClipboard
     private var callbacks: [String: AsyncStream<ShortcutCallback>.Continuation] = [:]
     private var timeoutTasks: [String: Task<Void, Never>] = [:]
+    /// The pasteboard item of the run that is in flight.
+    private var handoff: ClipboardHandoff?
     /// Called with the operation id right before an approved run opens the
     /// Shortcuts app.
     var onRunStarted: ((_ operationID: String) -> Void)?
@@ -60,10 +95,12 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                      continuation.resume(returning: opened)
                  }
              }
-         }) {
+         },
+         clipboard: ShortcutClipboard = UIPasteboard.general) {
         self.registry = registry
         self.confirmation = confirmation
         self.opener = opener
+        self.clipboard = clipboard
     }
 
     /// The protocol methods are nonisolated wrappers so the listener can call
@@ -86,7 +123,7 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         }
         let registration = try registration(for: input)
         let validation = try validate(input.input, for: registration.inputKind)
-        let summary = inputSummary(validation: validation)
+        let summary = try inputSummary(validation: validation, context: context)
         guard await confirmation(registration.name, summary) else {
             throw BridgeFailure.denied("user_refused", "the user did not approve running the registered Shortcut")
         }
@@ -159,6 +196,9 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         }
         timeoutTasks.values.forEach { $0.cancel() }
         timeoutTasks.removeAll()
+        // The pasteboard item of the run goes with the session, even when the
+        // run has not answered the guest yet.
+        clearClipboard()
     }
 
     /// Builds the only URL this adapter can open. The name is supplied by a
@@ -190,9 +230,33 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         return components.url
     }
 
+    /// The URL of a Shortcut that reads its input from the clipboard.
+    ///
+    /// Apple's public scheme defines `input=clipboard`. There is no file
+    /// parameter and no path in the URL: the file is on the clipboard.
+    nonisolated static func clipboardShortcutURL(name: String,
+                                                 callbackState: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "shortcuts"
+        components.host = "x-callback-url"
+        components.path = "/run-shortcut"
+        components.queryItems = [
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "input", value: "clipboard"),
+            URLQueryItem(name: "x-success",
+                         value: "\(callbackScheme)://success?state=\(callbackState)"),
+            URLQueryItem(name: "x-cancel",
+                         value: "\(callbackScheme)://cancel?state=\(callbackState)"),
+            URLQueryItem(name: "x-error",
+                         value: "\(callbackScheme)://error?state=\(callbackState)"),
+        ]
+        return components.url
+    }
+
     private enum ValidatedInput {
         case text(String)
         case json(BridgeJSON)
+        case file(copyID: String, name: String)
     }
 
     private func validate(_ input: BridgeJSON,
@@ -226,10 +290,24 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                     "the input does not match the registered Shortcut input kind")
             }
             return .json(input)
+        case .file:
+            // The file is a managed copy of the guest: the guest names it by
+            // the id the host issued and by the name of the copy, and never
+            // by a path of the host.
+            guard fields.count == 2,
+                  let copyID = fields["copy_id"]?.stringValue,
+                  BridgeValidation.isGeneratedID(copyID),
+                  let path = fields["relative_path"]?.stringValue,
+                  let name = BridgeValidation.managedName(relativePath: path, copyID: copyID) else {
+                throw BridgeFailure.invalidInput(
+                    "the input does not match the registered Shortcut input kind")
+            }
+            return .file(copyID: copyID, name: name)
         }
     }
 
-    private func inputSummary(validation: ValidatedInput) -> String {
+    private func inputSummary(validation: ValidatedInput,
+                               context: BridgeOperationContext) throws -> String {
         switch validation {
         case .text(let text):
             return "text input (\(text.count) characters)"
@@ -248,6 +326,24 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                 summary = candidate
             }
             return summary
+        case .file(let copyID, let name):
+            // The file is proven before the user is asked, so a request for a
+            // file that cannot run never reaches the confirmation.
+            try proveManagedCopy(copyID: copyID, name: name, context: context)
+            let escaped = escapedReviewFragment(name, maximumBytes: Self.maximumReviewSummaryBytes)
+            return "file \(escaped) passes through the clipboard and overwrites "
+                + "the current clipboard contents"
+        }
+    }
+
+    /// Proves the managed copy exists and is small enough to hand over.
+    private func proveManagedCopy(copyID: String, name: String,
+                                   context: BridgeOperationContext) throws {
+        let size = try BridgeFileSystem.withManagedCopy(
+            managedRoot: context.paths.managedRoot, copyID: copyID, name: name) { $0.size }
+        guard size <= Self.maximumFileBytes else {
+            throw BridgeFailure.error("size_limit",
+                                      "the file is larger than the \(Self.maximumFileBytes) byte limit")
         }
     }
 
@@ -280,6 +376,9 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     private func invoke(registration: ShortcutRegistration,
                         input: ValidatedInput,
                         context: BridgeOperationContext) async throws -> BridgeJSON {
+        // The pasteboard item of the run goes when the run ends, on every
+        // path out of it.
+        defer { clearClipboard() }
         if Task.isCancelled { throw BridgeFailure.cancelled }
         let callbackState = UUID().uuidString
         let url: URL?
@@ -291,6 +390,10 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
             let json = String(decoding: BridgeCanonicalJSON.encode(object), as: UTF8.self)
             url = Self.shortcutURL(name: registration.name, text: json,
                                    callbackState: callbackState)
+        case .file(let copyID, let name):
+            try await putFileOnClipboard(copyID: copyID, name: name, context: context)
+            url = Self.clipboardShortcutURL(name: registration.name,
+                                            callbackState: callbackState)
         }
 
         guard let url else {
@@ -377,6 +480,116 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                 "value": .string(result),
             ])
         }
+    }
+
+    // MARK: - The file handoff through the clipboard
+
+    /// The pasteboard item of one run, and the copy of the file it carries.
+    private struct ClipboardHandoff {
+        /// The count of the clipboard after LegHost's write.
+        let settledCount: Int
+        /// The staging directory of the operation, which holds the copy.
+        let stagingDirectory: URL
+    }
+
+    /// Puts the managed file on the clipboard.
+    ///
+    /// The item carries the content of the file under the type of the file,
+    /// and the name of the file as the name of the item. It registers no file
+    /// URL, so no path of the host leaves the app.
+    private func putFileOnClipboard(copyID: String, name: String,
+                                    context: BridgeOperationContext) async throws {
+        let managedRoot = context.paths.managedRoot
+        let limit = Self.maximumFileBytes
+        let staging = context.paths.staging
+        // The copy runs off the main actor: the file can be as large as the
+        // transfer limit of the bridge.
+        let staged: BridgeStagedFile = try await BridgeIO.run(deadline: context.deadline) { flag in
+            try BridgeFileSystem.withManagedCopy(managedRoot: managedRoot,
+                                                  copyID: copyID, name: name) { source in
+                let transfer = try BridgeTransfer(staging: staging, limit: limit, payloadName: name)
+                try transfer.appendAll(from: source.descriptor, flag: flag)
+                return try transfer.finish()
+            }
+        }
+        let before = clipboard.changeCount
+        clipboard.setItemProviders([Self.itemProvider(for: staged, name: name)],
+                                    localOnly: true,
+                                    expirationDate: context.deadline)
+        guard let settled = await settledClipboardCount(from: before, deadline: context.deadline) else {
+            // The clipboard did not take the item. The staged copy goes; the
+            // item is left to its expiry, in case the write lands late.
+            try? FileManager.default.removeItem(at: staging)
+            throw BridgeFailure.error("pasteboard_failed", "the clipboard did not take the file")
+        }
+        handoff = ClipboardHandoff(settledCount: settled, stagingDirectory: staging)
+    }
+
+    /// The item the clipboard holds for one file.
+    ///
+    /// The item carries the bytes of the file under the type of the file, and
+    /// the name of the file as the name of the item.
+    private static func itemProvider(for staged: BridgeStagedFile, name: String) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: contentTypeIdentifier(for: name),
+                                            visibility: .all) { completion in
+            let data = try? Data(contentsOf: staged.url)
+            completion(data, data == nil
+                       ? NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError)
+                       : nil)
+            return nil
+        }
+        provider.suggestedName = name
+        return provider
+    }
+
+    /// The type the item carries: the type of the file, or the type of plain
+    /// data when the name of the file says nothing.
+    private static func contentTypeIdentifier(for name: String) -> String {
+        let pathExtension = (name as NSString).pathExtension
+        guard !pathExtension.isEmpty, let type = UTType(filenameExtension: pathExtension) else {
+            return UTType.data.identifier
+        }
+        return type.identifier
+    }
+
+    /// Waits for the clipboard to take the item.
+    ///
+    /// The pasteboard increments the change count at the end of the event
+    /// loop, so a count read in the turn of the write is the count before
+    /// it. The wait ends when the count moves, or when the bound passes; it
+    /// does not end early when the task is cancelled, so a cancelled run
+    /// still knows what the clipboard holds.
+    private func settledClipboardCount(from before: Int, deadline: Date) async -> Int? {
+        let bound = min(Date().addingTimeInterval(Self.clipboardSettleSeconds), deadline)
+        while clipboard.changeCount == before {
+            if Date() >= bound { return nil }
+            await waitForMainQueue()
+        }
+        return clipboard.changeCount
+    }
+
+    /// Turns the main queue once, so the pasteboard can settle its change.
+    private func waitForMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.clipboardPollSeconds) {
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Removes the pasteboard item of the run.
+    ///
+    /// The item goes only when the clipboard still holds it: a clipboard
+    /// another app has written since is left alone. The staged copy goes
+    /// either way.
+    private func clearClipboard() {
+        guard let handoff else { return }
+        self.handoff = nil
+        if clipboard.changeCount == handoff.settledCount {
+            clipboard.clearItems()
+        }
+        try? FileManager.default.removeItem(at: handoff.stagingDirectory)
     }
 
     private func registerCallback(callbackState: String,

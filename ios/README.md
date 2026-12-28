@@ -366,7 +366,7 @@ part of the guest.
 
 The running iOS host implements the `shortcuts.invoke` capability. Open
 **Shortcuts settings**, enter the exact case-sensitive name of an existing
-Shortcut, and choose whether it accepts text or a JSON object. The
+Shortcut, and choose whether it accepts text, a JSON object, or a file. The
 host stores only this registration metadata. It never discovers, creates,
 edits, enables, schedules, or silently runs personal automations.
 
@@ -379,10 +379,15 @@ reason `shortcut_not_registered` plus the registration instructions.
 Every invocation shows a host confirmation containing the exact name and an
 input summary. The host then opens Apple's public
 `shortcuts://x-callback-url/run-shortcut` endpoint. Text and JSON inputs use
-`input=text` and `text`. File input is out of scope for this slice because
-Apple's public URL scheme has no documented file parameter; the follow-up is
-tracked in
-[#312](https://github.com/SHUKE-LABS/leg/issues/312). Text and JSON inputs and
+`input=text` and `text`. A file input uses `input=clipboard`: the guest names
+the file by the `copy_id` and the `relative_path` of a managed copy, the host
+copies it into its own staging area, and the host puts one local-only item on
+the clipboard for the Shortcuts app to read. The item carries the content of
+the file under the type of the file and the name of the file; it holds no path
+of the host. The confirmation names the file and says that the clipboard is
+overwritten. The item expires at the deadline of the request, and the host
+removes it when the run ends, unless another app has written to the clipboard
+since. Text and JSON inputs and
 callback results are capped at 32 KiB;
 callback waits are capped at 30 seconds.
 Callback URLs carry a host-generated one-time state value rather than the
@@ -391,7 +396,11 @@ The host returns structured `ok`, `denied`, `cancelled`, `unavailable`, or
 `error` statuses. Missing output,
 unknown Shortcut, and an unavailable Shortcuts app map to
 `error/missing_result`, `unavailable/shortcut_not_found`, and
-`unavailable/shortcuts_unavailable` respectively.
+`unavailable/shortcuts_unavailable` respectively. A file that is not a managed
+copy is `denied/invalid_selection`, a file over the 256 MiB transfer limit is
+`error/size_limit`, a copy that fails is `error/io_failure` or
+`error/insufficient_space`, and a clipboard that does not take the item is
+`error/pasteboard_failed`.
 
 An approved run opens the Shortcuts app, which puts LegHost in the background.
 The host holds the session there with a background task until the last pending

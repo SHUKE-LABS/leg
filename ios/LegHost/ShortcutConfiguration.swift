@@ -5,6 +5,7 @@ import Combine
 enum ShortcutInputKind: String, CaseIterable, Codable, Identifiable {
     case text
     case json
+    case file
 
     var id: String { rawValue }
 
@@ -12,6 +13,7 @@ enum ShortcutInputKind: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .text: return "Text"
         case .json: return "JSON"
+        case .file: return "File"
         }
     }
 
@@ -19,6 +21,7 @@ enum ShortcutInputKind: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .text: return "A bounded text value supplied by the guest."
         case .json: return "A bounded JSON object supplied by the guest."
+        case .file: return "A file of the guest workspace, handed over through the clipboard."
         }
     }
 }

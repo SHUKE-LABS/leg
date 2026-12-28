@@ -88,7 +88,8 @@ enforces the column as well: see [the preview rule](#the-preview-rule).
 
 The iOS host has a Shortcuts settings form where the user registers the exact,
 case-sensitive name of an existing Shortcut and declares one input kind:
-bounded text or a bounded JSON object. An unregistered name is rejected before
+bounded text, a bounded JSON object, or a file. An unregistered name is
+rejected before
 any URL is opened with
 `status=denied` and `reason=shortcut_not_registered`; the remediation tells the
 user to register the exact name. Registration stores only the name and input
@@ -109,10 +110,23 @@ callback to `cancelled/cancelled`, a missing Shortcut to
 Each callback URL carries a host-generated one-time state value, not the
 guest's predictable request id; unknown or stale callback states are ignored.
 
+A file input names a managed copy of the guest, by the `copy_id` and the
+`relative_path` the host issued, and uses `input=clipboard`: Apple's public
+URL scheme defines no file parameter, so the file travels through the
+clipboard. The host copies the file into its own staging area and puts one
+item on the clipboard that carries the content of the file under the type of
+the file and the name of the file. The item holds no path of the host, it is
+local only, and it expires at the deadline of the request. The confirmation
+names the file and says that the clipboard is overwritten. The host removes
+the item when the run ends, on every path out of it, unless another app has
+written to the clipboard since. The file is bounded by the 256 MiB transfer
+limit of the bridge: a file that is not a managed copy is
+`denied/invalid_selection`, a file over the limit is `error/size_limit`, a
+copy that fails is `error/io_failure` or `error/insufficient_space`, and a
+clipboard that does not take the item is `error/pasteboard_failed`.
+
 The host limits text and JSON input to 32 KiB, callback results to 32 KiB, and
-callback waits to 30 s. File input is out of scope for this slice because
-Apple's public URL scheme defines no file parameter; the follow-up is tracked
-in [issue #312](https://github.com/SHUKE-LABS/leg/issues/312).
+callback waits to 30 s.
 A run brings Apple's Shortcuts app to the front, so LegHost goes to the
 background. The host keeps the guest session up there while an approved run
 waits for its callback, for at most the callback wait and the background time
@@ -239,7 +253,7 @@ The reasons are grouped by the status they answer with:
 | `denied` | `user_refused`, `approval_unknown`, `approval_mismatch`, `approval_expired`, `approval_used`, `shortcut_not_registered`, `invalid_selection`, `duplicate_destination` |
 | `cancelled` | `cancelled` |
 | `unavailable` | `no_host_transport`, `host_unreachable`, `host_transport_unsupported`, `permission_denied`, `permission_restricted`, `permission_revoked`, `authorization_failed`, `capability_unsupported`, `picker_unavailable`, `shortcut_not_found`, `shortcuts_unavailable` |
-| `error` | `invalid_request`, `malformed_request`, `request_too_large`, `unsupported_version`, `invalid_request_id`, `unknown_field`, `unknown_capability`, `invalid_input`, `input_too_large`, `missing_field`, `invalid_path`, `invalid_approval_token`, `invalid_timeout`, `duplicate_request_id`, `state_unavailable`, `timeout`, `host_crashed`, `host_protocol_violation`, `transport_error`, `result_too_large`, `missing_result`, `shortcut_failed`, `invalid_shortcut_url`, `review_too_large`, `response_too_large`, `host_error`, `io_failure`, `insufficient_space`, `size_limit`, `asset_not_found` |
+| `error` | `invalid_request`, `malformed_request`, `request_too_large`, `unsupported_version`, `invalid_request_id`, `unknown_field`, `unknown_capability`, `invalid_input`, `input_too_large`, `missing_field`, `invalid_path`, `invalid_approval_token`, `invalid_timeout`, `duplicate_request_id`, `state_unavailable`, `timeout`, `host_crashed`, `host_protocol_violation`, `transport_error`, `result_too_large`, `missing_result`, `shortcut_failed`, `invalid_shortcut_url`, `pasteboard_failed`, `review_too_large`, `response_too_large`, `host_error`, `io_failure`, `insufficient_space`, `size_limit`, `asset_not_found` |
 
 The Photos and Files host answers with these reasons of its own:
 
