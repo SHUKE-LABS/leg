@@ -540,6 +540,15 @@ jobs:
             --supervisor-bin companions/target/debug/leg-ui-supervisor \
             --web-bin companions/target/debug/leg-web
 
+      - name: TUI startup resize PTY smoke
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
+        shell: bash
+        run: |
+          /tmp/leg-pty-test-venv/bin/python companions/leg-tui/tests/startup_resize_smoke.py \
+            --tui-bin companions/target/debug/leg-tui \
+            --leg-bin target/debug/leg \
+            --supervisor-bin companions/target/debug/leg-ui-supervisor
+
       - name: TUI native PTY smoke with a slow first provider chunk
         if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
         shell: bash
