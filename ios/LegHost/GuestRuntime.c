@@ -12,7 +12,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -913,6 +915,24 @@ static void check_task_release(struct task *task, struct task *previous) {
     unlock(&pids_lock);
 }
 
+/* Makes a group of the guest for a check. Returns NULL when it could not be
+ * made. */
+static struct tgroup *check_group_new(void) {
+    struct tgroup *group = calloc(1, sizeof(*group));
+    if (group == NULL)
+        return NULL;
+    list_init(&group->threads);
+    list_init(&group->session);
+    list_init(&group->pgroup);
+    lock_init(&group->lock);
+    cond_init(&group->child_exit);
+    cond_init(&group->stopped_cond);
+    /* A check that gives the guest files needs the group to hold them, so
+     * the limit of the files of the group is not zero. */
+    group->limits[RLIMIT_NOFILE_] = (struct rlimit_) {.cur = 1024, .max = 1024};
+    return group;
+}
+
 /* The guest page of the futex check: the futex word, the deadline and the
  * time the guest clock shows. */
 #define FUTEX_CHECK_PAGE 0x10000
@@ -1239,17 +1259,11 @@ int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_
                                   int *cwd_result) {
     struct proc_dir_entry *stat = proc_check_entry("stat");
     struct proc_dir_entry *cwd = proc_check_entry("cwd");
-    struct tgroup *group = calloc(1, sizeof(*group));
+    struct tgroup *group = check_group_new();
     if (stat == NULL || cwd == NULL || group == NULL || size == 0) {
         free(group);
         return 1;
     }
-    list_init(&group->threads);
-    list_init(&group->session);
-    list_init(&group->pgroup);
-    lock_init(&group->lock);
-    cond_init(&group->child_exit);
-    cond_init(&group->stopped_cond);
 
     /* The threads share what the threads of a guest share, so the exit of
      * the leader leaves the resources to the other thread. */
@@ -1313,6 +1327,338 @@ out:
     task_destroy(threads[1]);
     unlock(&pids_lock);
     free(group);
+    return result;
+}
+
+/* The page of the guest that holds the code of the threads of the check. */
+#define SIGNAL_EXIT_CHECK_PAGE 0x13000
+#define SIGNAL_EXIT_CHECK_CODE (SIGNAL_EXIT_CHECK_PAGE << PAGE_BITS)
+#define SIGNAL_EXIT_CHECK_BUFFER (SIGNAL_EXIT_CHECK_CODE + 0x200)
+/* The time the parent waits for the group of the guest to end. */
+#define SIGNAL_EXIT_CHECK_LIMIT_MS 5000
+/* The time the parent waits after the reader of the guest announced itself.
+ * The reader has nothing else to do than to wait for the data of its pipe,
+ * so the wait ends with the reader inside the read of the host. */
+#define SIGNAL_EXIT_CHECK_SETTLE_MS 100
+
+/* The system calls of the guest that the check uses. */
+#define GUEST_SYS_EXIT 1
+#define GUEST_SYS_READ 3
+#define GUEST_SYS_WRITE 4
+#define GUEST_SYS_EXIT_GROUP 252
+
+/* Writes the code of one system call of the guest.
+ *
+ * The number of the call is in eax, the arguments are in ebx, ecx and edx,
+ * and the call is made with int 0x80. */
+static size_t signal_exit_check_call(uint8_t *code, int number, int arg0,
+                                      uint32_t arg1, int arg2) {
+    static const uint8_t registers[4] = {0xb8, 0xbb, 0xb9, 0xba};
+    uint32_t values[4] = {(uint32_t) number, (uint32_t) arg0, arg1, (uint32_t) arg2};
+    size_t offset = 0;
+    for (int index = 0; index < 4; index++) {
+        code[offset++] = registers[index];
+        code[offset++] = values[index] & 0xff;
+        code[offset++] = (values[index] >> 8) & 0xff;
+        code[offset++] = (values[index] >> 16) & 0xff;
+        code[offset++] = (values[index] >> 24) & 0xff;
+    }
+    code[offset++] = 0xcd;
+    code[offset++] = 0x80;
+    return offset;
+}
+
+/* A task of the guest with its own address space, its own files and its own
+ * signals. */
+static struct task *signal_exit_check_task(struct tgroup *group, struct task *parent) {
+    struct task *task = task_create_(parent);
+    if (task == NULL)
+        return NULL;
+    struct mm *mm = mm_new();
+    if (mm == NULL)
+        goto fail;
+    task_set_mm(task, mm);
+    task->fs = fs_info_new();
+    if (task->fs == NULL)
+        goto fail;
+    /* The task needs a working directory, so the release of the files of the
+     * task has something to close. */
+    struct fd *root = adhoc_fd_create(&realfs_fdops);
+    if (root == NULL)
+        goto fail;
+    root->real_fd = -1;
+    root->stat.rdev = dev_make(0, 0);
+    task->fs->root = root;
+    task->fs->pwd = fd_retain(root);
+    task->sighand = sighand_new();
+    if (task->sighand == NULL)
+        goto fail;
+    task->group = group;
+    lock(&pids_lock);
+    list_add_tail(&group->threads, &task->group_links);
+    unlock(&pids_lock);
+    return task;
+
+fail:
+    if (task->fs != NULL)
+        fs_info_release(task->fs);
+    if (task->mm != NULL)
+        mm_release(task->mm);
+    if (task->sighand != NULL)
+        sighand_release(task->sighand);
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
+    return NULL;
+}
+
+/* Releases a task of the guest that never ran.
+ *
+ * The kernel releases the tasks that ran themselves, so a task that never ran
+ * is released by the check. */
+static void signal_exit_check_release(struct task *task) {
+    if (task == NULL)
+        return;
+    struct fdtable *files = task_detach_files(task);
+    if (files != NULL)
+        fdtable_release(files);
+    if (task->mm != NULL)
+        mm_release(task->mm);
+    if (task->fs != NULL)
+        fs_info_release(task->fs);
+    if (task->sighand != NULL)
+        sighand_release(task->sighand);
+    lock(&pids_lock);
+    list_remove(&task->group_links);
+    task_destroy(task);
+    unlock(&pids_lock);
+}
+
+/* Puts the code of the guest into the page of the task. */
+static bool signal_exit_check_code(struct task *task, const uint8_t *code, size_t length) {
+    write_wrlock(&task->mem->lock);
+    int err = pt_map_nothing(task->mem, SIGNAL_EXIT_CHECK_PAGE, 1, P_READ | P_WRITE);
+    write_wrunlock(&task->mem->lock);
+    if (err < 0)
+        return false;
+    struct task *previous = current;
+    current = task;
+    int failed = user_write(SIGNAL_EXIT_CHECK_CODE, code, length);
+    current = previous;
+    if (failed)
+        return false;
+    task->cpu.eip = SIGNAL_EXIT_CHECK_CODE;
+    return true;
+}
+
+/* The check of a guest that waits for data while the signal of the host is
+ * blocked.
+ *
+ * The kernel interrupts the thread of a task with SIGUSR1 of the host when a
+ * signal of the guest arrives for it, so a task that waits in a read of the
+ * host wakes up when the guest is killed. A thread of the host that blocks
+ * SIGUSR1 passes that mask to the threads it starts, and the threads of the
+ * guest are started by the thread that starts the guest: a guest thread that
+ * waits for data waits for ever when that thread blocks the signal.
+ *
+ * The check starts a guest from a thread that blocks SIGUSR1. The guest has
+ * two tasks: a reader that announces itself and then waits in a read on an
+ * open, empty pipe, and a leader that ends the group of the guest. The group
+ * of the guest ends when its last task is gone, so the parent of the check
+ * sees the exit of the guest only when the reader died with the leader.
+ *
+ * The result is 0 when the exit was seen within five seconds, and 1 when it
+ * was not. */
+int guest_runtime_check_blocked_signal_exit(void) {
+    int result = 1;
+
+    /* The kernel interrupts the thread of a task with a signal of the host
+     * when a signal of the guest arrives for it, so the host needs the
+     * handler of that signal. */
+    establish_signal_handlers();
+
+    /* The host starts the guest on a thread that blocks SIGUSR1: the threads
+     * of the guest inherit that mask. */
+    sigset_t sigusr1;
+    sigset_t previous;
+    sigemptyset(&sigusr1);
+    sigaddset(&sigusr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &sigusr1, &previous);
+
+    int data_pipe[2] = {-1, -1};
+    int ready_pipe[2] = {-1, -1};
+    struct tgroup *group = NULL;
+    struct tgroup *parent_group = NULL;
+    struct task *parent = NULL;
+    struct task *leader = NULL;
+    struct task *reader = NULL;
+    bool group_ended = false;
+    bool reader_started = false;
+
+    if (pipe(data_pipe) != 0 || pipe(ready_pipe) != 0)
+        goto out;
+    group = check_group_new();
+    parent_group = check_group_new();
+    if (group == NULL || parent_group == NULL)
+        goto out;
+
+    /* The leader of the group of the guest has a parent, or the exit of the
+     * group would take the host down with it. */
+    parent = task_create_(NULL);
+    if (parent == NULL)
+        goto out;
+    parent->group = parent_group;
+    parent_group->leader = parent;
+    parent->sighand = sighand_new();
+
+    leader = signal_exit_check_task(group, parent);
+    if (leader == NULL)
+        goto out;
+    group->leader = leader;
+    leader->tgid = leader->pid;
+    reader = signal_exit_check_task(group, parent);
+    if (reader == NULL)
+        goto out;
+    reader->tgid = leader->pid;
+
+    /* The files of the reader: the pipe it waits for, and the pipe it
+     * announces itself in. */
+    struct fdtable *reader_files = fdtable_new(8);
+    if (IS_ERR(reader_files))
+        goto out;
+    reader->files = reader_files;
+    struct task *previous_current = current;
+    current = reader;
+    struct fd *data_fd = adhoc_fd_create(&realfs_fdops);
+    if (data_fd == NULL) {
+        current = previous_current;
+        goto out;
+    }
+    data_fd->real_fd = data_pipe[0];
+    /* The end of the pipe belongs to the file of the reader now: the file
+     * closes it when the task lets go of its files, and the check must not
+     * close it a second time. */
+    data_pipe[0] = -1;
+    data_fd->stat.rdev = dev_make(0, 0);
+    int data_number = f_install(data_fd, 0);
+    struct fd *ready_fd = adhoc_fd_create(&realfs_fdops);
+    if (ready_fd == NULL) {
+        current = previous_current;
+        goto out;
+    }
+    ready_fd->real_fd = ready_pipe[1];
+    ready_pipe[1] = -1;
+    ready_fd->stat.rdev = dev_make(0, 0);
+    int ready_number = f_install(ready_fd, 0);
+    current = previous_current;
+    if (data_number < 0 || ready_number < 0)
+        goto out;
+
+    /* The code of the reader: it announces itself, waits for data that never
+     * comes, and ends when the host closes the pipe. */
+    /* Every call of the guest takes 22 bytes, and the reader makes three of
+     * them. */
+    uint8_t code[96];
+    size_t length = 0;
+    length += signal_exit_check_call(code + length, GUEST_SYS_WRITE, ready_number,
+                                      SIGNAL_EXIT_CHECK_BUFFER, 1);
+    length += signal_exit_check_call(code + length, GUEST_SYS_READ, data_number,
+                                      SIGNAL_EXIT_CHECK_BUFFER, 1);
+    length += signal_exit_check_call(code + length, GUEST_SYS_EXIT, 0, 0, 0);
+    if (!signal_exit_check_code(reader, code, length))
+        goto out;
+
+    /* The code of the leader: it ends the group of the guest. */
+    length = signal_exit_check_call(code, GUEST_SYS_EXIT_GROUP, 0, 0, 0);
+    if (!signal_exit_check_code(leader, code, length))
+        goto out;
+
+    /* The guest starts: the reader first, so it is inside its read before
+     * the leader ends the group. Both tasks run in the thread of the kernel,
+     * so both of them take the mask of this thread. */
+    task_start(reader);
+    reader_started = true;
+
+    struct pollfd poll_fd = {.fd = ready_pipe[0], .events = POLLIN};
+    if (poll(&poll_fd, 1, SIGNAL_EXIT_CHECK_LIMIT_MS) != 1)
+        goto out;
+    char byte = 0;
+    if (read(ready_pipe[0], &byte, 1) != 1)
+        goto out;
+    usleep(SIGNAL_EXIT_CHECK_SETTLE_MS * 1000);
+
+    task_start(leader);
+
+    /* The parent sees the exit of the guest when the leader of the group is
+     * a zombie: the group ended, so the reader died with it. */
+    bool ended = false;
+    for (int waited_ms = 0; waited_ms < SIGNAL_EXIT_CHECK_LIMIT_MS; waited_ms++) {
+        lock(&pids_lock);
+        ended = leader->zombie;
+        unlock(&pids_lock);
+        if (ended)
+            break;
+        usleep(1000);
+    }
+    result = ended ? 0 : 1;
+
+out:
+    /* The reader of the guest waits for data that never comes: the pipe is
+     * closed, so the wait ends, the kill of the group is delivered and the
+     * task ends. */
+    if (data_pipe[1] >= 0) {
+        close(data_pipe[1]);
+        data_pipe[1] = -1;
+    }
+    for (int waited_ms = 0; waited_ms < 2000; waited_ms++) {
+        lock(&pids_lock);
+        group_ended = group != NULL && list_empty(&group->threads);
+        unlock(&pids_lock);
+        if (group_ended)
+            break;
+        usleep(1000);
+    }
+    /* The ends that the reader did not take belong to the check. */
+    if (data_pipe[0] >= 0)
+        close(data_pipe[0]);
+    if (ready_pipe[0] >= 0)
+        close(ready_pipe[0]);
+    if (ready_pipe[1] >= 0)
+        close(ready_pipe[1]);
+
+    bool tasks_gone = false;
+    if (!reader_started) {
+        /* The reader of the guest never ran, so the check holds the tasks of
+         * the guest: it ends them itself. */
+        signal_exit_check_release(reader);
+        signal_exit_check_release(leader);
+        tasks_gone = true;
+    } else if (group_ended) {
+        /* The kernel let the tasks of the guest go: the reader ended itself,
+         * and the leader is the only task of the group that the kernel does
+         * not destroy, because the parent of the guest never reaps it. */
+        lock(&pids_lock);
+        task_destroy(leader);
+        unlock(&pids_lock);
+        tasks_gone = true;
+    } else {
+        /* The reader of the guest still runs: it uses the group of the guest,
+         * the leader of the group and the parent of the leader, so none of
+         * them is let go here. */
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR,
+                         "[LegHost] the guest of the check did not end");
+    }
+    if (tasks_gone) {
+        if (parent != NULL) {
+            sighand_release(parent->sighand);
+            lock(&pids_lock);
+            task_destroy(parent);
+            unlock(&pids_lock);
+        }
+        free(parent_group);
+        free(group);
+    }
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
     return result;
 }
 #endif
