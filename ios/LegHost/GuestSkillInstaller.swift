@@ -116,6 +116,7 @@ final class GuestSkillInstaller {
     /// Installs the bundled package, after finishing an interrupted install.
     @discardableResult
     func install() throws -> GuestSkillInstallOutcome {
+        defer { removeEmptyWorkDirectory() }
         try recover()
         let bundled = try readBundledPackage()
 
@@ -176,6 +177,7 @@ final class GuestSkillInstaller {
     /// outside the installer's own directory is.
     func recover() throws {
         guard fileType(workDirectory.path) == .directory else { return }
+        defer { removeEmptyWorkDirectory() }
         try removeOwned(journalTemporary)
         guard let record = readJournal() else {
             // Without a journal, or with one that cannot be read, nothing
@@ -213,6 +215,16 @@ final class GuestSkillInstaller {
             try removeOwned(journal)
             try syncDirectory(workDirectory)
         }
+    }
+
+    /// Removes the installer's own directory once nothing is staged in it.
+    ///
+    /// The guest has no entry for the directory, so it cannot see or remove
+    /// it, and a leftover makes `rm -r ~/.agents` fail in the guest. `rmdir`
+    /// keeps a directory that still holds the journal of an interrupted
+    /// install.
+    private func removeEmptyWorkDirectory() {
+        rmdir(workDirectory.path)
     }
 
     /// Removes the replaced package and the journal of a committed install.

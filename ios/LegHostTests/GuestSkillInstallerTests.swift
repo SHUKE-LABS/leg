@@ -59,10 +59,12 @@ final class GuestSkillInstallerTests: XCTestCase {
         try BridgeCanonicalJSON.parse(Data(contentsOf: target.appendingPathComponent(".leg-manifest.json")))
     }
 
-    /// The installer leaves nothing of its own behind once an install ended.
+    /// The installer leaves nothing of its own behind once an install ended,
+    /// not even its empty directory: the guest cannot see it, and could not
+    /// delete `~/.agents` around it.
     private func assertNoStaging(file: StaticString = #filePath, line: UInt = #line) {
-        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: workDirectory.path)) ?? []
-        XCTAssertEqual(leftovers, [], file: file, line: line)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDirectory.path),
+                       "the installer left its directory", file: file, line: line)
     }
 
     private func assertInstalled(version: String, body: String,
@@ -108,6 +110,13 @@ final class GuestSkillInstallerTests: XCTestCase {
         let before = try Data(contentsOf: target.appendingPathComponent(".leg-manifest.json"))
         XCTAssertEqual(try installer().install(), .unchanged)
         XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent(".leg-manifest.json")), before)
+        assertNoStaging()
+    }
+
+    func testAnInstallRemovesTheEmptyDirectoryAnEarlierHostLeft() throws {
+        try installer().install()
+        try FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: false)
+        XCTAssertEqual(try installer().install(), .unchanged)
         assertNoStaging()
     }
 
