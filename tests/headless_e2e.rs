@@ -8,18 +8,20 @@
 //! well as what it did on disk. No live provider is contacted; every run gets
 //! its own temp working directory.
 
-#[cfg(target_os = "linux")]
-use std::io::BufRead;
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{
+    PausedSseServer, fixture_dir, leg, read_request_body, spawn_paused_sse_server, sse_event,
+};
 use leg::tools::tool_round_limit_warning;
 use serde_json::Value;
 
@@ -453,62 +455,6 @@ fn spawn_counting_sse_server() -> (String, Arc<Mutex<Vec<String>>>, thread::Join
     (format!("http://{addr}"), requests, server)
 }
 
-struct PausedSseServer {
-    base_url: String,
-    requests: Arc<Mutex<Vec<String>>>,
-    first_chunk_sent: mpsc::Receiver<()>,
-    continue_stream: mpsc::Sender<()>,
-    server: thread::JoinHandle<()>,
-}
-
-fn spawn_paused_sse_server(first_body: String, rest_body: String) -> PausedSseServer {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind paused SSE server");
-    let addr = listener.local_addr().expect("local addr");
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&requests);
-    let (first_sent, first_received) = mpsc::channel();
-    let (continue_stream, continue_received) = mpsc::channel();
-
-    let server = thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let Some(request) = read_request_body(&mut stream) else {
-            return;
-        };
-        captured.lock().unwrap().push(request);
-        let content_length = first_body.len() + rest_body.len();
-        let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
-        );
-        if stream.write_all(headers.as_bytes()).is_err()
-            || stream.write_all(first_body.as_bytes()).is_err()
-            || stream.flush().is_err()
-        {
-            return;
-        }
-        let _ = first_sent.send(());
-        let _ = continue_received.recv_timeout(Duration::from_secs(10));
-        let _ = stream.write_all(rest_body.as_bytes());
-        let _ = stream.flush();
-    });
-
-    PausedSseServer {
-        base_url: format!("http://{addr}"),
-        requests,
-        first_chunk_sent: first_received,
-        continue_stream,
-        server,
-    }
-}
-
-fn sse_event(name: &str, data: Value) -> String {
-    format!(
-        "event: {name}\ndata: {}\n\n",
-        serde_json::to_string(&data).expect("serialize SSE event")
-    )
-}
-
 fn sse_text_reply(text: &str) -> String {
     sse_text_reply_with_stop_reason(text, "end_turn")
 }
@@ -696,27 +642,6 @@ fn sse_text_tool_reply(text: &str) -> String {
         "message_stop",
         serde_json::json!({"type": "message_stop"}),
     ));
-    reply
-}
-
-#[cfg(target_os = "linux")]
-fn sse_text_bash_reply(text: &str) -> String {
-    let mut reply = sse_text_tool_reply(text).replace("\"name\":\"read\"", "\"name\":\"bash\"");
-    let previous = serde_json::to_string(&serde_json::json!({"path": "notes.txt"}))
-        .expect("serialize prior tool input");
-    let next = serde_json::to_string(&serde_json::json!({
-        "command": "touch dispatched.txt"
-    }))
-    .expect("serialize bash input");
-    let previous_field = format!(
-        "\"partial_json\":{}",
-        serde_json::to_string(&previous).expect("escape prior tool input")
-    );
-    let next_field = format!(
-        "\"partial_json\":{}",
-        serde_json::to_string(&next).expect("escape bash input")
-    );
-    reply = reply.replace(&previous_field, &next_field);
     reply
 }
 
@@ -1233,49 +1158,6 @@ fn spawn_request_probe() -> RequestProbe {
     (format!("http://{addr}"), requests, stop, server)
 }
 
-/// Reads one HTTP/1.1 request and returns its `Content-Length` body.
-fn read_request_body(stream: &mut impl Read) -> Option<String> {
-    let mut buf = [0u8; 8192];
-    let mut received = Vec::new();
-    let header_end = loop {
-        if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => received.extend_from_slice(&buf[..n]),
-        }
-    };
-
-    let headers = String::from_utf8_lossy(&received[..header_end]);
-    let content_length: usize = headers
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().ok())?
-        })
-        .unwrap_or(0);
-
-    while received.len() - header_end < content_length {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => received.extend_from_slice(&buf[..n]),
-        }
-    }
-    Some(String::from_utf8_lossy(&received[header_end..]).into_owned())
-}
-
-/// A fresh temp working directory holding `notes.txt` = `TODO\n`.
-fn fixture_dir(tag: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("leg-e2e-{tag}-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create fixture dir");
-    std::fs::write(dir.join("notes.txt"), "TODO\n").expect("write fixture file");
-    dir
-}
-
 fn write_skill_package(cwd: &Path, description: &str, body: &str, resource: &str) -> PathBuf {
     let package = cwd.join(".agents/skills/writer");
     std::fs::create_dir_all(package.join("references")).expect("create Skill package");
@@ -1300,44 +1182,6 @@ fn write_pretool_hook(cwd: &Path, body: &str) -> PathBuf {
     permissions.set_mode(0o700);
     std::fs::set_permissions(&path, permissions).expect("make pre-tool hook executable");
     path
-}
-
-/// A `leg` command running in `cwd` against the fake provider at `base_url`.
-fn leg(cwd: &Path, base_url: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_leg"));
-    // Avoid inheriting developer-installed Skills into prompt assertions.
-    let isolated_home = cwd.join(".test-home");
-    cmd.current_dir(cwd)
-        .env("HOME", &isolated_home)
-        .env("USERPROFILE", &isolated_home)
-        .env("CODEX_HOME", isolated_home.join(".codex"))
-        .env("LEG_HOOKS_CONFIG", empty_hooks_config_path())
-        .env("ANTHROPIC_API_KEY", "test-key")
-        .env("ANTHROPIC_BASE_URL", base_url)
-        .env("LEG_MODEL", "claude-test-model")
-        .env("LEG_THINKING", "off")
-        .env("LEG_CONTEXT_WINDOW_TOKENS", "200000")
-        .env("LEG_TIMEOUT_SECS", "5")
-        .env_remove("LEG_EVENT_LOG")
-        .env_remove("LEG_SYSTEM_PROMPT")
-        .env_remove("LEG_PRETOOL_HOOK")
-        .env_remove("LEG_CONTEXT_RESERVE_TOKENS")
-        .env_remove("LEG_CONTEXT_KEEP_RECENT_TOKENS");
-    cmd
-}
-
-/// An explicit empty config keeps subprocess tests independent of a developer's
-/// project or per-user hook files. Hook-specific tests can override this env var.
-fn empty_hooks_config_path() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let path =
-            std::env::temp_dir().join(format!("leg-e2e-empty-hooks-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"version":1,"hooks":[]}"#)
-            .expect("write isolated empty hooks config");
-        path
-    })
-    .clone()
 }
 
 fn openai_leg(cwd: &Path, base_url: &str, provider: &str) -> Command {
@@ -3343,85 +3187,6 @@ fn activated_skill_content_stays_out_of_session_history_and_resumed_trails() {
 
         std::fs::remove_dir_all(&cwd).ok();
     }
-}
-
-// On Apple targets, pipe creation and close-on-exec setup can race with child
-// processes spawned by parallel tests, making this broken-pipe timing flaky.
-#[cfg(target_os = "linux")]
-#[test]
-fn exchange_stream_json_broken_stdout_stops_before_tool_dispatch() {
-    let full_reply = sse_text_bash_reply("before tool");
-    let split_marker = "event: content_block_stop\n";
-    let split_at = full_reply
-        .find(split_marker)
-        .expect("mixed reply has text block stop");
-    let PausedSseServer {
-        base_url,
-        requests,
-        first_chunk_sent,
-        continue_stream,
-        server,
-    } = spawn_paused_sse_server(
-        full_reply[..split_at].to_string(),
-        full_reply[split_at..].to_string(),
-    );
-    let cwd = fixture_dir("exchange-stream-broken-pipe");
-    let mut command = leg(&cwd, &base_url);
-    command.arg("exchange").arg("--stream-json");
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn leg");
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(b"hello\n")
-        .expect("write request");
-    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut start_line = String::new();
-    stdout
-        .read_line(&mut start_line)
-        .expect("read flushed turn_start");
-    let start: Value = serde_json::from_str(&start_line).expect("turn_start is JSON");
-    assert_eq!(start["event"], "turn_start");
-    assert!(
-        first_chunk_sent
-            .recv_timeout(Duration::from_secs(5))
-            .is_ok()
-    );
-    let mut text_delta_line = String::new();
-    stdout
-        .read_line(&mut text_delta_line)
-        .expect("read flushed text delta");
-    let text_delta: Value = serde_json::from_str(&text_delta_line).expect("text delta is JSON");
-    assert_eq!(text_delta["event"], "text_delta");
-    assert_eq!(text_delta["text"], "before tool");
-
-    drop(stdout);
-    let _ = continue_stream.send(());
-    let output = child.wait_with_output().expect("wait for broken-pipe exit");
-    server.join().expect("join paused SSE server");
-
-    assert!(
-        !output.status.success(),
-        "broken stdout must fail the exchange"
-    );
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    assert!(
-        !cwd.join("dispatched.txt").exists(),
-        "no tool may dispatch after its stream consumer closes; status={:?}, stdout={:?}, stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !output.stderr.is_empty(),
-        "broken stdout error reaches stderr"
-    );
-    std::fs::remove_dir_all(&cwd).ok();
 }
 
 #[test]
