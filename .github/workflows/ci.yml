@@ -759,6 +759,7 @@ jobs:
             device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-12
             tests: >-
               testTheSuccessScenarioCompletesOneTurn
+              testTheRelaunchKeepsTheWorkspaceTheTrailAndTheRequests
               testTheStoppedGuestCannotWriteAfterManyRetries
     name: ios-bridge-lifecycle (${{ matrix.shard }})
     steps:
