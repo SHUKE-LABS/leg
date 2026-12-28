@@ -607,6 +607,18 @@ ten seconds in CI). It reproduces the slow-runner case where the first visible
 text arrives long after the request, which the suite's screen-event waits now
 allow for.
 
+`startup_resize_smoke.py` pauses the PTY output right after the alternate screen
+opens. It checks that a resize in that gap redraws the first screen at the new
+size without a key, and that Esc typed during the pause or before the start still
+opens the workspace screen. It runs on Linux only:
+
+```sh
+/tmp/leg-pty-test-venv/bin/python companions/leg-tui/tests/startup_resize_smoke.py \
+  --tui-bin companions/target/debug/leg-tui \
+  --leg-bin target/debug/leg \
+  --supervisor-bin companions/target/debug/leg-ui-supervisor
+```
+
 Issue #183 adds a native Linux/Windows paired responsiveness gate and a Windows
 ConPTY behavior harness. The gate records its 30-second idle CPU counters and
 keeps native core/controller failures unmet until fixed or tracked by a linked

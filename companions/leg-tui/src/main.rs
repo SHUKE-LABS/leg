@@ -159,6 +159,10 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     require_interactive_terminal()?;
     let signals = ProcessSignals::install()?;
     let _terminal_guard = TerminalGuard::enter()?;
+    // The first poll registers crossterm's SIGWINCH handler. Without it, a resize
+    // before the main loop polls is lost and the first screen keeps the old size.
+    // An event found here stays queued for the main loop.
+    event::poll(Duration::ZERO)?;
     let catalog = SessionCatalog::open(SessionCatalogConfig {
         leg_bin: args.leg_bin,
         supervisor_bin: args.supervisor_bin,
