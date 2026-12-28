@@ -1433,72 +1433,76 @@ release_third_party_notices_check() {
     return "${status}"
 }
 
-release_web_trial_notices_generate() {
-    local repo_root target="${1:-}" metadata_dir="" manifest="" status=0
-    repo_root="$(release_repo_root)" || return 1
+# Renders the notices of one binary bundle: the crates of each manifest under
+# the repository root, resolved for one target.
+release_bundle_notices_generate() {
+    local repo_root="${1:-}" target="${2:-}" title="${3:-}" scope="${4:-}" generated_by="${5:-}"
+    local metadata_dir="" manifest="" index=0 status=0
     local -a metadata_paths=()
-    local -a manifests=(
-        "${repo_root}/Cargo.toml"
-        "${repo_root}/companions/leg-ui-client/Cargo.toml"
-        "${repo_root}/companions/leg-web/Cargo.toml"
-    )
+    shift 5
 
-    [[ -n "${target}" ]] || {
-        printf 'release: Web trial notices require a Rust target triple\n' >&2
-        return 1
-    }
     metadata_dir="$(mktemp -d)" || return 1
-    for index in "${!manifests[@]}"; do
-        manifest="${manifests[index]}"
+    for manifest in "$@"; do
         cargo metadata --locked --format-version 1 --filter-platform "${target}" \
-            --manifest-path "${manifest}" >"${metadata_dir}/${index}.json" || status="$?"
+            --manifest-path "${repo_root}/${manifest}" >"${metadata_dir}/${index}.json" || status="$?"
         (( status == 0 )) || break
         metadata_paths+=("${metadata_dir}/${index}.json")
+        index=$((index + 1))
     done
     if (( status == 0 )); then
         release_third_party_notices_render "${repo_root}/THIRD_PARTY_LICENSES" \
-            --bundle \
-            'leg Web trial bundle' \
-            'the leg, leg-web, and leg-ui-supervisor binaries in the leg Web trial bundle' \
-            "scripts/release.sh web-trial-notices ${target}" \
+            --bundle "${title}" "${scope}" "${generated_by}" \
             "${metadata_paths[@]}" || status="$?"
     fi
     rm -rf -- "${metadata_dir}"
     return "${status}"
 }
 
-release_tui_trial_notices_generate() {
-    local repo_root target="${1:-}" metadata_dir="" manifest="" status=0
+release_web_trial_notices_generate() {
+    local repo_root target="${1:-}"
     repo_root="$(release_repo_root)" || return 1
-    local -a metadata_paths=()
-    local -a manifests=(
-        "${repo_root}/Cargo.toml"
-        "${repo_root}/companions/leg-ui-client/Cargo.toml"
-        "${repo_root}/companions/leg-tui/Cargo.toml"
-    )
+
+    [[ -n "${target}" ]] || {
+        printf 'release: Web trial notices require a Rust target triple\n' >&2
+        return 1
+    }
+    release_bundle_notices_generate "${repo_root}" "${target}" \
+        'leg Web trial bundle' \
+        'the leg, leg-web, and leg-ui-supervisor binaries in the leg Web trial bundle' \
+        "scripts/release.sh web-trial-notices ${target}" \
+        Cargo.toml companions/leg-ui-client/Cargo.toml companions/leg-web/Cargo.toml
+}
+
+release_tui_trial_notices_generate() {
+    local repo_root target="${1:-}"
+    repo_root="$(release_repo_root)" || return 1
 
     [[ -n "${target}" ]] || {
         printf 'release: TUI trial notices require a Rust target triple\n' >&2
         return 1
     }
-    metadata_dir="$(mktemp -d)" || return 1
-    for index in "${!manifests[@]}"; do
-        manifest="${manifests[index]}"
-        cargo metadata --locked --format-version 1 --filter-platform "${target}" \
-            --manifest-path "${manifest}" >"${metadata_dir}/${index}.json" || status="$?"
-        (( status == 0 )) || break
-        metadata_paths+=("${metadata_dir}/${index}.json")
-    done
-    if (( status == 0 )); then
-        release_third_party_notices_render "${repo_root}/THIRD_PARTY_LICENSES" \
-            --bundle \
-            'leg TUI trial bundle' \
-            'the leg, leg-tui, and leg-ui-supervisor binaries in the leg TUI trial bundle' \
-            "scripts/release.sh tui-trial-notices ${target}" \
-            "${metadata_paths[@]}" || status="$?"
-    fi
-    rm -rf -- "${metadata_dir}"
-    return "${status}"
+    release_bundle_notices_generate "${repo_root}" "${target}" \
+        'leg TUI trial bundle' \
+        'the leg, leg-tui, and leg-ui-supervisor binaries in the leg TUI trial bundle' \
+        "scripts/release.sh tui-trial-notices ${target}" \
+        Cargo.toml companions/leg-ui-client/Cargo.toml companions/leg-tui/Cargo.toml
+}
+
+# The notices of the guest programs in the iOS app. The app pins a released
+# bundle, so the source root is an export of that release tag.
+release_ish_mobile_notices_generate() {
+    local target="${1:-}" repo_root="${2:-}"
+
+    [[ -n "${target}" ]] || {
+        printf 'release: iOS guest notices require a Rust target triple\n' >&2
+        return 1
+    }
+    [[ -n "${repo_root}" ]] || repo_root="$(release_repo_root)" || return 1
+    release_bundle_notices_generate "${repo_root}" "${target}" \
+        'leg iOS guest bundle' \
+        'the leg, leg-tui, leg-ui-supervisor, and leg-bridge binaries in the leg iOS guest bundle' \
+        "scripts/release.sh ish-mobile-notices ${target}" \
+        Cargo.toml companions/leg-ui-client/Cargo.toml companions/leg-tui/Cargo.toml
 }
 
 release_npm_write_root_manifest() {
@@ -2408,6 +2412,7 @@ usage:
   scripts/release.sh verify-third-party-notices
   scripts/release.sh web-trial-notices <target-triple>
   scripts/release.sh tui-trial-notices <target-triple>
+  scripts/release.sh ish-mobile-notices <target-triple> [source-root]
 EOF
 }
 
@@ -2505,6 +2510,9 @@ release_main() {
             ;;
         tui-trial-notices)
             release_tui_trial_notices_generate "${1:-}"
+            ;;
+        ish-mobile-notices)
+            release_ish_mobile_notices_generate "${1:-}" "${2:-}"
             ;;
         *)
             release_usage

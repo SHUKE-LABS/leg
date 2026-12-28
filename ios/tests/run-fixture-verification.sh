@@ -33,7 +33,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BUNDLE_ID="com.shukelabs.leg.ioshost"
+BUNDLE_ID="com.shukelabs.leg"
 SENTINEL="IOS_FIXTURE_CREDENTIAL_SENTINEL"
 SETUP_TEST="LegHostUITests/LegHostFixtureUITests/testTheProviderSetupSavesAndStartsTheFixture"
 PROVIDER_ERROR_TEST="LegHostUITests/LegHostFixtureUITests/testTheProviderErrorScenarioReportsAServerError"

@@ -1,0 +1,113 @@
+# Release a TestFlight build
+
+One command archives, exports and inspects a candidate from a clean checkout.
+Upload is a separate choice. Whether Apple accepts a build in beta review or App
+Review is Apple's decision, not a property of a build that passes here.
+
+## What you need
+
+- macOS with Xcode, and `DEVELOPER_DIR` when it is not
+  `/Applications/Xcode.app`.
+- `ld.lld` in `PATH` (Homebrew `llvm@18` or `lld`), `cargo` and `node`. The last
+  two generate the notices of the guest programs.
+- A full clone with its tags. The build number is the commit count, and the
+  notices come from the tag of the pinned guest.
+- Network access, for the pinned inputs and the crate metadata.
+- For a signed build: an `Apple Distribution` identity in an unlocked keychain
+  and an App Store profile for `com.shukelabs.leg`.
+- For an upload: an App Store Connect API key, its `AuthKey_<key id>.p8` in
+  `~/.appstoreconnect/private_keys`, and an app record for the bundle ID. The
+  API cannot create the record; do that once on the App Store Connect site.
+
+None of these belongs in the repository. The script reads them from the
+environment and replaces the team ID, the key ID and the issuer ID in its
+output and logs.
+
+## Build and upload
+
+```
+git clone https://github.com/SHUKE-LABS/leg.git && cd leg
+export LEGHOST_TEAM_ID=<team-id> LEGHOST_PROFILE='<profile name>'
+export LEGHOST_KEYCHAIN=<path>       # only when the identity is not in the default keychain
+ios/scripts/archive-release.sh
+```
+
+Add `--upload`, with `LEGHOST_ASC_KEY_ID` and `LEGHOST_ASC_ISSUER_ID` set, to
+send the inspected IPA to App Store Connect. `--unsigned` builds and inspects an
+archive on a machine without signing inputs; it makes no IPA.
+
+`build/release/` then holds the archive, the IPA, the logs and
+`build-record.txt`. The script stops on a dirty or shallow checkout and never
+overwrites an older result.
+
+The version is `MARKETING_VERSION` of the `LegHost` target. App Store Connect
+refuses a build number it has seen for that version, so every upload needs a new
+commit. The same commit gives the same sources, guest and notices; the signature
+and the timestamps differ between two runs.
+
+`ios/scripts/inspect-archive.sh` checks the bundle ID, version, build, iOS
+version, architecture, signing identity, profile type, entitlements, usage
+descriptions, privacy manifest, notices, the pinned digests of the guest, and
+that the app holds no DEBUG control, key file or credential.
+`ios/tests/run-archive-inspection-tests.sh --build <number> <ipa>` damages
+copies of a good build and checks that each one is refused.
+
+## What the build declares
+
+| What | Value |
+| --- | --- |
+| Bundle ID | `com.shukelabs.leg` |
+| Devices | iPhone and iPad, iOS 16.0 or later, `arm64` |
+| Entitlements | only those the App Store profile grants every app |
+| Permissions | Photo library, local network |
+| Privacy manifest | no tracking, no collected data; `UserDefaults` CA92.1, file timestamps C617.1 and 3B52.1, disk space E174.1 |
+
+Add a permission, an entitlement or an API reason only with the feature that
+uses it, and change the inspection with it.
+
+## Device checklist
+
+Run it on a phone with no earlier install, from the TestFlight build when there
+is one. Remove a development build with the old bundle ID
+`com.shukelabs.leg.ioshost` too: it can take the Shortcuts callback. Record the
+result of each row, the iOS version and the build with the release.
+
+| Step | Expected |
+| --- | --- |
+| Install and open | The provider form opens. **About** shows the version and build, the notices and the privacy text |
+| Save an empty key, then a valid provider | The field names the problem; the valid form starts the guest |
+| Send one prompt | The turn completes |
+| Send one prompt with a wrong key | The error of the provider shows, without the key |
+| Ask for a video and deny Photos | The guest gets `denied` and says that Photos access was refused |
+| Allow limited Photos access and ask again | Only the selected items are found |
+| Import a file, then cancel an import and an export | The file arrives; each cancel is reported and leaves no file |
+| **About → Reset guest**, close the app, open it | `imported root` shows, old guest files are gone, the provider is kept |
+| Close the app and open it again | `reused verified root` shows and the session is still there |
+| Read the device log of the run | It holds no prompt, key, file name or photo data |
+
+## Manual steps in App Store Connect
+
+1. **Export compliance.** Answer it for the build. The guest carries OpenSSL and
+   rustls and uses TLS to reach the provider.
+2. **App Privacy.** Answer from [`PRIVACY.md`](PRIVACY.md) and its public URL.
+   SHUKE LABS collects nothing; the user's own provider receives the turns.
+3. **Beta review notes.** Say that the app runs the open-source iSH emulator,
+   that the Linux programs are bundled and pinned by digest, that a provider key
+   is needed, and give a test key through the review form, never in this
+   repository.
+4. **Testers.** Internal testers need no review. External testers wait for beta
+   review.
+
+## Known limits of the candidate
+
+- iOS stops the guest when the app leaves the foreground.
+- The provider has to speak the Anthropic Messages protocol.
+- [#399](https://github.com/SHUKE-LABS/leg/issues/399): `mkdir -p` with an
+  absolute path fails in the guest.
+- [#419](https://github.com/SHUKE-LABS/leg/issues/419): changing or deleting the
+  Shortcut Skill in the guest erases the guest at the next start.
+
+## Releases
+
+| Version (build) | Commit | Uploaded | Device run |
+| --- | --- | --- | --- |

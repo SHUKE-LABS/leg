@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>CFBundleURLTypes</key>
@@ -26,13 +26,15 @@
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>com.shukelabs.leg.ioshost.shortcuts</string>
+			<string>com.shukelabs.leg.shortcuts</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>legshortcuts</string>
 			</array>
 		</dict>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>The guest connects to a device on your network only when your provider address or a command you run in the guest names one.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>The guest asks to find videos in your library and to copy one you approve into its workspace or to Files. Nothing in your library is edited, deleted, or shared.</string>
 	<key>UILaunchScreen</key>

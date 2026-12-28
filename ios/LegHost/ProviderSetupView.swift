@@ -9,6 +9,7 @@ struct ProviderSetupView: View {
     @ObservedObject private var controller: GuestHostController
     private let required: Bool
     private let onDismiss: (() -> Void)?
+    private let onAbout: (() -> Void)?
 
     @State private var draft: ProviderConfigurationDraft
     @State private var fieldErrors: [ProviderConfigurationField: String] = [:]
@@ -16,10 +17,12 @@ struct ProviderSetupView: View {
 
     init(controller: GuestHostController,
          required: Bool,
-         onDismiss: (() -> Void)? = nil) {
+         onDismiss: (() -> Void)? = nil,
+         onAbout: (() -> Void)? = nil) {
         self.controller = controller
         self.required = required
         self.onDismiss = onDismiss
+        self.onAbout = onAbout
         _draft = State(initialValue: controller.providerDraft)
     }
 
@@ -70,6 +73,10 @@ struct ProviderSetupView: View {
                     if onDismiss != nil {
                         Button("Cancel") { onDismiss?() }
                             .accessibilityIdentifier("provider-cancel")
+                    }
+                    if let onAbout {
+                        Button("About", action: onAbout)
+                            .accessibilityIdentifier("about")
                     }
                     Spacer()
                     Button("Clear") { clear() }
