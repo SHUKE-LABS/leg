@@ -155,8 +155,7 @@ done
 # No test control, credential or key file. Swift keeps a literal of up to 15
 # bytes out of the string table, so the scan sees the longer controls; every
 # control sits in the same DEBUG block of HostLaunchOptions.
-strings -a "${app}/LegHost" >"${work}/strings"
-if grep -q -- '-leghost-' "${work}/strings"; then
+if LC_ALL=C grep -aq -e '-leghost-' "${app}/LegHost"; then
     error "the binary carries DEBUG launch controls"
 fi
 credential='sk-ant-[A-Za-z0-9_-]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30}|github_pat_|AKIA[0-9A-Z]{16}'
