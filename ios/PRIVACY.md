@@ -42,8 +42,8 @@ The app has no analytics, no advertising and no tracking.
   them, reset the guest or remove the app. Device backups include them.
 - **Shortcut names** you registered: in the app settings.
 
-The device log holds counts and error codes, not prompts, keys or file
-contents.
+The device log holds counts and error codes, not prompts, keys, file names or
+file contents.
 
 ## How to delete it
 
