@@ -26,6 +26,20 @@ struct AboutView: View {
                 }
 
                 Section {
+                    // The text takes the place of the button, so it shows
+                    // where the user just tapped.
+                    if resetRequested {
+                        Text("The guest is reset the next time the app starts. Close the app in the app switcher and open it again.")
+                            .accessibilityIdentifier("about-reset-pending")
+                    } else {
+                        Button("Reset guest", role: .destructive) { confirmingReset = true }
+                            .accessibilityIdentifier("about-reset-guest")
+                    }
+                } footer: {
+                    Text("Deletes every file, session and package in the guest and imports a fresh root. Provider settings and registered Shortcuts stay.")
+                }
+
+                Section {
                     ForEach(HostBundle.documents) { document in
                         NavigationLink(document.title) {
                             BundledDocumentView(document: document)
@@ -36,19 +50,6 @@ struct AboutView: View {
                     Text("Privacy and licenses")
                 } footer: {
                     Text("This app is free software under the GNU General Public License, version 3, and comes with no warranty.")
-                }
-
-                Section {
-                    Button("Reset guest", role: .destructive) { confirmingReset = true }
-                        .disabled(resetRequested)
-                        .accessibilityIdentifier("about-reset-guest")
-                    if resetRequested {
-                        Text("The guest is reset the next time the app starts. Close the app in the app switcher and open it again.")
-                            .font(.footnote)
-                            .accessibilityIdentifier("about-reset-pending")
-                    }
-                } footer: {
-                    Text("Deletes every file, session and package in the guest and imports a fresh root. Provider settings and registered Shortcuts stay.")
                 }
             }
             .navigationTitle("About")
