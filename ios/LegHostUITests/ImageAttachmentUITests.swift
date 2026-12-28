@@ -13,6 +13,30 @@ final class ImageAttachmentUITests: XCTestCase {
 
     private var app: XCUIApplication!
 
+    /// The script of the guest that runs the guest TUI with a model that
+    /// takes no image.
+    ///
+    /// The host refuses the OpenAI providers on purpose, so the environment
+    /// of the guest is changed inside the guest: the program of the guest is
+    /// a shell that exports the provider, the model and a dummy key, and
+    /// then runs the guest TUI with the two binaries of the bundle.
+    ///
+    /// The endpoint of the OpenAI provider is the endpoint of the guest, so
+    /// a request that left the guest would fail at once and stay on this
+    /// machine.
+    private static let textOnlyModelScript = [
+        "export LEG_PROVIDER=openai-responses",
+        "export LEG_MODEL=o3-mini",
+        "export OPENAI_API_KEY=IOS_TEST_DUMMY_KEY",
+        "export OPENAI_BASE_URL=$ANTHROPIC_BASE_URL",
+        "exec /usr/local/bin/leg-tui --leg-bin /usr/local/bin/leg --supervisor-bin /usr/local/bin/leg-ui-supervisor",
+    ].joined(separator: "; ")
+
+    /// The script travels as base64, so the spaces of the script survive the
+    /// boundary of the launch arguments.
+    private static let textOnlyModelScriptBase64 =
+        Data(textOnlyModelScript.utf8).base64EncodedString()
+
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
@@ -124,6 +148,55 @@ final class ImageAttachmentUITests: XCTestCase {
         for leak in ["iVBORw0KGgo", "IHDR", "leghost-attachment", "Application Support", "CoreSimulator"] {
             XCTAssertFalse(GuestScreen.shows(leak, in: screen), "the terminal shows \(leak)")
         }
+    }
+
+    /// A draft with an image for a model that takes no image is refused
+    /// inside the guest, and the draft is kept.
+    ///
+    /// The host refuses the OpenAI providers on purpose, so the environment
+    /// of the guest is changed inside the guest: the program of the guest is
+    /// a shell that exports the provider, the model and a dummy key, and
+    /// then runs the guest TUI.
+    ///
+    /// The refusal is local, so no request leaves the guest: the only
+    /// endpoint the guest can reach is the closed port of the fixture
+    /// scenario, and a request that left would be reported as a transport
+    /// error. The terminal shows the refusal within a minute, and the draft
+    /// still holds the text and the image.
+    func testTheImageOfAModelThatTakesNoImageIsRefusedAndTheDraftIsKept() {
+        var arguments = ["-leghost-fixture-reset", "-leghost-fixture", "unreachable",
+                         "-leghost-image-fixture", "png"]
+        arguments += Self.provider
+        arguments += ["-leghost-program", "/bin/sh",
+                      "-leghost-program-script-base64", Self.textOnlyModelScriptBase64]
+        app.launchArguments = arguments
+        app.launch()
+        XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
+                      "the terminal is missing")
+        GuestScreen.openComposer(app, input: "IOS_IMAGE_BEFORE ")
+        XCTAssertTrue(waitForScreen("IOS_IMAGE_BEFORE"),
+                      "the text before the image is not in the draft")
+        app.buttons["attach-photos"].tap()
+        XCTAssertTrue(waitForState("attachments=1"), "the image was not staged")
+        app.buttons["attachment-insert"].firstMatch.tap()
+        XCTAssertTrue(waitForState("attachments=0,handoffs=1"), "leg-tui did not take the image")
+        GuestKeyboard.focus(app)
+        type(" IOS_IMAGE_AFTER")
+        app.buttons["guest-key-submit"].tap()
+
+        XCTAssertTrue(waitForScreen("image_input_unsupported", timeout: 60),
+                      "the refusal of the image is not in the terminal")
+        // The refusal is local: a request that left the guest would fail at
+        // the closed port of the fixture and be reported as a transport error.
+        XCTAssertFalse(GuestScreen.shows("transport error:", in: GuestScreen.text(app)),
+                       "a request left the guest")
+        // The transcript of the turn shows the prompt as `[image: image/png
+        // 70 B]`, so only the draft shows the image as `[image 1]`.
+        XCTAssertTrue(GuestScreen.shows("IOS_IMAGE_BEFORE[image1]IOS_IMAGE_AFTER",
+                                        in: GuestScreen.text(app)),
+                      "the draft does not hold the text and the image")
+        XCTAssertTrue(waitForState("requests=0"), "the fixture accepted a request")
+        XCTAssertTrue(waitForState("validation=ok"), "the fixture did not see the turn it expects")
     }
 
     // MARK: Helpers

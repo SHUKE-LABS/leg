@@ -218,6 +218,26 @@ int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_
  * boot does, reads the mode the guest sees for `/`, and closes the root.
  * Returns 0, or a negative guest errno. */
 int guest_runtime_check_root_mode(const char *root_data_dir, uint32_t *mode);
+
+/* The check of a guest that waits for data while the signal of the host is
+ * blocked.
+ *
+ * The kernel interrupts the thread of a task with SIGUSR1 of the host when a
+ * signal of the guest arrives for it, so a task that waits in a read of the
+ * host wakes up when the guest is killed. A thread of the host that blocks
+ * SIGUSR1 passes that mask to the threads it starts, and the threads of the
+ * guest are started by the thread that starts the guest: a guest thread that
+ * waits for data waits for ever when that thread blocks the signal.
+ *
+ * The check starts a guest from a thread that blocks SIGUSR1. The guest has
+ * two tasks: a reader that announces itself and then waits in a read on an
+ * open, empty pipe, and a leader that ends the group of the guest. The group
+ * of the guest ends when its last task is gone, so the parent of the check
+ * sees the exit of the guest only when the reader died with the leader.
+ *
+ * The result is 0 when the exit was seen within five seconds, and 1 when it
+ * was not. */
+int guest_runtime_check_blocked_signal_exit(void);
 #endif
 
 #endif /* LEGHOST_GUEST_RUNTIME_H */
