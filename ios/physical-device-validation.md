@@ -105,16 +105,14 @@ while [ "$(date +%s)" -lt "$end" ]; do
 done
 ```
 
-The attempt that prints `Timed out while enabling automation mode.` is the one
-that says the screen is up and waiting for the person. The loop joins the open
-screen; the next attempt is the one that gets in.
+The attempt that prints `Timed out while enabling automation mode.` says that
+the screen is up and waiting for the person, when no old runner is alive. The
+loop joins the open screen; the next attempt is the one that gets in.
 
 The same message can also come from a `Runner.app` of an earlier session that
 is still alive on the phone: it holds the automation, and the new runner
-cannot take it. The window of the device of 2026-12-29 ended this way, with
-the phone unlocked and idle: five attempts gave that message, and the sixth
-hung before the connection. The runners of the phone are listed and ended from
-the build host:
+cannot take it. The runners of the phone are listed and ended from the build
+host:
 
 ```bash
 # the runners that are still alive on the phone
@@ -123,8 +121,12 @@ xcrun devicectl device info processes --device <device-udid> --search runner
 xcrun devicectl device process terminate --device <device-udid> --pid <pid> --wait
 ```
 
-The runner of the cleanup of that window attached at once, after the runners
-were ended. So a window starts with this step.
+The window of the device of 2026-12-29 gave that message five times, with the
+phone unlocked and idle. The old runners are the likely cause of it and not the
+proved one: a passcode entry is not ruled out. The sixth attempt hung for
+seven minutes before it gave up, and that hang has no explanation yet. The
+runner of the cleanup of that window attached at once, after the runners were
+ended, so a window starts with that step.
 
 Ask the person only after an attempt of the current build has failed with that
 message. A rebuilt runner does not always ask again: the runner of 22:31 on
@@ -353,37 +355,39 @@ device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28).
 ## The file handoff to a Shortcut on the device
 
 The run for [#312](https://github.com/SHUKE-LABS/leg/issues/312), on the
-build of the commit `4a7fa70` of #424, before it was squashed. The rows of the
-simulator come from a local build with the log of the item of the pasteboard on
-top of it, and the row of the item of the pasteboard is the evidence of that
-log. The tests of these rows are local and not in the repository. The guest
-sends the requests through the pinned `leg-bridge`; XCUITest answers the system
-prompts and the pickers.
+build of the commit `4a7fa70` of #424, before it was squashed. The tests of
+these rows are local and not in the repository. The guest sends the requests
+through the pinned `leg-bridge`; XCUITest answers the system prompts and the
+pickers.
 
-### The rows of the simulator
-
-The rows of this table come from the iOS Simulator (iOS 27.3) with the same
-build of the host.
-
-| Item | Result | Evidence |
-| --- | --- | --- |
-| The registration takes the File kind | pass on the simulator | the form shows `Accepted input, File` and the explanation "A file of the guest workspace, handed over through the clipboard."; the saved row shows "File" |
-| The import of the file | pass on the simulator | `import=ok`: the copy of the picked file is in the workspace of the guest with its SHA-256 and its size |
-| The item on the pasteboard | pass on the simulator | the local build wrote a log of the item: the load handler of the item was called in the second of the write, the provider answered the 10044 bytes of the file, and the item was cleared at the end of the run |
-| The paste prompt | pass on the simulator | iOS asked for nothing: no "Allow Paste" and no "Allow Once" appeared while the Shortcuts app was in front |
-| The file reaches the Shortcut | pass on the simulator | `ROW run=ok` and `VALUE 10 KB`: the Shortcut "Get Details of Files" with the detail "File Size" and the input "Shortcut Input" read the 10044 bytes of the file, and the Shortcuts app formats the size. The Shortcut sees the item, not the name of the file: with the detail "Name" it answers "Clipboard 29 Dec 2026 at 3.24 AM" |
-| The control: a file of the Files app | `error`/`missing_result` on the simulator | a file copied by hand in the Files app, and the host writing nothing to the clipboard, gave `error`/`missing_result` ("the Shortcut completed without a result"); the cause is not known |
-| The cancellation of the run | pass on the simulator | the guest interrupts the bridge while it waits for the Shortcut: `ROW run=cancelled:cancelled`, and the audit of the guest holds `cancelled`/`cancelled` |
-| The timeout of the run | pass on the simulator | with the confirmation of the run unanswered, a deadline of 1500 ms ends with `ROW run=error:timeout` in the terminal; with the confirmation answered (the tap is logged, and the Shortcuts app comes to the front) and the prompt of the paste left unanswered, the Shortcut is still running when the deadline of 10 s passes, and the answer is the same. The audit of the guest holds `error`/`timeout` with the duration of the deadline in both cases; its `approved` says only that the token was good, so the tap and the Shortcuts app in the front are the proof that the confirmation was answered |
+The rows of the device come from the iPhone 12 (iOS 27.3.1) of the run of
+2026-12-28 and of the window of 2026-12-29. The rows of the simulator come
+from the iOS Simulator (iOS 27.3) with the same build of the host. The rows
+of the item of the pasteboard come from a local build with the log of the item
+on top of it, on the phone and on the simulator, and that log is the evidence
+of the rows.
 
 ### The rows of the device
 
-The window of the device of 2026-12-29 gave no row: the runner of the tests
-never attached to the phone, so no case ran.
+| Item | Result | Evidence |
+| --- | --- | --- |
+| The registration takes the File kind | pass | the form shows `Accepted input, File`, and the saved row shows "Get Details of Files 7", "File", "File". The same row on the simulator: "the kind=Accepted input, File" |
+| The import of the file | pass | `import=ok`: the copy of the picked file is in the workspace of the guest with its SHA-256 and its size. The same row on the simulator: the terminal of the guest holds `ROW import=ok` |
+| The item on the pasteboard | pass | the log of the item of the phone of 2026-12-28: the item is written, the load handler of the item is called in the second of the write, and the provider answered the 10044 bytes of the file |
+| The paste prompt | not run | no prompt appeared on 2026-12-28, but the Shortcut had no input set then, so that run does not settle it. The window of 2026-12-29 gave no row |
+| The round trip of the file | not run | the window of 2026-12-29 gave no row: the runner of the tests did not attach to the phone, so no case ran |
+| The cancellation of the run | not run | the same |
+| The timeout of the run | not run | the same |
+
+### The rows of the simulator
 
 | Item | Result | Evidence |
 | --- | --- | --- |
-| The round trip of the file | not run | the runner did not attach to the phone in the window of 2026-12-29: five attempts ended with "Timed out while enabling automation mode." and the sixth hung before the connection |
-| The paste prompt | not run | the same window and the same reason; the row of the simulator says what iOS asked for there |
-| The cancellation of the run | not run | the same window and the same reason |
-| The timeout of the run | not run | the same window and the same reason |
+| The registration takes the File kind | pass | "the kind=Accepted input, File". The same row on the device of 2026-12-28 |
+| The import of the file | pass | the terminal of the guest holds `ROW import=ok`. The same row on the device of 2026-12-28 |
+| The item on the pasteboard | pass | the log of the item of the simulator: the item is written, the load handler of the item is called in the second of the write, and the provider answered the 10044 bytes of the file. At the end of the run that ended ok the count of the pasteboard still held and the host cleared the item; in the run that ran out of time the count had moved, so the item had left the pasteboard with the deadline |
+| The paste prompt | pass | iOS asked for no paste permission: no "Allow Paste" appeared while the Shortcuts app was in front. The question that came was "Allow Once", whether the Shortcut may give its result to LegHost, and the harness answered it: "left=true asked=true paste=false back=true" |
+| The file reaches the Shortcut | pass | `ROW run=ok` and `VALUE 10 KB`: the Shortcut "Get Details of Files" with the detail "File Size" and the input "Shortcut Input" read the 10044 bytes of the file, and the Shortcuts app formats the size. The Shortcut sees the item, not the name of the file: with the detail "Name" it answers "Clipboard 29 Dec 2026 at 3.24 AM" |
+| The control: a file of the Files app | `error`/`missing_result` | a file copied by hand in the Files app, and the host writing nothing to the clipboard, gave `error`/`missing_result` ("the Shortcut completed without a result"); the cause is not known |
+| The cancellation of the run | pass | the guest interrupts the bridge while it waits for the Shortcut: `ROW run=cancelled:cancelled`, and the audit of the guest holds `cancelled`/`cancelled` |
+| The timeout of the run | pass | with the confirmation of the run unanswered, a deadline of 1500 ms ends with `ROW run=error:timeout` in the terminal. With the confirmation answered (the tap is logged at 19:29:39, and the Shortcuts app comes to the front) and nothing else answered, the Shortcut was still running when the deadline of 10 s passed, and the answer is the same: `ROW run=error:timeout`. That run recorded no alert in the Shortcuts app, so what held the Shortcut is not known. The audit of the guest holds `error`/`timeout` with the duration of the deadline in both cases; its `approved` says only that the token was good, so the tap and the Shortcuts app in the front are the proof that the confirmation was answered |
