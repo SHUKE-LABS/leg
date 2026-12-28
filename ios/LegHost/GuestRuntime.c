@@ -877,6 +877,42 @@ int guest_runtime_check_exit_walk_race(int rounds, int tasks) {
     return rounds;
 }
 
+/* Makes a guest task with an address space and signal handlers of its own, for
+ * a check that runs one call or one instruction. Returns NULL when it could not
+ * be made. The check maps its own pages, and makes the task current on the
+ * thread that needs it. */
+static struct task *check_task_create(void) {
+    struct task *task = task_create_(NULL);
+    if (task == NULL)
+        return NULL;
+    struct mm *mm = mm_new();
+    struct sighand *sighand = sighand_new();
+    if (mm == NULL || sighand == NULL) {
+        if (mm != NULL)
+            mm_release(mm);
+        if (sighand != NULL)
+            sighand_release(sighand);
+        lock(&pids_lock);
+        task_destroy(task);
+        unlock(&pids_lock);
+        return NULL;
+    }
+    task_set_mm(task, mm);
+    task->sighand = sighand;
+    return task;
+}
+
+/* Makes previous the current task of this thread again and lets the task of
+ * check_task_create go. No other thread may still use the task. */
+static void check_task_release(struct task *task, struct task *previous) {
+    current = previous;
+    mm_release(task->mm);
+    sighand_release(task->sighand);
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
+}
+
 /* The guest page of the futex check: the futex word, the deadline and the
  * time the guest clock shows. */
 #define FUTEX_CHECK_PAGE 0x10000
@@ -927,13 +963,11 @@ int guest_runtime_check_futex_wait_bitset(struct guest_futex_wait_check check, i
     struct futex_check_call *call = calloc(1, sizeof(*call));
     if (call == NULL)
         return result;
-    struct task *task = task_create_(NULL);
+    struct task *task = check_task_create();
     if (task == NULL) {
         free(call);
         return result;
     }
-    task_set_mm(task, mm_new());
-    task->sighand = sighand_new();
     current = task;
 
     write_wrlock(&task->mem->lock);
@@ -981,12 +1015,7 @@ int guest_runtime_check_futex_wait_bitset(struct guest_futex_wait_check check, i
     *elapsed_ns = call->elapsed_ns;
 
 out:
-    current = previous;
-    mm_release(task->mm);
-    sighand_release(task->sighand);
-    lock(&pids_lock);
-    task_destroy(task);
-    unlock(&pids_lock);
+    check_task_release(task, previous);
     free(call);
     return result;
 }
@@ -1053,16 +1082,15 @@ int guest_runtime_check_nanosleep(struct guest_nanosleep_check check,
     establish_signal_handlers();
 
     struct task *previous = current;
+    struct sigqueue *sigqueue, *tmp;
     struct nanosleep_check_call *call = calloc(1, sizeof(*call));
     if (call == NULL)
         return result;
-    struct task *task = task_create_(NULL);
+    struct task *task = check_task_create();
     if (task == NULL) {
         free(call);
         return result;
     }
-    task_set_mm(task, mm_new());
-    task->sighand = sighand_new();
     /* The thread of this host does not become the task: the kernel only
      * interrupts the thread of a task when the signal comes from a thread
      * that is not the task itself. The task is current on the thread that
@@ -1138,19 +1166,13 @@ int guest_runtime_check_nanosleep(struct guest_nanosleep_check check,
         *remaining_ns = (int64_t) rem.sec * 1000000000 + rem.nsec;
 
 out:
-    current = previous;
     /* The signal that was queued for the task is let go, the way
      * receive_signals lets it go. */
-    struct sigqueue *sigqueue, *tmp;
     list_for_each_entry_safe(&task->queue, sigqueue, tmp, queue) {
         list_remove(&sigqueue->queue);
         free(sigqueue);
     }
-    mm_release(task->mm);
-    sighand_release(task->sighand);
-    lock(&pids_lock);
-    task_destroy(task);
-    unlock(&pids_lock);
+    check_task_release(task, previous);
     free(call);
     return result;
 }
@@ -1167,10 +1189,9 @@ int guest_runtime_check_vector_instruction(const uint8_t *code, size_t length,
     if (length > 15)
         return result;
     struct task *previous = current;
-    struct task *task = task_create_(NULL);
+    struct task *task = check_task_create();
     if (task == NULL)
         return result;
-    task_set_mm(task, mm_new());
     current = task;
 
     write_wrlock(&task->mem->lock);
@@ -1196,11 +1217,7 @@ int guest_runtime_check_vector_instruction(const uint8_t *code, size_t length,
     result = interrupt == INT_BREAKPOINT ? 0 : interrupt;
 
 out:
-    current = previous;
-    mm_release(task->mm);
-    lock(&pids_lock);
-    task_destroy(task);
-    unlock(&pids_lock);
+    check_task_release(task, previous);
     return result;
 }
 
