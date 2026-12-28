@@ -139,9 +139,10 @@ no answer. A pending confirmation does not hold the session.
 There is no private Shortcuts database entitlement and no automatic permission
 grant. The host confirmation is required for every run, and individual
 Shortcut actions may show Apple's own permission prompts. The guest/model can
-see the registered name and bounded text/JSON shape it requested, the approval
-review, and the structured result or error returned by the Shortcut. It cannot
-see Shortcut source or unregistered automations.
+see the registered name and the bounded text/JSON shape it requested, or the
+`copy_id` and `relative_path` of the managed copy it named for a file, the
+approval review, and the structured result or error returned by the Shortcut.
+It cannot see Shortcut source or unregistered automations.
 
 A **path** is relative and normalized: no leading `/`, no `..` or `.` segment,
 no empty segment, no backslash, no drive letter, no `~`, no URL scheme, no

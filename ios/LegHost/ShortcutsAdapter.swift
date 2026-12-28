@@ -79,8 +79,11 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     private let clipboard: ShortcutClipboard
     private var callbacks: [String: AsyncStream<ShortcutCallback>.Continuation] = [:]
     private var timeoutTasks: [String: Task<Void, Never>] = [:]
-    /// The pasteboard item of the run that is in flight.
-    private var handoff: ClipboardHandoff?
+    /// The pasteboard items of the runs that are in flight, by operation id.
+    ///
+    /// Every run owns its own item: runs may overlap, and one run must not
+    /// take the item of another.
+    private var handoffs: [String: ClipboardHandoff] = [:]
     /// Called with the operation id right before an approved run opens the
     /// Shortcuts app.
     var onRunStarted: ((_ operationID: String) -> Void)?
@@ -196,9 +199,9 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         }
         timeoutTasks.values.forEach { $0.cancel() }
         timeoutTasks.removeAll()
-        // The pasteboard item of the run goes with the session, even when the
-        // run has not answered the guest yet.
-        clearClipboard()
+        // The pasteboard items of the runs go with the session, even when the
+        // runs have not answered the guest yet.
+        for handoff in Array(handoffs.values) { clearClipboard(handoff) }
     }
 
     /// Builds the only URL this adapter can open. The name is supplied by a
@@ -376,9 +379,12 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     private func invoke(registration: ShortcutRegistration,
                         input: ValidatedInput,
                         context: BridgeOperationContext) async throws -> BridgeJSON {
-        // The pasteboard item of the run goes when the run ends, on every
-        // path out of it.
-        defer { clearClipboard() }
+        // The pasteboard item of this run goes when the run ends, on every
+        // path out of it. The item of another run is not touched.
+        var handoff: ClipboardHandoff?
+        defer {
+            if let handoff { clearClipboard(handoff) }
+        }
         if Task.isCancelled { throw BridgeFailure.cancelled }
         let callbackState = UUID().uuidString
         let url: URL?
@@ -391,7 +397,15 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
             url = Self.shortcutURL(name: registration.name, text: json,
                                    callbackState: callbackState)
         case .file(let copyID, let name):
-            try await putFileOnClipboard(copyID: copyID, name: name, context: context)
+            let placed = try await putFileOnClipboard(copyID: copyID, name: name,
+                                                      context: context)
+            handoff = placed
+            handoffs[context.operationID] = placed
+            // The wait for the clipboard does not end early on a
+            // cancellation, so the run knows what the clipboard holds. A run
+            // that was cancelled in the meantime must not open the Shortcut:
+            // the Shortcut would have side effects the guest never asked for.
+            if Task.isCancelled { throw BridgeFailure.cancelled }
             url = Self.clipboardShortcutURL(name: registration.name,
                                             callbackState: callbackState)
         }
@@ -486,6 +500,8 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
 
     /// The pasteboard item of one run, and the copy of the file it carries.
     private struct ClipboardHandoff {
+        /// The operation that owns the item.
+        let operationID: String
         /// The count of the clipboard after LegHost's write.
         let settledCount: Int
         /// The staging directory of the operation, which holds the copy.
@@ -498,7 +514,7 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     /// and the name of the file as the name of the item. It registers no file
     /// URL, so no path of the host leaves the app.
     private func putFileOnClipboard(copyID: String, name: String,
-                                    context: BridgeOperationContext) async throws {
+                                    context: BridgeOperationContext) async throws -> ClipboardHandoff {
         let managedRoot = context.paths.managedRoot
         let limit = Self.maximumFileBytes
         let staging = context.paths.staging
@@ -507,9 +523,23 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         let staged: BridgeStagedFile = try await BridgeIO.run(deadline: context.deadline) { flag in
             try BridgeFileSystem.withManagedCopy(managedRoot: managedRoot,
                                                   copyID: copyID, name: name) { source in
-                let transfer = try BridgeTransfer(staging: staging, limit: limit, payloadName: name)
-                try transfer.appendAll(from: source.descriptor, flag: flag)
-                return try transfer.finish()
+                let transfer: BridgeTransfer
+                do {
+                    transfer = try BridgeTransfer(staging: staging, limit: limit, payloadName: name)
+                } catch {
+                    // The staging directory is the one of the operation, and
+                    // the operation failed: it goes with the failure.
+                    try? FileManager.default.removeItem(at: staging)
+                    throw error
+                }
+                do {
+                    try transfer.appendAll(from: source.descriptor, flag: flag)
+                    return try transfer.finish()
+                } catch {
+                    // A copy that failed leaves nothing on the disk.
+                    transfer.discard()
+                    throw error
+                }
             }
         }
         let before = clipboard.changeCount
@@ -520,9 +550,10 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
             // The clipboard did not take the item. The staged copy goes; the
             // item is left to its expiry, in case the write lands late.
             try? FileManager.default.removeItem(at: staging)
-            throw BridgeFailure.error("pasteboard_failed", "the clipboard did not take the file")
+            throw BridgeFailure.error("pasteboard_failed", "the clipboard did not take the item")
         }
-        handoff = ClipboardHandoff(settledCount: settled, stagingDirectory: staging)
+        return ClipboardHandoff(operationID: context.operationID, settledCount: settled,
+                                stagingDirectory: staging)
     }
 
     /// The item the clipboard holds for one file.
@@ -533,7 +564,10 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         let provider = NSItemProvider()
         provider.registerDataRepresentation(forTypeIdentifier: contentTypeIdentifier(for: name),
                                             visibility: .all) { completion in
-            let data = try? Data(contentsOf: staged.url)
+            // The bytes are mapped, not copied: the file can be as large as
+            // the transfer limit, and LegHost is in the background while the
+            // Shortcut reads the item.
+            let data = try? Data(contentsOf: staged.url, options: .mappedIfSafe)
             completion(data, data == nil
                        ? NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError)
                        : nil)
@@ -578,14 +612,13 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         }
     }
 
-    /// Removes the pasteboard item of the run.
+    /// Removes the pasteboard item of one run.
     ///
     /// The item goes only when the clipboard still holds it: a clipboard
     /// another app has written since is left alone. The staged copy goes
     /// either way.
-    private func clearClipboard() {
-        guard let handoff else { return }
-        self.handoff = nil
+    private func clearClipboard(_ handoff: ClipboardHandoff) {
+        handoffs.removeValue(forKey: handoff.operationID)
         if clipboard.changeCount == handoff.settledCount {
             clipboard.clearItems()
         }

@@ -587,7 +587,10 @@ final class ShortcutTests: XCTestCase {
 
     func testTheFileReachesTheClipboardAsOneLocalItem() async throws {
         let clipboard = FakeClipboard()
-        let (adapter, context, root) = try fileAdapter(clipboard: clipboard)
+        let loaded = LoadedData()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, onOpen: {
+            await loaded.read(from: clipboard.writtenProviders.first)
+        })
         defer { try? FileManager.default.removeItem(at: root) }
 
         _ = try await adapter.perform(fileRequest(), context: context)
@@ -601,6 +604,10 @@ final class ShortcutTests: XCTestCase {
         XCTAssertEqual(provider.suggestedName, "report.pdf")
         XCTAssertTrue(clipboard.localOnly)
         XCTAssertEqual(clipboard.expirationDate, context.deadline)
+        XCTAssertEqual(loaded.data, Data("a file for the Shortcut".utf8),
+                       "the item did not carry the bytes of the file")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: context.paths.staging.path),
+                       "the copy of the file stayed on the disk")
     }
 
     func testTheClipboardItemGoesWhenTheShortcutAnswers() async throws {
@@ -616,13 +623,16 @@ final class ShortcutTests: XCTestCase {
 
     func testTheClipboardItemGoesWhenTheRunIsCancelled() async throws {
         let clipboard = FakeClipboard()
-        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false)
+        let opened = RunSignal()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false,
+                                                      onOpen: { opened.opened = true })
         defer { try? FileManager.default.removeItem(at: root) }
 
         let task = Task { @MainActor in
             try await adapter.perform(fileRequest(), context: context)
         }
-        while clipboard.providers.isEmpty { await Task.yield() }
+        // The run waits for the answer of the Shortcut when it is cancelled.
+        while !opened.opened { await Task.yield() }
         task.cancel()
 
         do {
@@ -638,7 +648,9 @@ final class ShortcutTests: XCTestCase {
         let clipboard = FakeClipboard()
         // The clipboard settles late, as the clipboard of the device does.
         clipboard.settleDelay = 0.2
-        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false)
+        let opened = RunSignal()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false,
+                                                      onOpen: { opened.opened = true })
         defer { try? FileManager.default.removeItem(at: root) }
 
         let task = Task { @MainActor in
@@ -656,6 +668,7 @@ final class ShortcutTests: XCTestCase {
             XCTAssertEqual(error, .cancelled)
         }
         XCTAssertEqual(clipboard.clearCount, 1)
+        XCTAssertFalse(opened.opened, "the cancelled run opened the Shortcut")
     }
 
     func testTheClipboardItemGoesWhenTheRunTimesOut() async throws {
@@ -773,6 +786,60 @@ final class ShortcutTests: XCTestCase {
         XCTAssertEqual(clipboard.clearCount, 0)
     }
 
+    /// A run of another kind that ends while the file run waits must not take
+    /// the item of the file run.
+    func testATextRunDoesNotTakeTheItemOfAFileRun() async throws {
+        let clipboard = FakeClipboard()
+        let opened = RunSignal()
+        let (adapter, context, root) = try fileAdapter(clipboard: clipboard, answers: false,
+                                                      onOpen: { opened.opened = true })
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let task = Task { @MainActor in
+            try await adapter.perform(fileRequest(), context: context)
+        }
+        while !opened.opened { await Task.yield() }
+
+        // The text run ends while the file run waits for its answer.
+        _ = try await adapter.perform(
+            request(name: "Text shortcut", input: .object(["text": .string("hello")])),
+            context: self.context())
+
+        XCTAssertEqual(clipboard.clearCount, 0, "the text run took the item of the file run")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: context.paths.staging.path),
+                      "the text run deleted the copy of the file run")
+
+        task.cancel()
+        _ = try? await task.value
+        XCTAssertEqual(clipboard.clearCount, 1, "the file run did not take its own item")
+    }
+
+    /// A copy that fails leaves nothing on the disk.
+    func testACopyThatFailsLeavesNoStagingDirectory() async throws {
+        let clipboard = FakeClipboard()
+        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true },
+                                       clipboard: clipboard)
+        let (context, root) = try fileContext()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // The deadline of the operation has passed: the copy stops before it
+        // reads the file, after it made the staging directory.
+        let expired = BridgeOperationContext(generation: context.generation,
+                                              operationID: context.operationID,
+                                              deadline: Date().addingTimeInterval(-1),
+                                              paths: context.paths)
+
+        do {
+            _ = try await adapter.perform(fileRequest(), context: expired)
+            XCTFail("a copy with a deadline that passed was accepted")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "timeout")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: context.paths.staging.path),
+                       "the failed copy stayed on the disk")
+        XCTAssertEqual(clipboard.clearCount, 0)
+    }
+
     // MARK: Helpers
 
     private let defaultsSuite = "LegHost.ShortcutTests.\(UUID().uuidString)"
@@ -867,20 +934,27 @@ final class ShortcutTests: XCTestCase {
     /// managed copy.
     ///
     /// The opener answers the run at once when `answers` is set; otherwise
-    /// the run waits for a callback that never comes.
+    /// the run waits for a callback that never comes. `onOpen` runs in the
+    /// opener, so the test can read what the Shortcut would read.
     private func fileAdapter(clipboard: FakeClipboard, answers: Bool = true,
                              timeout: TimeInterval = 5,
-                             onOpen: (() -> Void)? = nil)
+                             onOpen: (() async -> Void)? = nil)
         throws -> (ShortcutsAdapter, BridgeOperationContext, URL) {
         let (store, _) = try makeStore(name: "File shortcut", kind: .file)
+        try store.save(name: "Text shortcut", inputKind: .text)
         let (context, root) = try fileContext(timeout: timeout)
         var adapter: ShortcutsAdapter!
         adapter = ShortcutsAdapter(
             registry: store,
             confirmation: { _, _ in true },
             opener: { url in
-                onOpen?()
-                guard answers else { return true }
+                await onOpen?()
+                // A run that does not read the clipboard is answered at
+                // once; the file run waits for its callback when `answers` is
+                // not set.
+                let readsClipboard = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "input" })?.value == "clipboard"
+                guard answers || !readsClipboard else { return true }
                 guard let state = Self.callbackState(in: url, callbackName: "x-success"),
                       let callback = URL(string: "legshortcuts://success?state=\(state)&result=done") else {
                     return false
@@ -962,4 +1036,19 @@ final class FakeClipboard: ShortcutClipboard, @unchecked Sendable {
 /// its answer.
 final class RunSignal: @unchecked Sendable {
     var opened = false
+}
+
+/// The bytes the Shortcut reads from the item of the clipboard.
+final class LoadedData: @unchecked Sendable {
+    private(set) var data: Data?
+
+    /// Reads the data of the item, the way the Shortcuts app reads it.
+    func read(from provider: NSItemProvider?) async {
+        guard let provider, let type = provider.registeredTypeIdentifiers.first else { return }
+        data = await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+    }
 }

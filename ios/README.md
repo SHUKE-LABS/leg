@@ -413,8 +413,9 @@ once.
 The adapter uses no private Shortcuts database entitlement and grants no
 automatic permission. The host confirmation is mandatory for every run, and
 individual Shortcut actions may display Apple's own permission prompts. The
-guest/model sees the registered name and bounded text/JSON input shape it
-requested, the approval review, and the structured Shortcut result or error.
+guest/model sees the registered name and the bounded text/JSON input shape it
+requested, or the `copy_id` and `relative_path` of the managed copy it named
+for a file, the approval review, and the structured Shortcut result or error.
 It never receives Shortcut source or an unregistered automation list.
 
 The pinned SHA-256 is the `SHA256SUMS` entry the `v0.54.0` release publishes
