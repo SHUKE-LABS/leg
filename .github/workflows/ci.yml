@@ -662,6 +662,17 @@ jobs:
             exit 1
           fi
 
+      # The simulator outlives the job. Another install that claims the
+      # callback scheme of the app would take the callback of the Shortcut, so
+      # the app goes, under its bundle ID and under the one it had before.
+      - name: Remove earlier installs of the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          for app in com.shukelabs.leg com.shukelabs.leg.ioshost; do
+            xcrun simctl uninstall "${SIMULATOR_UDID}" "${app}"
+          done
+
       - name: Run the real Shortcut bridge UI fixture
         shell: bash
         run: |
@@ -749,6 +760,9 @@ jobs:
               testARejectedImageStagesNothing
               testAnInsertedImageReachesTheProviderAsOneOrderedTurn
               testTheImageOfAModelThatTakesNoImageIsRefusedAndTheDraftIsKept
+          - shard: ui-about
+            class: AboutUITests
+            tests: testTheNoticesAreReadableAndTheGuestIsResetAtTheNextLaunch
           # The narrowest screen the terminal has to be readable on: 390x844.
           - shard: ui-turn
             class: LegHostFixtureUITests

@@ -61,6 +61,15 @@
 		HH11HH11HH11HH11HH110082 /* ImageAttachmentsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH11HH11HH11HH11HH110002 /* ImageAttachmentsTests.swift */; };
 		HH11HH11HH11HH11HH110083 /* ImageAttachmentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH11HH11HH11HH11HH110003 /* ImageAttachmentUITests.swift */; };
 		GG11GG11GG11GG11GG11008D /* skills in Resources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG11000D /* skills */; };
+		JJ11JJ11JJ11JJ11JJ110081 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110001 /* AboutView.swift */; };
+		JJ11JJ11JJ11JJ11JJ110082 /* GuestReset.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110002 /* GuestReset.swift */; };
+		JJ11JJ11JJ11JJ11JJ110083 /* GuestResetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110003 /* GuestResetTests.swift */; };
+		JJ11JJ11JJ11JJ11JJ110084 /* AboutUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110004 /* AboutUITests.swift */; };
+		JJ11JJ11JJ11JJ11JJ110085 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110005 /* Assets.xcassets */; };
+		JJ11JJ11JJ11JJ11JJ110086 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110006 /* PrivacyInfo.xcprivacy */; };
+		JJ11JJ11JJ11JJ11JJ110087 /* PRIVACY.md in Resources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110007 /* PRIVACY.md */; };
+		JJ11JJ11JJ11JJ11JJ110088 /* GuestNotices in Resources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110008 /* GuestNotices */; };
+		JJ11JJ11JJ11JJ11JJ110089 /* ALPINE_LICENSES.txt in Resources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110009 /* ALPINE_LICENSES.txt */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -140,6 +149,15 @@
 		HH11HH11HH11HH11HH110002 /* ImageAttachmentsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAttachmentsTests.swift; sourceTree = "<group>"; };
 		HH11HH11HH11HH11HH110003 /* ImageAttachmentUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAttachmentUITests.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG11000D /* skills */ = {isa = PBXFileReference; lastKnownFileType = folder; path = skills; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110001 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110002 /* GuestReset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestReset.swift; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110003 /* GuestResetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestResetTests.swift; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110004 /* AboutUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutUITests.swift; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110006 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110007 /* PRIVACY.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = PRIVACY.md; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110008 /* GuestNotices */ = {isa = PBXFileReference; lastKnownFileType = folder; path = GuestNotices; sourceTree = "<group>"; };
+		JJ11JJ11JJ11JJ11JJ110009 /* ALPINE_LICENSES.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = ALPINE_LICENSES.txt; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -181,6 +199,8 @@
 				AA11AA11AA11AA11AA110014 /* LICENSE */,
 				AA11AA11AA11AA11AA110015 /* LICENSE.IOS */,
 				AA11AA11AA11AA11AA110016 /* THIRD_PARTY_NOTICES.md */,
+				JJ11JJ11JJ11JJ11JJ110007 /* PRIVACY.md */,
+				JJ11JJ11JJ11JJ11JJ110009 /* ALPINE_LICENSES.txt */,
 				AA11AA11AA11AA11AA110024 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -192,6 +212,7 @@
 				GG11GG11GG11GG11GG11000B /* BridgeCapabilityUITests.swift */,
 				GG11GG11GG11GG11GG11000C /* SkillRelaunchUITests.swift */,
 				HH11HH11HH11HH11HH110003 /* ImageAttachmentUITests.swift */,
+				JJ11JJ11JJ11JJ11JJ110004 /* AboutUITests.swift */,
 			);
 			path = LegHostUITests;
 			sourceTree = "<group>";
@@ -211,6 +232,7 @@
 				GG11GG11GG11GG11GG11000A /* GuestSkillInstallerTests.swift */,
 				HH11HH11HH11HH11HH110002 /* ImageAttachmentsTests.swift */,
 				II11II11II11II11II110004 /* GuestInputLogTests.swift */,
+				JJ11JJ11JJ11JJ11JJ110003 /* GuestResetTests.swift */,
 				FF11FF11FF11FF11FF110003 /* LegHostTests-Bridging-Header.h */,
 			);
 			path = LegHostTests;
@@ -240,11 +262,15 @@
 				GG11GG11GG11GG11GG110005 /* GuestSkillInstaller.swift */,
 				HH11HH11HH11HH11HH110001 /* ImageAttachments.swift */,
 				II11II11II11II11II110002 /* GuestInputLog.swift */,
+				JJ11JJ11JJ11JJ11JJ110002 /* GuestReset.swift */,
+				JJ11JJ11JJ11JJ11JJ110001 /* AboutView.swift */,
 				BB11BB11BB11BB11BB110001 /* Sha256.c */,
 				BB11BB11BB11BB11BB110002 /* GuestProvision.c */,
 				BB11BB11BB11BB11BB110003 /* GuestRuntime.c */,
 				BB11BB11BB11BB11BB110006 /* LegHost-Bridging-Header.h */,
 				BB11BB11BB11BB11BB110007 /* PinnedInputs.plist */,
+				JJ11JJ11JJ11JJ11JJ110006 /* PrivacyInfo.xcprivacy */,
+				JJ11JJ11JJ11JJ11JJ110005 /* Assets.xcassets */,
 			);
 			path = LegHost;
 			sourceTree = "<group>";
@@ -264,6 +290,7 @@
 				BB11BB11BB11BB11BB11000C /* PinnedInputs */,
 				DD11DD11DD11DD11DD110018 /* BridgeSkills */,
 				GG11GG11GG11GG11GG11000D /* skills */,
+				JJ11JJ11JJ11JJ11JJ110008 /* GuestNotices */,
 			);
 			path = resources;
 			sourceTree = "<group>";
@@ -416,6 +443,11 @@
 				BB11BB11BB11BB11BB110018 /* term.js in Resources */,
 				BB11BB11BB11BB11BB110019 /* term.css in Resources */,
 				BB11BB11BB11BB11BB11001A /* hterm_all.js in Resources */,
+				JJ11JJ11JJ11JJ11JJ110085 /* Assets.xcassets in Resources */,
+				JJ11JJ11JJ11JJ11JJ110086 /* PrivacyInfo.xcprivacy in Resources */,
+				JJ11JJ11JJ11JJ11JJ110087 /* PRIVACY.md in Resources */,
+				JJ11JJ11JJ11JJ11JJ110089 /* ALPINE_LICENSES.txt in Resources */,
+				JJ11JJ11JJ11JJ11JJ110088 /* GuestNotices in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -517,6 +549,8 @@
 				GG11GG11GG11GG11GG110085 /* GuestSkillInstaller.swift in Sources */,
 				HH11HH11HH11HH11HH110081 /* ImageAttachments.swift in Sources */,
 				II11II11II11II11II110001 /* GuestInputLog.swift in Sources */,
+				JJ11JJ11JJ11JJ11JJ110081 /* AboutView.swift in Sources */,
+				JJ11JJ11JJ11JJ11JJ110082 /* GuestReset.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -528,6 +562,7 @@
 				GG11GG11GG11GG11GG11008B /* BridgeCapabilityUITests.swift in Sources */,
 				GG11GG11GG11GG11GG11008C /* SkillRelaunchUITests.swift in Sources */,
 				HH11HH11HH11HH11HH110083 /* ImageAttachmentUITests.swift in Sources */,
+				JJ11JJ11JJ11JJ11JJ110084 /* AboutUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -547,6 +582,7 @@
 				GG11GG11GG11GG11GG11008A /* GuestSkillInstallerTests.swift in Sources */,
 				HH11HH11HH11HH11HH110082 /* ImageAttachmentsTests.swift in Sources */,
 				II11II11II11II11II110003 /* GuestInputLogTests.swift in Sources */,
+				JJ11JJ11JJ11JJ11JJ110083 /* GuestResetTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -611,7 +647,9 @@
 		AA11AA11AA11AA11AA110044 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -642,7 +680,8 @@
 					"-lbz2",
 					"-liconv",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.ioshost;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = "LegHost/LegHost-Bridging-Header.h";
@@ -654,7 +693,9 @@
 		AA11AA11AA11AA11AA110045 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -685,7 +726,8 @@
 					"-lbz2",
 					"-liconv",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.ioshost;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = "LegHost/LegHost-Bridging-Header.h";
@@ -707,7 +749,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.ioshost.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
@@ -729,7 +771,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.ioshost.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
@@ -757,7 +799,7 @@
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.ioshost.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_OBJC_BRIDGING_HEADER = "LegHostTests/LegHostTests-Bridging-Header.h";
@@ -786,7 +828,7 @@
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.ioshost.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.shukelabs.leg.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_OBJC_BRIDGING_HEADER = "LegHostTests/LegHostTests-Bridging-Header.h";
