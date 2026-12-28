@@ -1280,7 +1280,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// The state a fixture run starts from.
     ///
     /// The state the guest program keeps between runs is the catalog of the
-    /// guest program, so it asks for a workspace again, and the exchange
+    /// guest program, so it starts with a new draft, and the exchange
     /// trail of the last run. Both are removed on the reset launch only: an
     /// ordinary relaunch and a retry after an interruption keep the
     /// workspace and the trail of the run before them, so a session can be
