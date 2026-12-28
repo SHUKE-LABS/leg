@@ -1625,17 +1625,11 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
             None,
             self.streaming,
         )?);
-        let split_boundaries = if span_tokens > budget.keep_recent_tokens && span_tokens <= usable {
+        let split_boundaries = if span_tokens > budget.keep_recent_tokens {
             active_span_split_boundaries(messages, active_start)
         } else {
             Vec::new()
         };
-        if starts.is_empty() && split_boundaries.is_empty() {
-            return Ok(crate::transport::routes::Decision::ContextUnfit {
-                reason: "the active user turn and tool chain cannot fit within the usable context budget"
-                    .to_string(),
-            });
-        }
 
         let base = self.composed_prompt();
         // The request that serves the turn carries the summary the
@@ -1676,19 +1670,44 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
         let walk = if split_boundaries.is_empty() {
             None
         } else {
-            Some(self.split_walk_boundary(
+            let target = self.split_walk_boundary(
                 &budget_projection,
                 &split_boundaries,
                 budget.keep_recent_tokens,
-            )?)
+            )?;
+            // The keep-recent target ignores the usable budget, so the walk
+            // moves on to the first cut that leaves room for its summary.
+            let (groups_to_drop, cut) = chosen.unwrap_or((starts.len(), active_start));
+            let fitting = split_boundaries
+                .iter()
+                .copied()
+                .filter(|&boundary| boundary >= target)
+                .find(|&boundary| {
+                    self.cut_summary_limit(&CompactionCut {
+                        groups_to_drop,
+                        cut,
+                        split: Some((active_start, boundary)),
+                    })
+                    .is_ok()
+                });
+            match fitting {
+                // A span within the usable budget may still be served by the
+                // anchor-only cut that ends the candidate list.
+                None if span_tokens <= usable => Some(target),
+                fitting => fitting,
+            }
         };
         let (chosen_groups, chosen_cut) = match chosen {
             Some((groups_to_drop, cut)) => (groups_to_drop, cut),
             None if walk.is_some() => (starts.len(), active_start),
             None => {
+                let reason = if starts.is_empty() {
+                    "the active user turn and tool chain cannot fit within the usable context budget"
+                } else {
+                    "the active user turn and tool chain cannot fit after dropping complete historical turns"
+                };
                 return Ok(crate::transport::routes::Decision::ContextUnfit {
-                    reason: "the active user turn and tool chain cannot fit after dropping complete historical turns"
-                        .to_string(),
+                    reason: reason.to_string(),
                 });
             }
         };
@@ -1895,9 +1914,13 @@ impl<'a, 'b, T: Transport> crate::transport::routes::RoutePlanner for ContextPla
             self.messages.drain(..staged.cut);
         }
         *self.active_start = self.active_start.saturating_sub(staged.cut);
-        let split_len = staged
-            .split
-            .map_or(0, |(anchor, split_cut)| split_cut - anchor - 1);
+        // Only the split rounds that precede the transcript move its start;
+        // the turn's own rounds are part of the transcript itself.
+        let split_len = staged.split.map_or(0, |(anchor, split_cut)| {
+            split_cut
+                .min(*self.transcript_start)
+                .saturating_sub(anchor + 1)
+        });
         *self.transcript_start = self
             .transcript_start
             .saturating_sub(staged.cut)
@@ -4305,6 +4328,164 @@ pub(crate) mod tests {
         );
         assert!(compactions.is_empty());
         assert_eq!(tool_loop.transport.requests.borrow().len(), 1);
+    }
+
+    /// Runs one active turn whose tool calls return `results` in order, then
+    /// a final reply, and collects the compactions it emits.
+    fn run_tool_rounds(
+        history: &[Message],
+        results: Vec<String>,
+        budget: ContextBudget,
+    ) -> (
+        TransportCall<TurnOutcome>,
+        ToolLoop<BudgetTransport>,
+        Vec<ContextCompaction>,
+    ) {
+        let mut replies = (1..=results.len())
+            .map(|round| Ok(tool_use_reply(&format!("t{round}"), "read")))
+            .collect::<Vec<_>>();
+        replies.push(Ok(AssistantReply::new("done")));
+        let tool_loop = ToolLoop::new(
+            BudgetTransport::new(replies),
+            sequence_result_registry(results),
+            None,
+        )
+        .with_context_budget(Some(budget));
+        let mut compactions = Vec::new();
+        let call = tool_loop.run_observed_with_system_prompt_and_context_with_attempts(
+            history,
+            None,
+            ContextTurn::new("sess-over-usable", 1),
+            &mut |_| {},
+            &mut |event| compactions.push(event),
+        );
+        (call, tool_loop, compactions)
+    }
+
+    /// Distinct tool results that each hit the 2,000 character projection.
+    fn large_results(rounds: usize) -> Vec<String> {
+        ["a", "b", "c", "d"][..rounds]
+            .iter()
+            .map(|letter| letter.repeat(2_501))
+            .collect()
+    }
+
+    fn tool_call_ids(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The text of every internal summary request the turn sent.
+    fn summarized_text(tool_loop: &ToolLoop<BudgetTransport>) -> String {
+        tool_loop
+            .transport
+            .summaries
+            .borrow()
+            .iter()
+            .flat_map(|summary| summary.messages.iter())
+            .map(Message::text)
+            .collect()
+    }
+
+    #[test]
+    fn active_span_over_the_usable_budget_splits() {
+        let active = Message::user("active request");
+        let [old_user, old_reply] = historical_turn("old context");
+        for history in [
+            vec![active.clone()],
+            vec![old_user, old_reply, active.clone()],
+        ] {
+            let has_history = history.len() > 1;
+            let (call, tool_loop, compactions) =
+                run_tool_rounds(&history, large_results(3), context_budget(2_300, 300, 500));
+            let outcome = call
+                .result
+                .expect("the over-budget span splits instead of failing");
+
+            let requests = tool_loop.transport.requests.borrow();
+            assert_eq!(requests.len(), 4);
+            for request in requests.iter() {
+                assert_paired_tool_rounds(request);
+                assert!(baseline_tokens(request.estimated_bytes) <= 2_000);
+            }
+            // The rounds the turn accumulated really exceed the usable budget
+            // on their own, without any history or summary.
+            let mut span = requests[2].messages[history.len() - 1..].to_vec();
+            span.extend_from_slice(&requests[3].messages[1..]);
+            assert_eq!(tool_call_ids(&span), ["t1", "t2", "t3"]);
+            assert!(
+                baseline_tokens(BudgetTransport::input_bytes(
+                    &span, None, false, true, 32_000
+                )) > 2_000
+            );
+
+            assert_eq!(requests[3].messages[0], active);
+            assert_eq!(tool_call_ids(&requests[3].messages), ["t3"]);
+            assert_eq!(requests[3].messages.len(), 3);
+            assert_eq!(compactions.len(), 1);
+            assert_eq!(compactions[0].split_first_kept_round, Some(2));
+            assert_eq!(compactions[0].retained_from_turn_index, 1);
+
+            let source = summarized_text(&tool_loop);
+            assert!(source.contains(&"a".repeat(2_000)) && source.contains(&"b".repeat(2_000)));
+            assert!(!source.contains(&"c".repeat(2_000)));
+            assert!(!source.contains("active request"));
+            assert_eq!(source.contains("old context"), has_history);
+
+            // The caller already holds the active user message, so the
+            // transcript carries the kept rounds only.
+            assert_eq!(outcome.transcript.len(), 2);
+            assert_eq!(tool_call_ids(&outcome.transcript), ["t3"]);
+        }
+    }
+
+    #[test]
+    fn split_advances_past_a_keep_recent_cut_over_the_usable_budget() {
+        // Reaching the keep-recent target takes all three rounds, which do
+        // not fit; the two latest rounds do.
+        let (call, tool_loop, compactions) = run_tool_rounds(
+            &[Message::user("active request")],
+            large_results(3),
+            context_budget(2_300, 300, 1_800),
+        );
+        call.result.expect("a deeper cut fits the usable budget");
+
+        let requests = tool_loop.transport.requests.borrow();
+        assert_eq!(tool_call_ids(&requests[3].messages), ["t2", "t3"]);
+        assert!(baseline_tokens(requests[3].estimated_bytes) <= 2_000);
+        assert_eq!(compactions.len(), 1);
+        assert_eq!(compactions[0].split_first_kept_round, Some(1));
+    }
+
+    #[test]
+    fn latest_round_over_the_usable_budget_fails_without_a_summary() {
+        let large = "x".repeat(2_501);
+        for results in [vec![large.clone()], vec!["short".to_string(), large]] {
+            let rounds = results.len();
+            let (call, tool_loop, compactions) = run_tool_rounds(
+                &[Message::user("active request")],
+                results,
+                context_budget(900, 200, 100),
+            );
+
+            let error = call.result.unwrap_err();
+            assert_eq!(error.kind(), "context_window");
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot fit within the usable context budget"),
+                "{error}"
+            );
+            assert!(compactions.is_empty());
+            assert!(tool_loop.transport.summaries.borrow().is_empty());
+            assert_eq!(tool_loop.transport.requests.borrow().len(), rounds);
+        }
     }
 
     /// A user turn carrying one base64 image of the given encoded size.
