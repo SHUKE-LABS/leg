@@ -336,12 +336,15 @@ device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28).
 ## The file handoff to a Shortcut on the device
 
 The run for [#312](https://github.com/SHUKE-LABS/leg/issues/312), on the
-device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28). The
-tests of these rows are local and not in the repository. The guest sends the
-requests through the pinned `leg-bridge`; XCUITest answers the system prompts
-and the pickers. The rows that name the simulator come from the iOS Simulator
-(iOS 27.3) with the same build of the host; the other rows come from the
-device (iOS 27.3.1).
+device and on the build of the commit `4a7fa70` of #424, before it was
+squashed. The rows of the simulator come from a local build with the log of
+the item of the pasteboard on top of it, and the row of the item of the
+pasteboard is the evidence of that log; the rows of the device come from the
+committed build. The tests of these rows are local and not in the repository.
+The guest sends the requests through the pinned `leg-bridge`; XCUITest answers
+the system prompts and the pickers. The rows that name the simulator come from
+the iOS Simulator (iOS 27.3) with the same build of the host; the other rows
+come from the device (iOS 27.3.1).
 
 | Item | Result | Evidence |
 | --- | --- | --- |
@@ -350,5 +353,6 @@ device (iOS 27.3.1).
 | The item on the pasteboard | pass | the local build wrote a log of the item: the load handler of the item was called in the second of the write, the provider answered the 10044 bytes of the file, and the item was cleared at the end of the run |
 | The paste prompt | pass | iOS asked for nothing: no "Allow Paste" and no "Allow Once" appeared while the Shortcuts app was in front |
 | The file reaches the Shortcut | pass on the simulator | `ROW run=ok` and `VALUE 10 KB`: the Shortcut "Get Details of Files" with the detail "File Size" and the input "Shortcut Input" read the 10044 bytes of the file, and the Shortcuts app formats the size. The Shortcut sees the item, not the name of the file: with the detail "Name" it answers "Clipboard 29 Dec 2026 at 3.24 AM" |
+| The control: a file of the Files app | `error`/`missing_result` | a file copied by hand in the Files app, and the host writing nothing to the clipboard, gave `error`/`missing_result` ("the Shortcut completed without a result"); the cause is not known |
 | The cancellation of the run | pass on the simulator | the guest interrupts the bridge while it waits for the Shortcut: `ROW run=cancelled:cancelled`, and the audit of the guest holds `cancelled`/`cancelled` |
 | The timeout of the run | pass on the simulator | the call with a deadline of 1500 ms ends with `ROW run=error:timeout`, and the audit of the guest holds `error`/`timeout` with the duration of the deadline |

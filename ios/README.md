@@ -413,7 +413,7 @@ overwritten. The item expires at the deadline of the request, and the host
 removes it when the run ends, unless another app has written to the clipboard
 since. A Shortcut reads the content of the file, not its name: iOS names the
 item of the pasteboard itself, so an action that asks for the name of a file
-answers "Clipboard <date>". Text and JSON inputs and
+answers `Clipboard <date>`. Text and JSON inputs and
 callback results are capped at 32 KiB;
 callback waits are capped at 30 seconds.
 Callback URLs carry a host-generated one-time state value rather than the

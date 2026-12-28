@@ -27,7 +27,7 @@ Use this Skill only when the user asks to run an existing iOS Shortcut.
    is overwritten while it is there. Say so before you ask to run it.
    The Shortcut receives the content of the file, not its name: iOS names the
    item of the pasteboard itself, so an action that asks for the name of a
-   file answers "Clipboard <date>".
+   file answers `Clipboard <date>`.
 5. Follow the bridge approval flow. A response with status
    `approval_required` means that no Shortcut ran; continue only with the
    fresh request id, the same name and input, and the approval token returned
