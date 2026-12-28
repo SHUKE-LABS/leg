@@ -54,7 +54,7 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
          confirmation: @escaping (String, String) async -> Bool = { name, summary in
              await ShortcutConfirmation.confirm(name: name, summary: summary)
          },
-         opener: @escaping (URL) async -> Bool = { url in
+         opener: @escaping (URL) async -> Bool = { @MainActor url in
              await withCheckedContinuation { continuation in
                  UIApplication.shared.open(url, options: [:]) { opened in
                      continuation.resume(returning: opened)

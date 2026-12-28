@@ -68,8 +68,9 @@ uses it, and change the inspection with it.
 ## Device checklist
 
 Run it on a phone with no earlier install, from the TestFlight build when there
-is one. Record the result of each row, the iOS version and the build with the
-release.
+is one. Remove a development build with the old bundle ID
+`com.shukelabs.leg.ioshost` too: it can take the Shortcuts callback. Record the
+result of each row, the iOS version and the build with the release.
 
 | Step | Expected |
 | --- | --- |
