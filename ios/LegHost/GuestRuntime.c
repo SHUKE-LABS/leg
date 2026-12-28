@@ -71,6 +71,12 @@ static pthread_mutex_t notify_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool runtime_booted = false;
 
 static struct tty *session_tty = NULL;
+/* The last size the host reported. The terminal of the host can report its size
+ * before the session has a terminal, and it does not report it again, so the
+ * next session starts with this size. The mutex keeps a report and the start of
+ * a session apart. */
+static pthread_mutex_t session_size_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct winsize_ session_size = {.col = 80, .row = 24};
 
 /* The pid of the process the session runs. Only its exit ends the session: a
  * helper process the guest program spawns exits on its own, and the session
@@ -363,11 +369,12 @@ int guest_runtime_start_session(const char *program, const char *arguments,
     tty_release(tty);
     unlock(&ttys_lock);
 
-    session_tty = tty;
-
     /* The guest program asks for the terminal size as soon as it starts, so
-     * the terminal gets a usable size before the program runs. */
-    tty_set_winsize(tty, (struct winsize_) {.col = 80, .row = 24});
+     * the terminal gets its size before the program runs. */
+    pthread_mutex_lock(&session_size_mutex);
+    session_tty = tty;
+    tty_set_winsize(tty, session_size);
+    pthread_mutex_unlock(&session_size_mutex);
 
     /* The endpoint of the capability bridge is a file of the guest, so it is
      * made in the task context of the session, before the program runs. */
@@ -434,14 +441,16 @@ int guest_runtime_write_input(const void *data, size_t length) {
 }
 
 int guest_runtime_resize(int columns, int rows) {
-    struct tty *tty = session_tty;
-    if (tty == NULL)
-        return -ENOTTY;
     if (columns <= 0 || rows <= 0)
         return -EINVAL;
 
-    tty_set_winsize(tty, (struct winsize_) {.col = columns, .row = rows});
-    return 0;
+    pthread_mutex_lock(&session_size_mutex);
+    session_size = (struct winsize_) {.col = columns, .row = rows};
+    struct tty *tty = session_tty;
+    if (tty != NULL)
+        tty_set_winsize(tty, session_size);
+    pthread_mutex_unlock(&session_size_mutex);
+    return tty != NULL ? 0 : -ENOTTY;
 }
 
 void guest_runtime_shutdown(void) {

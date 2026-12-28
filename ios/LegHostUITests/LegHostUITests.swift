@@ -285,6 +285,26 @@ final class LegHostUITests: XCTestCase {
         XCTAssertTrue(waitForTerminalText("SLASH_OK", timeout: 60), "the session did not start in /")
     }
 
+    /// The terminal of the host can report its size before the session starts.
+    /// The session has that size without another resize, so the test leaves the
+    /// keyboard closed.
+    func testTheSessionStartsWithTheSizeOfTheTerminal() {
+        // The wait lets a report that comes after the start arrive as well.
+        let script = "sleep 5; set -- $(stty size); echo GRID_$2x$1; exec cat"
+        app.terminate()
+        app.launchArguments = Self.launchArguments + [
+            "-leghost-reset", "-leghost-program", "/bin/sh",
+            "-leghost-program-script-base64", Data(script.utf8).base64EncodedString(),
+        ]
+        app.launch()
+        XCTAssertTrue(app.otherElements["guest-terminal"].waitForExistence(timeout: startTimeout),
+                      "the terminal is missing")
+        XCTAssertTrue(waitForTerminalText("GRID_", timeout: 60), "the guest did not print its size")
+        let size = app.staticTexts["guest-terminal-size"].label
+        XCTAssertTrue(waitForTerminalText("GRID_\(size)", timeout: 10),
+                      "the guest does not have the size of the terminal, \(size)")
+    }
+
     /// The bridge of the ios-mobile bundle runs in the imported guest.
     ///
     /// `leg-bridge --help` exits 0 and an unknown argument exits 2, so the

@@ -70,7 +70,8 @@ void guest_runtime_clear_output(void);
 /* Writes guest input into the terminal. Returns the number of bytes taken. */
 int guest_runtime_write_input(const void *data, size_t length);
 
-/* Reports the new terminal size to the guest. */
+/* Reports the new terminal size to the guest. Without a session it returns
+ * -ENOTTY and keeps the size for the next session. */
 int guest_runtime_resize(int columns, int rows);
 
 /* Ends the session and releases the terminal. */
