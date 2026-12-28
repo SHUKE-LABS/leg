@@ -189,7 +189,7 @@ enum ProviderConfigurationError: LocalizedError, Equatable {
 /// half-written item is refused instead of half-applied.
 enum ProviderConfigurationStore {
     /// The Keychain service of the provider configuration.
-    static let service = "com.shukelabs.leg.ioshost.provider"
+    static let service = "com.shukelabs.leg.provider"
     /// The Keychain account of the provider configuration.
     static let account = "default"
     /// The keys the configuration JSON holds, and nothing else.

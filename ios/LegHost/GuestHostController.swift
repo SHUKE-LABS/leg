@@ -62,9 +62,9 @@ struct GuestHostError: LocalizedError {
 
 /// The launch controls of one run of the host.
 ///
-/// The provider, the fixture and the fault controls are DEBUG-only. Provider
-/// overrides configure one run in memory; the separate provider-reset control
-/// clears the host-owned item once for a UI test.
+/// Every control is DEBUG-only: a Release build reads no launch argument.
+/// Provider overrides configure one run in memory; the separate provider-reset
+/// control clears the host-owned item once for a UI test.
 struct HostLaunchOptions {
     /// The fixture scenario, when the run is a fixture run.
     var fixtureScenario: LoopbackFixture.Scenario?
@@ -74,6 +74,8 @@ struct HostLaunchOptions {
     var hasNoProvider = false
     /// Whether a DEBUG test launch clears the persisted provider item first.
     var resetProvider = false
+    /// Whether the run removes the guest root and imports it again.
+    var resetGuest = false
     /// The guest program the session runs.
     var program = HostLaunchOptions.defaultProgram
     /// The arguments the guest program gets after its own, in order.
@@ -174,12 +176,14 @@ struct HostLaunchOptions {
             let argument = arguments[index]
             var consumed = 1
             switch argument {
+            #if DEBUG
             case "-leghost-program":
                 if index + 1 < arguments.count {
                     options.program = arguments[index + 1]
                     consumed = 2
                 }
-            #if DEBUG
+            case "-leghost-reset":
+                options.resetGuest = true
             case "-leghost-program-arg":
                 if index + 1 < arguments.count {
                     options.programArguments.append(arguments[index + 1])
@@ -921,7 +925,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// Provisions the guest root.
     func provisionGuest() async throws {
         do {
-            try Self.removeProvisionedRootIfRequested()
+            try resetGuestRootIfRequested()
             phase = .provisioning
             detail = "Verifying the pinned guest inputs"
             guard let pins else {
@@ -1230,16 +1234,14 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         try testArtifactsDirectory().appendingPathComponent("request-ledger.jsonl")
     }
 
-    /// Removes the provisioned root when the app was started with
-    /// `-leghost-reset`. The simulator tests use it to start from a known
-    /// state, and it is the way to import the guest root again without
-    /// removing the app.
-    private static func removeProvisionedRootIfRequested() throws {
-        guard ProcessInfo.processInfo.arguments.contains("-leghost-reset") else { return }
-        let roots = try rootsDirectory()
-        if FileManager.default.fileExists(atPath: roots.path) {
-            try FileManager.default.removeItem(at: roots)
-        }
+    /// Removes the provisioned root when the user asked for it in About, or
+    /// when a test launch did.
+    ///
+    /// A runtime that booted keeps the root mounted until the process ends,
+    /// so a retry after that leaves the root and the request alone.
+    private func resetGuestRootIfRequested() throws {
+        guard state.boots == 0 else { return }
+        try GuestReset.perform(roots: Self.rootsDirectory(), forced: options.resetGuest)
     }
 
     /// Opens the durable ledger of the requests the fixture accepts.

@@ -748,6 +748,9 @@ jobs:
               testImagesFromEverySourceReachTheGuestAsOpaqueNotices
               testARejectedImageStagesNothing
               testAnInsertedImageReachesTheProviderAsOneOrderedTurn
+          - shard: ui-about
+            class: AboutUITests
+            tests: testTheNoticesAreReadableAndTheGuestIsResetAtTheNextLaunch
           # The narrowest screen the terminal has to be readable on: 390x844.
           - shard: ui-turn
             class: LegHostFixtureUITests
