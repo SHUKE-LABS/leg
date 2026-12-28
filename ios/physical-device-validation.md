@@ -339,14 +339,16 @@ The run for [#312](https://github.com/SHUKE-LABS/leg/issues/312), on the
 device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28). The
 tests of these rows are local and not in the repository. The guest sends the
 requests through the pinned `leg-bridge`; XCUITest answers the system prompts
-and the pickers.
+and the pickers. The rows that name the simulator come from the iOS Simulator
+(iOS 27.3) with the same build of the host; the other rows come from the
+device (iOS 27.3.1).
 
 | Item | Result | Evidence |
 | --- | --- | --- |
 | The registration takes the File kind | pass | the form shows `Accepted input, File` and the explanation "A file of the guest workspace, handed over through the clipboard."; the saved row shows "File" |
 | The import of the file | pass | `import=ok`: the copy of the picked file is in the workspace of the guest with its SHA-256 and its size |
-| The item on the pasteboard | pass | the local build wrote a log of the item: the Shortcuts app asked for it, the provider answered the 10044 bytes of the file in the same second, and the item was cleared at the end of the run |
+| The item on the pasteboard | pass | the local build wrote a log of the item: the load handler of the item was called in the second of the write, the provider answered the 10044 bytes of the file, and the item was cleared at the end of the run |
 | The paste prompt | pass | iOS asked for nothing: no "Allow Paste" and no "Allow Once" appeared while the Shortcuts app was in front |
-| The file reaches the Shortcut | not run | the first round trip ended with `error`/`missing_result`, because the action of the Shortcut of the phone had both of its parameters unset ("Get [Detail] from [File]" with no detail and no input); the action was set to the name and to the Shortcut Input, and the run again waits for the phone to be unlocked |
-| The cancellation of the run | not run | the phone locked before the run; the run waits for a time that the owner of the phone chooses |
-| The timeout of the run | not run | as the cancellation |
+| The file reaches the Shortcut | pass on the simulator | `ROW run=ok` and `VALUE 10 KB`: the Shortcut "Get Details of Files" with the detail "File Size" and the input "Shortcut Input" read the 10044 bytes of the file, and the Shortcuts app formats the size. The Shortcut sees the item, not the name of the file: with the detail "Name" it answers "Clipboard 29 Dec 2026 at 3.24 AM" |
+| The cancellation of the run | pass on the simulator | the guest interrupts the bridge while it waits for the Shortcut: `ROW run=cancelled:cancelled`, and the audit of the guest holds `cancelled`/`cancelled` |
+| The timeout of the run | pass on the simulator | the call with a deadline of 1500 ms ends with `ROW run=error:timeout`, and the audit of the guest holds `error`/`timeout` with the duration of the deadline |
