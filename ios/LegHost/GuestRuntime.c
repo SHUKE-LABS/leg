@@ -915,6 +915,24 @@ static void check_task_release(struct task *task, struct task *previous) {
     unlock(&pids_lock);
 }
 
+/* Makes a group of the guest for a check. Returns NULL when it could not be
+ * made. */
+static struct tgroup *check_group_new(void) {
+    struct tgroup *group = calloc(1, sizeof(*group));
+    if (group == NULL)
+        return NULL;
+    list_init(&group->threads);
+    list_init(&group->session);
+    list_init(&group->pgroup);
+    lock_init(&group->lock);
+    cond_init(&group->child_exit);
+    cond_init(&group->stopped_cond);
+    /* A check that gives the guest files needs the group to hold them, so
+     * the limit of the files of the group is not zero. */
+    group->limits[RLIMIT_NOFILE_] = (struct rlimit_) {.cur = 1024, .max = 1024};
+    return group;
+}
+
 /* The guest page of the futex check: the futex word, the deadline and the
  * time the guest clock shows. */
 #define FUTEX_CHECK_PAGE 0x10000
@@ -1241,17 +1259,11 @@ int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_
                                   int *cwd_result) {
     struct proc_dir_entry *stat = proc_check_entry("stat");
     struct proc_dir_entry *cwd = proc_check_entry("cwd");
-    struct tgroup *group = calloc(1, sizeof(*group));
+    struct tgroup *group = check_group_new();
     if (stat == NULL || cwd == NULL || group == NULL || size == 0) {
         free(group);
         return 1;
     }
-    list_init(&group->threads);
-    list_init(&group->session);
-    list_init(&group->pgroup);
-    lock_init(&group->lock);
-    cond_init(&group->child_exit);
-    cond_init(&group->stopped_cond);
 
     /* The threads share what the threads of a guest share, so the exit of
      * the leader leaves the resources to the other thread. */
@@ -1354,21 +1366,6 @@ static size_t signal_exit_check_call(uint8_t *code, int number, int arg0,
     code[offset++] = 0xcd;
     code[offset++] = 0x80;
     return offset;
-}
-
-/* A group of the guest that the check makes. */
-static struct tgroup *signal_exit_check_group(void) {
-    struct tgroup *group = calloc(1, sizeof(*group));
-    if (group == NULL)
-        return NULL;
-    list_init(&group->threads);
-    list_init(&group->session);
-    list_init(&group->pgroup);
-    lock_init(&group->lock);
-    cond_init(&group->child_exit);
-    cond_init(&group->stopped_cond);
-    group->limits[RLIMIT_NOFILE_] = (struct rlimit_) {.cur = 1024, .max = 1024};
-    return group;
 }
 
 /* A task of the guest with its own address space, its own files and its own
@@ -1500,8 +1497,8 @@ int guest_runtime_check_blocked_signal_exit(void) {
 
     if (pipe(data_pipe) != 0 || pipe(ready_pipe) != 0)
         goto out;
-    group = signal_exit_check_group();
-    parent_group = signal_exit_check_group();
+    group = check_group_new();
+    parent_group = check_group_new();
     if (group == NULL || parent_group == NULL)
         goto out;
 
