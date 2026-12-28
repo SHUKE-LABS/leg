@@ -315,9 +315,12 @@ static void json_free(struct json_value *value) {
         free(value->items);
         break;
     case JSON_OBJECT:
-        for (struct json_member *member = value->members; member != NULL; member = member->next) {
+        for (struct json_member *member = value->members; member != NULL;) {
+            struct json_member *next = member->next;
             free(member->name);
             json_free(member->value);
+            free(member);
+            member = next;
         }
         break;
     default:
@@ -1429,6 +1432,35 @@ static bool copy_entry(struct archive *in, struct archive *out, uint64_t *size_o
     return true;
 }
 
+/* Reads the bundled Shortcut Skill, a regular file of a limited size. The host
+ * logs the errors, so they name no path of the device. */
+static bool read_shortcut_skill(const char *path, char **out, size_t *out_length, char *error,
+                                size_t error_size) {
+    struct stat info;
+    if (lstat(path, &info) != 0) {
+        set_error(error, error_size, "cannot stat the bundled Shortcut Skill: %s", strerror(errno));
+        return false;
+    }
+    if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
+        (uintmax_t) info.st_size > GUEST_MAX_SHORTCUT_SKILL_BYTES) {
+        set_error(error, error_size, "the Shortcut Skill is not a regular file of at most %d bytes",
+                  GUEST_MAX_SHORTCUT_SKILL_BYTES);
+        return false;
+    }
+    if (!read_whole_file(path, out, out_length, NULL, 0)) {
+        set_error(error, error_size, "cannot read the bundled Shortcut Skill");
+        return false;
+    }
+    if (*out_length > GUEST_MAX_SHORTCUT_SKILL_BYTES) {
+        free(*out);
+        *out = NULL;
+        set_error(error, error_size, "the Shortcut Skill is larger than %d bytes",
+                  GUEST_MAX_SHORTCUT_SKILL_BYTES);
+        return false;
+    }
+    return true;
+}
+
 /*
  * Merges the Alpine root, the four guest programs and the guest bundle marker
  * into one staging archive. The Alpine entries are streamed straight through,
@@ -1637,18 +1669,6 @@ static bool build_staging_archive(const char *alpine_path, const char *bundle_pa
      * Skills v1 discovery rules can activate it without changing desktop
      * registries or the guest bundle programs. */
     if (shortcut_skill_path != NULL) {
-        struct stat skill_info;
-        if (lstat(shortcut_skill_path, &skill_info) != 0) {
-            set_error(error, error_size, "cannot stat the Shortcut Skill %s: %s", shortcut_skill_path,
-                      strerror(errno));
-            goto done;
-        }
-        if (!S_ISREG(skill_info.st_mode) || skill_info.st_size < 0 ||
-            (uintmax_t) skill_info.st_size > GUEST_MAX_SHORTCUT_SKILL_BYTES) {
-            set_error(error, error_size, "the Shortcut Skill is not a regular file of at most %d bytes",
-                      GUEST_MAX_SHORTCUT_SKILL_BYTES);
-            goto done;
-        }
         if (staged_list_find(files, GUEST_SHORTCUT_SKILL_PATH) != NULL) {
             set_error(error, error_size, "the Alpine root already contains %s", GUEST_SHORTCUT_SKILL_PATH);
             goto done;
@@ -1656,14 +1676,8 @@ static bool build_staging_archive(const char *alpine_path, const char *bundle_pa
 
         char *skill = NULL;
         size_t skill_length = 0;
-        if (!read_whole_file(shortcut_skill_path, &skill, &skill_length, error, error_size))
+        if (!read_shortcut_skill(shortcut_skill_path, &skill, &skill_length, error, error_size))
             goto done;
-        if (skill_length > GUEST_MAX_SHORTCUT_SKILL_BYTES) {
-            free(skill);
-            set_error(error, error_size, "the Shortcut Skill is larger than %d bytes",
-                      GUEST_MAX_SHORTCUT_SKILL_BYTES);
-            goto done;
-        }
         if (!write_entry_header(out, GUEST_SHORTCUT_SKILL_PATH, AE_IFREG, 0644,
                                 (uint64_t) skill_length, NULL, NULL, 0, error, error_size)) {
             free(skill);
@@ -1873,11 +1887,12 @@ enum reuse_state { REUSE_ABSENT, REUSE_VALID, REUSE_INVALID };
 /*
  * Checks whether the active root can be reused: the marker has to match the
  * pins and the four guest programs have to have the digests the marker and
- * the guest bundle manifest recorded.
+ * the guest bundle manifest recorded. The Shortcut Skill has no say: the user
+ * can change it from the guest, and replacing the root would take every file
+ * of the user with it. restore_shortcut_skill() repairs it instead.
  */
 static enum reuse_state check_active_root(const char *active, const struct guest_pins *pins,
                                           const struct guest_bundle *bundle,
-                                          const char *shortcut_skill_path,
                                           char marker_sha[SHA256_HEX_LEN + 1], char *error,
                                           size_t error_size) {
     char path[GUEST_PATH_MAX];
@@ -1919,18 +1934,6 @@ static enum reuse_state check_active_root(const char *active, const struct guest
                 break;
             }
         }
-        if (ok && shortcut_skill_path != NULL) {
-            const struct json_value *record = marker_find_file(marker, GUEST_SHORTCUT_SKILL_PATH);
-            const char *sha = json_as_string(json_member_get(record, "sha256"));
-            char expected[SHA256_HEX_LEN + 1];
-            if (sha == NULL || !sha256_of_file(shortcut_skill_path, expected, error, error_size) ||
-                strcmp(sha, expected) != 0) {
-                if (sha != NULL && (error == NULL || error_size == 0 || error[0] == '\0'))
-                    set_error(error, error_size,
-                              "the active root records a different Shortcut Skill digest");
-                ok = false;
-            }
-        }
     }
     json_free(marker);
     if (!ok)
@@ -1951,15 +1954,6 @@ static enum reuse_state check_active_root(const char *active, const struct guest
     sha256_hex(guest_shell_shim, sizeof(guest_shell_shim) - 1, shim_sha);
     if (!verify_file_digest(path, shim_sha, error, error_size))
         return REUSE_INVALID;
-
-    if (shortcut_skill_path != NULL) {
-        char skill_sha[SHA256_HEX_LEN + 1];
-        if (!sha256_of_file(shortcut_skill_path, skill_sha, error, error_size))
-            return REUSE_INVALID;
-        snprintf(path, sizeof(path), "%s/data%s", active, GUEST_SHORTCUT_SKILL_PATH);
-        if (!verify_file_digest(path, skill_sha, error, error_size))
-            return REUSE_INVALID;
-    }
 
     return REUSE_VALID;
 }
@@ -2019,6 +2013,205 @@ static bool publish_active_root(const char *staging, const char *active, const c
     }
     remove_tree(replaced);
     return true;
+}
+
+/* ---------------------------------------------------------- Skill repair */
+
+/*
+ * Replaces a file of the active root in one rename. The new content is staged
+ * in `roots_dir` under a name cleanup_stale_staging() removes, and is durable
+ * before the rename: a torn marker would cost the user the whole root.
+ */
+static bool replace_root_file(const char *roots_dir, const char *active, const char *guest_path,
+                              const char *contents, size_t length, char *error, size_t error_size) {
+    char id[32];
+    make_staging_id(id, sizeof(id));
+    char staged[GUEST_PATH_MAX];
+    char target[GUEST_PATH_MAX];
+    if (snprintf(staged, sizeof(staged), "%s/%s%s", roots_dir, GUEST_STAGING_DIR_PREFIX, id) >=
+            (int) sizeof(staged) ||
+        snprintf(target, sizeof(target), "%s/data%s", active, guest_path) >= (int) sizeof(target)) {
+        set_error(error, error_size, "the path of %s is too long", guest_path);
+        return false;
+    }
+
+    int fd = open(staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        set_error(error, error_size, "cannot stage %s: %s", guest_path, strerror(errno));
+        return false;
+    }
+    bool ok = true;
+    for (size_t done = 0; ok && done < length;) {
+        ssize_t wrote = write(fd, contents + done, length - done);
+        if (wrote > 0)
+            done += (size_t) wrote;
+        else if (wrote == 0 || errno != EINTR)
+            ok = false;
+    }
+    ok = ok && fchmod(fd, 0644) == 0 && fsync(fd) == 0;
+    int saved = errno;
+    if (close(fd) != 0 && ok) {
+        saved = errno;
+        ok = false;
+    }
+    if (ok && rename(staged, target) != 0) {
+        saved = errno;
+        ok = false;
+    }
+    if (!ok) {
+        unlink(staged);
+        set_error(error, error_size, "cannot write %s: %s", guest_path, strerror(saved));
+    }
+    return ok;
+}
+
+/* Makes the missing directories above `guest_path` in the active root. */
+static bool make_root_parents(const char *active, const char *guest_path, char *error,
+                              size_t error_size) {
+    char path[GUEST_PATH_MAX];
+    int prefix = snprintf(path, sizeof(path), "%s/data", active);
+    if (prefix < 0 || (size_t) prefix + strlen(guest_path) >= sizeof(path)) {
+        set_error(error, error_size, "the path of %s is too long", guest_path);
+        return false;
+    }
+    strcpy(path + prefix, guest_path);
+    for (char *slash = strchr(path + prefix + 1, '/'); slash != NULL; slash = strchr(slash + 1, '/')) {
+        *slash = '\0';
+        struct stat info;
+        if (mkdir(path, 0755) != 0 && errno != EEXIST) {
+            set_error(error, error_size, "cannot make %s: %s", path + prefix, strerror(errno));
+            return false;
+        }
+        if (lstat(path, &info) != 0 || !S_ISDIR(info.st_mode)) {
+            set_error(error, error_size, "%s is not a directory", path + prefix);
+            return false;
+        }
+        *slash = '/';
+    }
+    return true;
+}
+
+/*
+ * Reads the staged file records of a marker, with `skill` in the place of the
+ * record of the Shortcut Skill, or at the end when there is none. A record
+ * that is not what build_marker() writes fails the read, so none gets lost.
+ */
+static bool read_marker_files(const struct json_value *marker, const struct staged_file *skill,
+                              struct staged_list *files, char *error, size_t error_size) {
+    const struct json_value *records = json_member_get(marker, "files");
+    if (records == NULL || records->type != JSON_ARRAY) {
+        set_error(error, error_size, "the guest bundle marker has no list of files");
+        return false;
+    }
+    bool placed = false;
+    for (size_t i = 0; i < records->count; i++) {
+        const struct json_value *item = records->items[i];
+        const char *path = json_as_string(json_member_get(item, "path"));
+        const char *type = json_as_string(json_member_get(item, "type"));
+        const char *sha = json_as_string(json_member_get(item, "sha256"));
+        double size = 0;
+        struct staged_file record;
+        memset(&record, 0, sizeof(record));
+        if (path == NULL || strlen(path) >= sizeof(record.path) || type == NULL ||
+            (strcmp(type, "file") != 0 && strcmp(type, "symlink") != 0) || sha == NULL ||
+            strlen(sha) >= sizeof(record.sha256) || !json_as_number(json_member_get(item, "size"), &size) ||
+            !(size >= 0 && size <= 9007199254740992.0)) {
+            set_error(error, error_size, "the guest bundle marker has an unusable file record");
+            return false;
+        }
+        if (strcmp(path, skill->path) == 0) {
+            if (placed)
+                continue;
+            record = *skill;
+            placed = true;
+        } else {
+            strcpy(record.path, path);
+            record.symlink = strcmp(type, "symlink") == 0;
+            record.size = (uint64_t) size;
+            strcpy(record.sha256, sha);
+        }
+        if (!staged_list_add(files, &record)) {
+            set_error(error, error_size, "out of memory reading the guest bundle marker");
+            return false;
+        }
+    }
+    if (!placed && !staged_list_add(files, skill)) {
+        set_error(error, error_size, "out of memory reading the guest bundle marker");
+        return false;
+    }
+    return true;
+}
+
+/* Whether the active root holds the Skill `skill` describes. Anything but a
+ * regular file is not opened: opening a FIFO would block. */
+static bool root_has_skill(const char *active, const struct staged_file *skill) {
+    char path[GUEST_PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/data%s", active, skill->path) >= (int) sizeof(path))
+        return false;
+    struct stat info;
+    char digest[SHA256_HEX_LEN + 1];
+    return lstat(path, &info) == 0 && S_ISREG(info.st_mode) &&
+           sha256_of_file(path, digest, NULL, 0) && strcmp(digest, skill->sha256) == 0;
+}
+
+/*
+ * Puts the bundled Shortcut Skill back into a root that is reused, and its
+ * digest into the marker. Only what differs is written, the Skill before the
+ * marker, so the next launch sees and finishes a repair that did not.
+ */
+static bool restore_shortcut_skill(const char *roots_dir, const char *active,
+                                   const struct guest_pins *pins, const char *shortcut_skill_path,
+                                   char marker_sha[SHA256_HEX_LEN + 1], char *error,
+                                   size_t error_size) {
+    char *contents = NULL;
+    size_t length = 0;
+    if (!read_shortcut_skill(shortcut_skill_path, &contents, &length, error, error_size))
+        return false;
+
+    struct staged_file skill;
+    memset(&skill, 0, sizeof(skill));
+    snprintf(skill.path, sizeof(skill.path), "%s", GUEST_SHORTCUT_SKILL_PATH);
+    skill.size = length;
+    sha256_hex(contents, length, skill.sha256);
+
+    bool ok = root_has_skill(active, &skill) ||
+              (make_root_parents(active, skill.path, error, error_size) &&
+               replace_root_file(roots_dir, active, skill.path, contents, length, error, error_size));
+    free(contents);
+    if (!ok)
+        return false;
+
+    char path[GUEST_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/data%s", active, GUEST_MARKER_PATH);
+    char *text = NULL;
+    size_t text_length = 0;
+    if (!read_whole_file(path, &text, &text_length, NULL, 0)) {
+        set_error(error, error_size, "cannot read the guest bundle marker");
+        return false;
+    }
+    struct json_value *marker = json_parse(text, error, error_size);
+    free(text);
+    if (marker == NULL)
+        return false;
+
+    const char *recorded =
+        json_as_string(json_member_get(marker_find_file(marker, skill.path), "sha256"));
+    if (recorded == NULL || strcmp(recorded, skill.sha256) != 0) {
+        struct staged_list files;
+        memset(&files, 0, sizeof(files));
+        char *rebuilt = NULL;
+        size_t rebuilt_length = 0;
+        ok = read_marker_files(marker, &skill, &files, error, error_size) &&
+             build_marker(pins, &files, &rebuilt, &rebuilt_length, error, error_size) &&
+             replace_root_file(roots_dir, active, GUEST_MARKER_PATH, rebuilt, rebuilt_length, error,
+                               error_size);
+        if (ok)
+            sha256_hex(rebuilt, rebuilt_length, marker_sha);
+        free(rebuilt);
+        staged_list_free(&files);
+    }
+    json_free(marker);
+    return ok;
 }
 
 /* ------------------------------------------------------------------ driver */
@@ -2124,10 +2317,15 @@ int guest_provision(const struct guest_pins *pins, const char *guest_bundle_path
     /* 5. An existing root is reused when the marker and the four guest
      * programs still verify against the pins. */
     char marker_sha[SHA256_HEX_LEN + 1] = {0};
-    enum reuse_state reuse = check_active_root(active, pins, &bundle, options->shortcut_skill_path,
-                                               marker_sha, status_message, sizeof(status_message));
+    enum reuse_state reuse = check_active_root(active, pins, &bundle, marker_sha, status_message,
+                                               sizeof(status_message));
     if (reuse == REUSE_VALID) {
         guest_bundle_free(&bundle);
+        /* A Skill that cannot be repaired is no reason to lose the root. */
+        if (options->shortcut_skill_path != NULL &&
+            !restore_shortcut_skill(roots_dir, active, pins, options->shortcut_skill_path, marker_sha,
+                                    status_message, sizeof(status_message)))
+            snprintf(result->skill_error, sizeof(result->skill_error), "%s", status_message);
         snprintf(result->active_root, sizeof(result->active_root), "%s", active);
         memcpy(result->marker_sha256, marker_sha, sizeof(marker_sha));
         result->reused = true;

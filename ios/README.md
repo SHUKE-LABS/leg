@@ -34,6 +34,22 @@ commands with `bash -lc`, so the provisioner stages a shim at
 verified with the other staged files, and a root that was imported before
 the shim existed is imported again.
 
+Importing a root deletes the one before it, with the sessions, the packages
+and every other file in the guest. At launch the host decides by what differs:
+
+| Difference | Root |
+| --- | --- |
+| The pinned archives or the compatibility contract in the marker, `/etc/leg/guest-bundle.json` | replaced |
+| A guest program in `/usr/local/bin`, or the `bash` shim | replaced |
+| The marker is missing or unreadable | replaced |
+| The Shortcut Skill, `/root/.agents/skills/shortcuts/SKILL.md`, is missing, changed, or not the one in the app | kept; the Skill of the app is written into it |
+| Any other file | kept |
+
+A change the user makes to the Shortcut Skill is therefore not kept. When the
+Skill cannot be written, for example because `/root/.agents` is a file, the
+host logs why, starts the guest on the same root, and tries again at the next
+launch.
+
 The terminal is [hterm](https://github.com/ish-app/libapps) in a `WKWebView`:
 the guest output is written into it, the keyboard (software or hardware) is
 forwarded to the guest terminal, and the terminal size is reported to the
@@ -629,7 +645,8 @@ before or after it made its own, is not removed, and that a cleanup that
 cannot look the endpoint up keeps its record, its retry leaves a socket that
 replaced the endpoint, and the next start replaces the socket;
 `SkillRelaunchUITests` checks the Skill install across a
-relaunch.
+relaunch, and that deleting `~/.agents` keeps the root and brings the Shortcut
+Skill back.
 
 ```
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -1001,7 +1018,8 @@ runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
 
 The provisioner is covered by host side fixtures that need neither the
 network nor a simulator: they build their own pinned inputs and exercise the
-valid path, the staged mobile Shortcut Skill and its digest-based reuse, a one byte corruption of each input, every bundle off the
+valid path, a root kept and repaired when its Shortcut Skill is missing,
+changed, outdated or blocked, a one byte corruption of each input, every bundle off the
 ios-mobile contract (a missing manifest or `leg-bridge`, an extra file, the
 generic bundle, a wrong target, `leg_version`, `bundle_kind` or version
 command, a manifest digest that disagrees with the archive, a malformed,

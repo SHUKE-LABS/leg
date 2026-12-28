@@ -4,7 +4,8 @@ import XCTest
 ///
 /// The first launch installs the package where the guest discovers user
 /// Skills; the second launch finds the same package and leaves it, and a
-/// Skill the user made next to it survives.
+/// Skill the user made next to it survives. The Shortcut Skill of the guest
+/// root comes back when it was deleted, and the root stays.
 final class SkillRelaunchUITests: XCTestCase {
     private let startTimeout: TimeInterval = 300
     private static let provider = ["-leghost-provider", "anthropic"]
@@ -41,6 +42,23 @@ final class SkillRelaunchUITests: XCTestCase {
         XCTAssertTrue(waitForState("skill=unchanged"), "the relaunch did not keep the installed Skill")
         app.typeText("test -f ~/.agents/skills/my-note/SKILL.md && test -f ~/.agents/skills/mobile-media-files/.leg-manifest.json && echo BOTH''_KEPT\n")
         XCTAssertTrue(waitForOutput("BOTH_KEPT"), "the relaunch lost a Skill")
+    }
+
+    func testDeletingTheSkillsKeepsTheRootAndBringsThemBack() {
+        launchShell(["-leghost-reset"])
+        app.typeText("cd && echo 'still here' > my-file && rm -r ~/.agents && test ! -e ~/.agents && echo SKILLS''_GONE\n")
+        XCTAssertTrue(waitForOutput("SKILLS_GONE"), "the guest did not delete its Skills")
+
+        app.terminate()
+        launchShell([])
+        let root = app.staticTexts["guest-root-state"]
+        XCTAssertTrue(root.waitForExistence(timeout: startTimeout), "the state of the root is missing")
+        XCTAssertEqual(root.label, "reused verified root", "the deleted Skill replaced the root")
+
+        app.typeText("grep -q 'still here' ~/my-file && echo FILE''_KEPT\n")
+        XCTAssertTrue(waitForOutput("FILE_KEPT"), "the relaunch lost a file of the user")
+        app.typeText("grep -q '^name: shortcuts' ~/.agents/skills/shortcuts/SKILL.md && echo SKILL''_BACK\n")
+        XCTAssertTrue(waitForOutput("SKILL_BACK"), "the guest cannot read the Shortcut Skill")
     }
 
     // MARK: Helpers

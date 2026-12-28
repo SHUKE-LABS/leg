@@ -987,6 +987,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     func startGuestSession() async throws {
         do {
             try startBridge()
+            publishShortcutSkill()
             installBundledSkill()
             beginAttachments()
             try await startSession()
@@ -1214,6 +1215,12 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 }
                 let activeRoot = withUnsafeBytes(of: result.active_root) { raw -> String in
                     String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+                }
+                let skillError = withUnsafeBytes(of: result.skill_error) { raw -> String in
+                    String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+                }
+                if !skillError.isEmpty {
+                    NSLog("[LegHost] the Shortcut Skill was not restored: %@", skillError)
                 }
                 continuation.resume(returning: Provisioned(reused: result.reused, activeRoot: activeRoot))
             }
@@ -1614,6 +1621,17 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         state.endpoint = hook.endpoint_recorded != 0 ? "kept" : "none"
         state.sockets = BridgeListener.socketDirectories(in: BridgeListener.defaultSocketParent).count
         state.bridge = "closed"
+    }
+
+    /// Shows the guest the Shortcut Skill the provisioner may have written.
+    ///
+    /// It runs at every start, so a host that stopped between the write and
+    /// this step makes up for it. A failure does not stop the session.
+    private func publishShortcutSkill() {
+        let adopted = GUEST_SHORTCUT_SKILL_PATH.withCString { guest_runtime_adopt_host_tree($0) }
+        if adopted != 0 {
+            NSLog("[LegHost] the guest cannot see the Shortcut Skill: error %d", adopted)
+        }
     }
 
     /// The installed Skill package as the guest names it.
