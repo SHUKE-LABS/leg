@@ -566,8 +566,10 @@ is counted before it is written (over 256 MiB is `error`/`size_limit`), hashed
 as it streams, synced, and checked for size and digest before the commit. The
 commit never replaces: `renameatx_np(RENAME_EXCL)` into the managed root
 (`~/.local/share/leg/bridge/<copy_id>/<name>`), or an exclusively created
-sibling renamed with `RENAME_EXCL` under a coordinated write of a picked
-folder. An existing destination is `denied`/`duplicate_destination` and stays
+sibling renamed with `RENAME_EXCL` under a coordinated read of a picked
+folder. A picked file or folder is coordinated through a temporary link that
+iOS resolves to the item, because iOS logs the URL a process coordinates on.
+An existing destination is `denied`/`duplicate_destination` and stays
 unchanged. The guest's fakefs hides a file that has no entry in its database,
 so a managed commit then records the copy and its directories there (owned by
 root, the mode of the file on disk); a copy that cannot be recorded is removed

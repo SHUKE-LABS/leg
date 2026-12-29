@@ -76,6 +76,12 @@ logged with the error code of the runtime. The transcript of a fixture run is
 another thing: it records what the terminal showed, so an input the guest
 echoes back is in it.
 
+The path of a file or folder picked in Files is not in the device log either.
+iOS writes the URL a process coordinates on to the log, so the host
+coordinates on a temporary link, `tmp/claim-<uuid>`, that iOS resolves to the
+picked item. With debug logging turned on, iOS still logs the path when the
+app opens the security scope of the item; it does not keep those lines.
+
 ## The state of a session
 
 The guest workspace and the session trail live in the app container, so they
