@@ -116,6 +116,49 @@ private final class ClaimWatcher: NSObject, NSFilePresenter {
     }
 }
 
+/// Records the URLs this process hands to `NSFileCoordinator`, which are the
+/// ones iOS writes to the log, until `stop`.
+private final class CoordinationRecorder {
+    private typealias Coordinate = @convention(c) (AnyObject, Selector, NSURL, UInt, UnsafeRawPointer?, UnsafeRawPointer) -> Void
+
+    private let lock = NSLock()
+    private var recorded: [URL] = []
+    private var originals: [(method: Method, implementation: IMP)] = []
+
+    init() throws {
+        for selector in [#selector(NSFileCoordinator.coordinate(readingItemAt:options:error:byAccessor:)),
+                         #selector(NSFileCoordinator.coordinate(writingItemAt:options:error:byAccessor:))] {
+            let method = try XCTUnwrap(class_getInstanceMethod(NSFileCoordinator.self, selector))
+            let original = method_getImplementation(method)
+            let coordinate = unsafeBitCast(original, to: Coordinate.self)
+            let record: @convention(block) (AnyObject, NSURL, UInt, UnsafeRawPointer?, UnsafeRawPointer) -> Void = {
+                [weak self] coordinator, url, options, error, accessor in
+                self?.add(url as URL)
+                coordinate(coordinator, selector, url, options, error, accessor)
+            }
+            method_setImplementation(method, imp_implementationWithBlock(record))
+            originals.append((method, original))
+        }
+    }
+
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func stop() {
+        originals.forEach { method_setImplementation($0.method, $0.implementation) }
+        originals = []
+    }
+
+    private func add(_ url: URL) {
+        lock.lock()
+        recorded.append(url)
+        lock.unlock()
+    }
+}
+
 /// The Files adapter: picker-only import into the managed layout, export of
 /// a managed copy, descriptor-relative containment, and the no-replace
 /// commit.
@@ -463,7 +506,24 @@ final class FilesAdapterTests: XCTestCase {
         scratch.contents(of: FileManager.default.temporaryDirectory).filter { $0.hasPrefix("claim-") }
     }
 
+    func testTheCoordinatorGetsNoPathOfAnImportOrAnExport() async throws {
+        let recorder = try CoordinationRecorder()
+        defer { recorder.stop() }
+        presenter.importURL = try scratch.write("body", to: scratch.provider.appendingPathComponent("secret-name.txt"))
+        presenter.exportDirectory = scratch.picked
+        let imported = await importFile()
+        let exported = await export(try XCTUnwrap(imported.value?["relative_path"]?.stringValue))
+        XCTAssertNotNil(exported.value)
+
+        let paths = recorder.urls.map(\.path)
+        XCTAssertEqual(paths.filter { $0.contains("/claim-") }.count, 2, "an access was not coordinated: \(paths)")
+        XCTAssertEqual(paths.filter { $0.contains(scratch.root.lastPathComponent) }, [])
+    }
+
+    /// The same in the log itself. The log of the simulator is the one of the
+    /// Mac, which only an administrator can read; the CI user is not one.
     func testTheLogHoldsNoPathOfAnImportOrAnExport() async throws {
+        try XCTSkipUnless(access("/private/var/db/diagnostics", R_OK) == 0, "this user cannot read the log of the Mac")
         let start = Date()
         presenter.importURL = try scratch.write("body", to: scratch.provider.appendingPathComponent("secret-name.txt"))
         presenter.exportDirectory = scratch.picked
