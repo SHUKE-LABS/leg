@@ -1164,6 +1164,9 @@ jobs:
       - name: Test development install script
         run: python3 scripts/tests/test_dev_script.py
 
+      - name: Test Android guest setup script
+        run: bash android/tests/setup-guest-test.sh
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.89.0
         with:
