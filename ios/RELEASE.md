@@ -111,3 +111,26 @@ result of each row, the iOS version and the build with the release.
 
 | Version (build) | Commit | Uploaded | Device run |
 | --- | --- | --- | --- |
+| 0.1.0 (373) | `57e03cd` | 2026-12-28 21:47 UTC, `VALID` | not run; use a later build with [#435](https://github.com/SHUKE-LABS/leg/issues/435) |
+
+### 0.1.0 (373)
+
+The simulator rows ran on 2026-12-29 on a Release build of the same commit, on
+an iPhone 17 simulator with iOS 27.3, against a local server that speaks the
+Anthropic Messages protocol. They are no proof for a phone.
+
+| Step | Simulator | Phone |
+| --- | --- | --- |
+| Install and open, About | passed: 0.1.0 (373), notices and privacy text | not run |
+| Empty key, then a valid provider | passed: `Enter an API key.`, then `imported root` | not run |
+| One prompt | passed | not run |
+| One prompt with a wrong key | passed: `invalid x-api-key`, no key on the screen | not run |
+| Deny Photos | passed: `denied`, `user_refused` | not run |
+| Limited Photos access | passed: only the selected video was found, and its copy has the same SHA-256 | not run |
+| Import a file, cancel an import and an export | passed: the copy has the same SHA-256; each cancel gives `cancelled` and leaves no file | not run |
+| Reset guest | passed: `imported root`, the old guest file and the copies are gone, the provider is kept | not run |
+| Close and open again | passed: `reused verified root`, the session is in the list | not run |
+| Device log | not run | not run |
+
+This build writes the path of an imported file to the log, which
+[#435](https://github.com/SHUKE-LABS/leg/issues/435) fixed after the upload.
