@@ -158,16 +158,19 @@ server.
 | Import a file, cancel an import and an export | passed: the copy has the same SHA-256; each cancel gives `cancelled` and leaves no file | not run |
 | Reset guest | passed: `imported root`, the old guest file and the copies are gone, the provider is kept | not run |
 | Close and open again | passed: `reused verified root`, the session is in the list | not run |
-| Device log | rehearsal, see below | not run |
+| Device log | first search, see below; no still picture | not run |
 
 The first two rows were repeated because of the test setup: the simulator still
 had the provider of build 373 in its Keychain, which an uninstall keeps, so the
 form did not open. They passed after a Keychain reset and a new install.
 
-The rehearsal searched the simulator log, every process at the info and debug
-levels, for the provider keys, the prompt, the name and content of the imported
+A first search went through the simulator log, every process at the info and
+debug levels, for the provider keys, the prompt, the name and content of the imported
 file, and the asset ID, name and bytes of the video, as plain text, base64 and
 hex. The lines of the UI test tool, which types these texts, do not count.
+It did not cover a still picture attached to a prompt, so it says nothing about
+the data of one. The build for the phone is searched for the name, asset ID and
+bytes of such a picture too, on the simulator first.
 
 | Found | In the lines of |
 | --- | --- |
