@@ -176,3 +176,8 @@ hex. The lines of the UI test tool, which types these texts, do not count.
 | Asset ID of the video | `PhotosPicker` of iOS |
 
 The app cannot change the lines that iOS writes.
+
+The search was proven on a copy of the same log with 47 planted lines. Each of
+the seven texts had a line as plain text, two as hex (lower and upper case) and
+three as base64, one for each alignment; the bytes of the video had the same
+without the plain text. The search found all 47.
