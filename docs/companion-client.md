@@ -582,13 +582,14 @@ the pinned Python VT parser in `companions/leg-tui/tests/requirements.txt`;
 install that test-only dependency in a virtual environment before running it:
 
 ```sh
-python3 -m venv /tmp/leg-pty-test-venv
-/tmp/leg-pty-test-venv/bin/python -m pip install --requirement companions/leg-tui/tests/requirements.txt
+venv="${TMPDIR:-/tmp}/leg-pty-test-venv"
+python3 -m venv "${venv}"
+"${venv}/bin/python" -m pip install --requirement companions/leg-tui/tests/requirements.txt
 cargo build --locked --bin leg
 cargo build --locked --manifest-path companions/Cargo.toml -p leg-ui-client --bin leg-ui-supervisor
 cargo build --locked --manifest-path companions/Cargo.toml -p leg-tui
 cargo build --locked --manifest-path companions/Cargo.toml -p leg-web
-/tmp/leg-pty-test-venv/bin/python companions/leg-tui/tests/pty_smoke.py \
+"${venv}/bin/python" companions/leg-tui/tests/pty_smoke.py \
   --tui-bin companions/target/debug/leg-tui \
   --leg-bin target/debug/leg \
   --supervisor-bin companions/target/debug/leg-ui-supervisor \
@@ -613,7 +614,8 @@ size without a key, and that Esc typed during the pause or before the start stil
 opens the workspace screen. It runs on Linux only:
 
 ```sh
-/tmp/leg-pty-test-venv/bin/python companions/leg-tui/tests/startup_resize_smoke.py \
+venv="${TMPDIR:-/tmp}/leg-pty-test-venv"
+"${venv}/bin/python" companions/leg-tui/tests/startup_resize_smoke.py \
   --tui-bin companions/target/debug/leg-tui \
   --leg-bin target/debug/leg \
   --supervisor-bin companions/target/debug/leg-ui-supervisor
