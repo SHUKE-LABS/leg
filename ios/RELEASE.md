@@ -83,7 +83,7 @@ result of each row, the iOS version and the build with the release.
 | Import a file, then cancel an import and an export | The file arrives; each cancel is reported and leaves no file |
 | **About → Reset guest**, close the app, open it | `imported root` shows, old guest files are gone, the provider is kept |
 | Close the app and open it again | `reused verified root` shows and the session is still there |
-| Read the device log of the run | It holds no prompt, key, file name or photo data |
+| Read the device log of the run | Outside the test tools, no process logs a key, prompt, file content or media bytes; LegHost also logs no file name and no asset ID |
 
 ## Manual steps in App Store Connect
 
@@ -118,7 +118,7 @@ result of each row, the iOS version and the build with the release.
 | --- | --- | --- | --- |
 | 0.1.0 (373) | `57e03cd` | 2026-12-28 21:47 UTC, `VALID` | not run; use a later build with [#435](https://github.com/SHUKE-LABS/leg/issues/435) |
 | 0.1.0 (387) | `1440423` | 2026-12-29 14:52 UTC, `VALID` | not run, not for the phone; use a later build with [#444](https://github.com/SHUKE-LABS/leg/issues/444) |
-| 0.1.0 (390) | `51e4ed4` | 2026-12-29 16:00 UTC, `VALID` | phone rows passed; the device log is not read yet |
+| 0.1.0 (390) | `51e4ed4` | 2026-12-29 16:00 UTC, `VALID` | phone rows and device log passed |
 
 ### 0.1.0 (373)
 
@@ -209,7 +209,7 @@ build 387, all in one run on a clean install.
 | Import a file, cancel an import and an export | passed: the copy has the same SHA-256; each cancel gives `cancelled` and leaves no file | import passed: the copy has the same SHA-256; the cancels are simulator only |
 | Reset guest | passed: `imported root`, the old guest file and the copies are gone, the provider is kept | simulator only |
 | Close and open again | passed: `reused verified root`, the session is in the list | simulator only |
-| Device log | rehearsed, see below | not read yet, see below |
+| Device log | rehearsed, see below | passed, see below |
 
 The phone rows ran on 2026-12-29 (18:38 to 18:42 UTC) on an iPhone 12 with iOS
 27.3.1. The owner installed the build from TestFlight and was asked not to
@@ -219,8 +219,11 @@ step, by bundle ID, so the installed app stayed as TestFlight delivered it.
 - **Local network.** The provider of the test is on the local network, so the
   first prompt made iOS ask for that access. That prompt did not finish within
   60 s; after the access was allowed and the prompt was sent again, it passed.
-- **Device log.** `log collect` needs the phone on a USB cable. Over Wi-Fi alone
-  it fails with `Device not configured`, so connect the cable before the rows.
+- **Device log.** `log collect` needs the phone on a USB cable; over Wi-Fi alone
+  it fails with `Device not configured`. `xcrun devicectl device sysdiagnose`
+  works over Wi-Fi, but it holds much more private data of the phone's owner:
+  ask for their yes first, and delete it after the search. Take either one soon
+  after the rows, because iOS keeps info and debug lines in memory only.
 - **Clean install.** A check of the phone before the install found no app with
   this bundle ID. The older test build had another bundle ID, `com.shukelabs.leg.ioshost`,
   and this build has no shared Keychain group, so it could not read that saved
@@ -230,11 +233,11 @@ step, by bundle ID, so the installed app stayed as TestFlight delivered it.
   install of Leg on that phone starts with the provider of the test. Clear the
   provider in the app before another clean run.
 
-The log search of build 387 ran again, now also for the name, asset ID and bytes
-of the still picture. It found all 64 planted lines. No process logged a key, a
-prompt, the content of the file, or bytes of the video or the picture. A
-simulator also shows the values that iOS marks as private; a phone is expected to
-write `<private>` for those, which the phone run has to show.
+**Simulator log.** The log search of build 387 ran again, now also for the name,
+asset ID and bytes of the still picture. It found all 64 planted lines. No
+process logged a key, a prompt, the content of the file, or bytes of the video
+or the picture. A simulator also shows the values that iOS marks as private; the
+phone wrote `<private>` for those.
 
 | Found | In the lines of | Marked public by iOS |
 | --- | --- | --- |
@@ -245,3 +248,30 @@ write `<private>` for those, which the phone run has to show.
 | Asset ID of the picture | `fileproviderd`, `mediaanalysisd` | no |
 | Asset ID of the video | `PhotosPicker` | in some lines |
 | Name of the picture | `PhotosPicker`, `PhotosFileProvider` | no |
+
+**Phone log.** The log was taken over Wi-Fi with `xcrun devicectl device
+sysdiagnose`. Its `system_logs.logarchive` was cut with `log show --info --debug`
+to the phone rows, 18:38:32 to 18:42:04 UTC: 451083 lines of all processes, with
+lines of LegHost in every minute from 18:38 to 18:41. The same search ran on it
+and found all 58 planted lines; the simulator had 64 because it also ran the
+wrong-key row, and that key has six lines.
+
+No process outside the test tools logged a key, a prompt, the content of the
+file, or bytes of the video or the picture. LegHost logged no file name and no
+asset ID. These processes of iOS logged an asset ID:
+
+| Found | In the lines of | Lines |
+| --- | --- | --- |
+| Asset ID of the picture | `PhotosFileProvider` | 31 |
+| Asset ID of the picture | `PhotosPicker` | 16 |
+| Asset ID of the picture | `assetsd` | 1 |
+| Asset ID of the video | `assetsd` | 2 |
+| Asset ID of the video | `kernel`, for file access that the sandbox denied | 3 |
+
+The test tools type or create these texts themselves, so their lines do not
+count: `testmanagerd` has the file name 3 times and the prompt 9 times, and the
+test runner has each asset ID once.
+
+The log was taken 98 minutes after the run, so some info and debug lines may
+have been gone by then. The simulator runs cover those levels. The sysdiagnose
+and the log were deleted after the search.
