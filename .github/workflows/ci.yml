@@ -529,12 +529,20 @@ jobs:
         if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-apple-darwin' }}
         shell: bash
         run: |
-          python3 -m venv /tmp/leg-pty-test-venv
-          /tmp/leg-pty-test-venv/bin/python -m pip install --requirement companions/leg-tui/tests/requirements.txt
+          # The environment lives in RUNNER_TEMP, which the runner empties for
+          # every job. A fixed path under /tmp survives between jobs on a
+          # self-hosted Mac, and one broken environment there fails every later
+          # job. venv hides the output of ensurepip, so pip is installed by an
+          # explicit call: a failure then says why.
+          venv="${RUNNER_TEMP}/leg-pty-test-venv"
+          python3 -m venv --without-pip "${venv}"
+          "${venv}/bin/python" -m ensurepip --upgrade --default-pip
+          "${venv}/bin/python" -m pip install --requirement companions/leg-tui/tests/requirements.txt
+          echo "PTY_TEST_PYTHON=${venv}/bin/python" >>"${GITHUB_ENV}"
           cargo build --locked --bin leg
           cargo build --locked --manifest-path companions/Cargo.toml -p leg-ui-client --bin leg-ui-supervisor
           cargo build --locked --manifest-path companions/Cargo.toml -p leg-tui
-          /tmp/leg-pty-test-venv/bin/python companions/leg-tui/tests/pty_smoke.py \
+          "${venv}/bin/python" companions/leg-tui/tests/pty_smoke.py \
             --tui-bin companions/target/debug/leg-tui \
             --leg-bin target/debug/leg \
             --supervisor-bin companions/target/debug/leg-ui-supervisor \
@@ -544,7 +552,7 @@ jobs:
         if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
         shell: bash
         run: |
-          /tmp/leg-pty-test-venv/bin/python companions/leg-tui/tests/startup_resize_smoke.py \
+          "${PTY_TEST_PYTHON}" companions/leg-tui/tests/startup_resize_smoke.py \
             --tui-bin companions/target/debug/leg-tui \
             --leg-bin target/debug/leg \
             --supervisor-bin companions/target/debug/leg-ui-supervisor
@@ -553,7 +561,7 @@ jobs:
         if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
         shell: bash
         run: |
-          /tmp/leg-pty-test-venv/bin/python companions/leg-tui/tests/pty_smoke.py \
+          "${PTY_TEST_PYTHON}" companions/leg-tui/tests/pty_smoke.py \
             --tui-bin companions/target/debug/leg-tui \
             --leg-bin target/debug/leg \
             --supervisor-bin companions/target/debug/leg-ui-supervisor \
