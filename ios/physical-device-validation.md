@@ -109,24 +109,23 @@ The attempt that prints `Timed out while enabling automation mode.` says that
 the screen is up and waiting for the person, when no old runner is alive. The
 loop joins the open screen; the next attempt is the one that gets in.
 
-The same message can also come from a `Runner.app` of an earlier session that
-is still alive on the phone: it holds the automation, and the new runner
-cannot take it. The runners of the phone are listed and ended from the build
-host:
+The same message can also come from a test runner of an earlier session that is
+still alive on the phone and holds the automation. Such a runner is a
+`<Target>-Runner.app`, here `LegHostUITests-Runner.app`. A plain `Runner.app` is
+the program of a Flutter app, so it can be an app of the owner: read the full
+path, and never end that one.
 
 ```bash
-# the runners that are still alive on the phone
-xcrun devicectl device info processes --device <device-udid> --search runner
+# the test runners that are still alive on the phone
+xcrun devicectl device info processes --device <device-udid> --search -Runner.app
 # end one of them, and wait until it is gone
 xcrun devicectl device process terminate --device <device-udid> --pid <pid> --wait
 ```
 
-The window of the device of 2026-12-29 gave that message five times, with the
-phone unlocked and idle. The old runners are the likely cause of it and not the
-proved one: a passcode entry is not ruled out. The sixth attempt hung for
-seven minutes before it gave up, and that hang has no explanation yet. The
-runner of the cleanup of that window attached at once, after the runners were
-ended, so a window starts with that step.
+The window of 2026-12-29 (UTC) for build 390 gave the message twice, with no test
+runner alive. The person then entered the passcode on the phone, and the next
+attempt attached at once. So the first thing to ask is whether the phone shows a
+passcode screen, and the person stays near the phone until the first attach.
 
 Ask the person only after an attempt of the current build has failed with that
 message. A rebuilt runner does not always ask again: the runner of 22:31 on

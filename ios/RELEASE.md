@@ -118,7 +118,7 @@ result of each row, the iOS version and the build with the release.
 | --- | --- | --- | --- |
 | 0.1.0 (373) | `57e03cd` | 2026-12-28 21:47 UTC, `VALID` | not run; use a later build with [#435](https://github.com/SHUKE-LABS/leg/issues/435) |
 | 0.1.0 (387) | `1440423` | 2026-12-29 14:52 UTC, `VALID` | not run, not for the phone; use a later build with [#444](https://github.com/SHUKE-LABS/leg/issues/444) |
-| 0.1.0 (390) | `51e4ed4` | 2026-12-29 16:00 UTC, `VALID` | not run yet; this build is for the phone |
+| 0.1.0 (390) | `51e4ed4` | 2026-12-29 16:00 UTC, `VALID` | phone rows passed; the device log is not read yet |
 
 ### 0.1.0 (373)
 
@@ -200,16 +200,29 @@ build 387, all in one run on a clean install.
 
 | Step | Simulator | Phone |
 | --- | --- | --- |
-| Install and open, About | passed: 0.1.0 (390), notices and privacy text | not run |
-| Empty key, then a valid provider | passed: `Enter an API key.`, then `imported root` | not run |
-| One prompt | passed; a second one with a still picture passed too, and the server received the same bytes | not run |
-| One prompt with a wrong key | passed: `invalid x-api-key`, no key on the screen | not run |
-| Deny Photos | passed: `denied`, `user_refused` | not run |
-| Limited Photos access | passed: only the selected video was found, and its copy has the same SHA-256 | not run |
-| Import a file, cancel an import and an export | passed: the copy has the same SHA-256; each cancel gives `cancelled` and leaves no file | not run |
-| Reset guest | passed: `imported root`, the old guest file and the copies are gone, the provider is kept | not run |
-| Close and open again | passed: `reused verified root`, the session is in the list | not run |
-| Device log | rehearsed, see below | not run |
+| Install and open, About | passed: 0.1.0 (390), notices and privacy text | passed: 0.1.0 (390), notices and privacy text |
+| Empty key, then a valid provider | passed: `Enter an API key.`, then `imported root` | passed: `Enter an API key.`, then `imported root` |
+| One prompt | passed; a second one with a still picture passed too, and the server received the same bytes | passed, see the local network note below; a second one with a still picture passed too, and the server received the same bytes |
+| One prompt with a wrong key | passed: `invalid x-api-key`, no key on the screen | simulator only |
+| Deny Photos | passed: `denied`, `user_refused` | simulator only |
+| Limited Photos access | passed: only the selected video was found, and its copy has the same SHA-256 | passed: only the test video was found, and its copy has the same SHA-256 |
+| Import a file, cancel an import and an export | passed: the copy has the same SHA-256; each cancel gives `cancelled` and leaves no file | import passed: the copy has the same SHA-256; the cancels are simulator only |
+| Reset guest | passed: `imported root`, the old guest file and the copies are gone, the provider is kept | simulator only |
+| Close and open again | passed: `reused verified root`, the session is in the list | simulator only |
+| Device log | rehearsed, see below | not read yet, see below |
+
+The phone rows ran on 2026-12-29 (18:38 to 18:42 UTC) on an iPhone 12 with iOS
+27.3.1. The owner installed the build from TestFlight and was asked not to
+open it. A separately signed UI test runner made the first launch and did every
+step, by bundle ID, so the installed app stayed as TestFlight delivered it.
+
+- **Local network.** The provider of the test is on the local network, so the
+  first prompt made iOS ask for that access. That prompt did not finish within
+  60 s; after the access was allowed and the prompt was sent again, it passed.
+- **Device log.** `log collect` needs the phone on a USB cable. Over Wi-Fi alone
+  it fails with `Device not configured`, so connect the cable before the rows.
+- **Provider.** iOS keeps the Keychain after an uninstall, so a new install of
+  this build on that phone starts with the provider of the test.
 
 The log search of build 387 ran again, now also for the name, asset ID and bytes
 of the still picture. It found all 64 planted lines. No process logged a key, a
