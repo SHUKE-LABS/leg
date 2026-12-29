@@ -221,8 +221,14 @@ step, by bundle ID, so the installed app stayed as TestFlight delivered it.
   60 s; after the access was allowed and the prompt was sent again, it passed.
 - **Device log.** `log collect` needs the phone on a USB cable. Over Wi-Fi alone
   it fails with `Device not configured`, so connect the cable before the rows.
-- **Provider.** iOS keeps the Keychain after an uninstall, so a new install of
-  this build on that phone starts with the provider of the test.
+- **Clean install.** A check of the phone before the install found no app with
+  this bundle ID. The older test build had another bundle ID, `com.shukelabs.leg.ioshost`,
+  and this build has no shared Keychain group, so it could not read that saved
+  provider and there was nothing to clear. The empty-key row began on the empty
+  provider form, which opens only when no provider is saved.
+- **After this run.** iOS keeps the Keychain after an uninstall, so the next
+  install of Leg on that phone starts with the provider of the test. Clear the
+  provider in the app before another clean run.
 
 The log search of build 387 ran again, now also for the name, asset ID and bytes
 of the still picture. It found all 64 planted lines. No process logged a key, a
