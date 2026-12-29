@@ -236,6 +236,15 @@ void task_abandon(struct task *task) {
         fdtable_release(files);
 }
 
+struct mm *task_detach_mm(struct task *task) {
+    lock(&task->general_lock);
+    struct mm *mm = task->mm;
+    task->mm = NULL;
+    task->mem = NULL;
+    unlock(&task->general_lock);
+    return mm;
+}
+
 static pthread_attr_t task_thread_attr;
 __attribute__((constructor)) static void create_attr(void) {
     pthread_attr_init(&task_thread_attr);

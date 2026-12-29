@@ -17,7 +17,7 @@
 struct task {
     struct cpu_state cpu;
     struct mm *mm; // locked by general_lock
-    struct mem *mem; // pointer to mm.mem, for convenience
+    struct mem *mem; // pointer to mm.mem, for convenience; locked by general_lock
     pthread_t thread;
     uint64_t threadid;
 
@@ -204,6 +204,13 @@ struct fdtable *task_detach_files(struct task *task);
 // detached under pids_lock, and the table that was detached is let go. The
 // caller does not hold pids_lock.
 void task_abandon(struct task *task);
+
+// The task is on its way out: its address space is detached under general_lock
+// and returned, and the caller lets it go with mm_release after the lock is let
+// go. Whoever reads the memory of another task holds general_lock, so it sees
+// an address space that is alive or none. The task must have an address space,
+// and the caller does not hold general_lock.
+struct mm *task_detach_mm(struct task *task);
 
 extern void (*exit_hook)(struct task *task, int code);
 
