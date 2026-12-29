@@ -60,8 +60,7 @@ noreturn void do_exit(int status) {
     struct fdtable *files = task_detach_files(current);
 
     // release all our resources
-    mm_release(current->mm);
-    current->mm = NULL;
+    mm_release(task_detach_mm(current));
     if (files != NULL)
         fdtable_release(files);
     fs_info_release(current->fs);

@@ -410,3 +410,21 @@ program of the guest stayed on `Running` for ever.
   stays for the wait that a signal does not reach: a task that is between the
   last check of a pending signal and the start of its read waits for data
   that never comes.
+
+## `kernel/task.c`, `fs/proc/pid.c`: the memory of a task that exits
+
+`do_exit` released the address space of the task and cleared `task->mm` only
+after that, without `general_lock`. A read of `/proc/<pid>/exe` in between
+followed an `exefile` that was freed and took the host down. `task->mem` was
+never cleared, so `maps` and `mem` could read freed memory after the exit too.
+
+- `kernel/task.c`: `task_detach_mm` clears `mm` and `mem` under `general_lock`
+  and returns the address space, and the caller releases it after the lock is
+  let go. `do_exit` uses it, and so does the path of `copy_task` that gives up
+  a task it could not make.
+- `fs/proc/pid.c`: `exe`, `auxv` and `cmdline` already read under
+  `general_lock` with a check of `mm`. `maps` and `mem` take the lock now. For
+  a task without memory `maps` is empty and `mem` fails with `ESRCH`.
+- `kernel/ptrace.c`: a tracee that is killed while it is stopped exits and
+  still counts as stopped. The peek and the poke of its memory take the lock
+  too, and fail with `EFAULT` when the memory is gone.
