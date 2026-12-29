@@ -706,6 +706,11 @@ final class BridgeListener: @unchecked Sendable {
     /// guest is ahead by the work it does before the request goes out (15 ms
     /// on the simulator), so the host keeps this much of the deadline for that
     /// difference, with room for a runner that is slower than that.
+    ///
+    /// That the two count the same number holds for the pinned guest
+    /// (leg-0.54.0), and the app ships that guest until the pin moves. The
+    /// room is kept either way: it also covers the transport and the write of
+    /// the answer.
     var answerGap: TimeInterval = 0.1
     /// How long a stopped adapter may take to remove what it staged before
     /// the answer goes out anyway, in seconds.
