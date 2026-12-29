@@ -327,6 +327,15 @@ digest and its own token ledger again before it acts. The app installs the
 bundled `mobile-media-files` Skill into the guest's `~/.agents/skills`, so the
 agent finds it like any user Skill.
 
+## Android with Termux
+
+On an ARM64 Android device without root, the released
+`aarch64-unknown-linux-musl` binaries run in an Alpine guest under Termux and
+PRoot-Distro. [`android/README.md`](android/README.md) has the setup script, the
+limits and the device checklist. This path runs on the device's own CPU and is
+separate from the i386 iSH bundles above. It has no native bridge, so the guest
+cannot reach the photos, the file picker or the other apps of the device.
+
 ## Native iOS host
 
 The repository also carries a native iOS host under [`ios/`](ios/README.md):

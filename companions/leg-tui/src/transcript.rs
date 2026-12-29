@@ -233,6 +233,14 @@ impl TranscriptTurn {
             ensure_tool_part(round, &tool.tool_use_id);
         }
         if let Some(reply) = turn.reply.as_deref() {
+            // The trail records only the rounds with tool calls. The reply comes
+            // after them, so it gets a round of its own.
+            if let Some((last, round)) = transcript.rounds.last_key_value()
+                && !round.tools.is_empty()
+            {
+                let reply_round = last + 1;
+                transcript.rounds.entry(reply_round).or_default();
+            }
             transcript.reconcile_final(&json!({"kind":"response","body":reply}));
         }
         transcript
@@ -1336,6 +1344,45 @@ mod tests {
         assert!(!rendered.contains('\u{1b}'));
         assert!(transcript.searchable_text().contains("literal output"));
         assert!(!transcript.retryable());
+    }
+
+    #[test]
+    fn trail_projection_keeps_the_text_of_the_last_tool_round_before_the_reply() {
+        let trail: TrailTurn = serde_json::from_value(json!({
+            "turn_index": 0,
+            "prompt": "two rounds",
+            "timestamp_ms": 100,
+            "outcome": "succeeded",
+            "outcome_timestamp_ms": 200,
+            "reply": "Final text.",
+            "tool_rounds": [
+                [{"type":"text","text":"First text."},
+                 {"type":"tool_use","id":"one","name":"bash","input":{"command":"one"}}],
+                [{"type":"text","text":"Second text."},
+                 {"type":"tool_use","id":"two","name":"bash","input":{"command":"two"}}]
+            ],
+            "tools": [
+                {"tool_use_id":"one","tool_name":"bash","input":{"command":"one"},"timestamp_ms":110,
+                    "result":{"status":"completed","timestamp_ms":120,"result":"1"}},
+                {"tool_use_id":"two","tool_name":"bash","input":{"command":"two"},"timestamp_ms":130,
+                    "result":{"status":"completed","timestamp_ms":140,"result":"2"}}
+            ]
+        }))
+        .expect("trail turn deserializes");
+        let kinds_and_texts = TranscriptTurn::from_trail(&trail)
+            .source_blocks()
+            .into_iter()
+            .skip(1)
+            .map(|block| match block.kind {
+                TranscriptBlockKind::Tool => "tool".to_string(),
+                _ => block.text,
+            })
+            .take(5)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds_and_texts,
+            ["First text.", "tool", "Second text.", "tool", "Final text."]
+        );
     }
 
     #[test]

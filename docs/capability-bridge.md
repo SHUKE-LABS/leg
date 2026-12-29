@@ -461,6 +461,12 @@ still answer `timeout` first when it waited a long time for the state lock.
 - **No second registry.** The bridge is not an agent tool. It adds no tool to
   the desktop registry and changes no Skills contract.
 
+### Android
+
+No Android host exists yet. In the
+[Termux and PRoot-Distro guest](../android/README.md) there is no `leg-bridge`
+and nothing to answer it, so none of the capabilities work there.
+
 ### The iOS host
 
 The LegHost app serves `shortcuts.invoke`, `photos.search`, `photos.export`,
