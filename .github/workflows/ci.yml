@@ -69,9 +69,9 @@ jobs:
             exit 0
           fi
 
-          # No job, test, or app target reads these two guides. They are named
+          # No job, test, or app target reads these three guides. They are named
           # because some other .md files under ios/ are bundled into the app.
-          if grep -Pq '^(ios/(?!(README|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
+          if grep -Pq '^(ios/(?!(README|RELEASE|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
             echo "iOS-affecting paths changed; running iOS jobs"
             run_ios
           else
@@ -606,6 +606,14 @@ jobs:
   ios-shortcut-bridge:
     needs: [ios-change-detection]
     if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
+    # One runner serves every iOS job, so a newer main run replaces this job of
+    # an older one, waiting or running. A red iOS job on main may therefore come
+    # from any commit since the last main run that finished that job. The group
+    # of a pull request job holds only its own run; the workflow-level group
+    # replaces those runs.
+    concurrency:
+      group: ios-shortcut-bridge-${{ github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: true
     # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
     # simulator. A pull request from another repository keeps the hosted image:
     # a fork can edit this workflow, so it must not reach the organization's
@@ -731,6 +739,10 @@ jobs:
   ios-bridge-lifecycle:
     needs: [ios-change-detection]
     if: ${{ needs.ios-change-detection.outputs.run_ios == 'true' }}
+    # As for ios-shortcut-bridge, with one group per shard.
+    concurrency:
+      group: ios-bridge-lifecycle-${{ matrix.shard }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: true
     # The host tests, and the bridge UI tests in shards of one simulator boot
     # per test (see ios/tests/run-fixture-tests.sh).
     # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
