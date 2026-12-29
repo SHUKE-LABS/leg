@@ -69,9 +69,9 @@ jobs:
             exit 0
           fi
 
-          # No job, test, or app target reads these two guides. They are named
+          # No job, test, or app target reads these three guides. They are named
           # because some other .md files under ios/ are bundled into the app.
-          if grep -Pq '^(ios/(?!(README|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
+          if grep -Pq '^(ios/(?!(README|RELEASE|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
             echo "iOS-affecting paths changed; running iOS jobs"
             run_ios
           else
