@@ -479,7 +479,8 @@ final class LegHostUITests: XCTestCase {
         guard let range = label.range(of: "code ") else {
             return label == "The guest program exited." ? 0 : nil
         }
-        return Int(label[range.upperBound...].trimmingCharacters(in: .whitespaces))
+        let digits = label[range.upperBound...].prefix { $0.isNumber }
+        return Int(digits)
     }
 
     /// The second launch verifies the root and reuses it instead of importing
