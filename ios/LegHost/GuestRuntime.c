@@ -1710,4 +1710,120 @@ out:
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     return result;
 }
+
+/* The executable of the process of the exe check. Its close takes a while, so
+ * a read of the /proc that still finds the file comes while it is closed. */
+#define EXE_CHECK_PATH "/bin/check"
+#define EXE_CHECK_CLOSE_US 1000
+/* The pause between two reads, so the exit gets the lock of the tasks. */
+#define EXE_CHECK_PAUSE_US 10
+
+static atomic_bool exe_check_closed;
+static atomic_bool exe_check_read_after_close;
+
+static int exe_check_close(struct fd *UNUSED(fd)) {
+    atomic_store(&exe_check_closed, true);
+    usleep(EXE_CHECK_CLOSE_US);
+    return 0;
+}
+
+static int exe_check_getpath(struct fd *UNUSED(fd), char *buf) {
+    if (atomic_load(&exe_check_closed))
+        atomic_store(&exe_check_read_after_close, true);
+    strcpy(buf, EXE_CHECK_PATH);
+    return 0;
+}
+
+static const struct fd_ops exe_check_fdops = {.close = exe_check_close};
+static const struct fs_ops exe_check_fs = {.getpath = exe_check_getpath};
+static struct mount exe_check_mount = {.point = "", .fs = &exe_check_fs};
+
+/* Reads the entries of the /proc that use the memory of a process, and returns
+ * the result of the read of exe. */
+static int exe_check_read(pid_t_ pid, char *path) {
+    static const char *const shown[] = {"auxv", "cmdline", "maps"};
+    struct proc_entry entry = {.pid = pid};
+    for (size_t index = 0; index < sizeof(shown) / sizeof(shown[0]); index++) {
+        struct proc_data text = {0};
+        entry.meta = proc_check_entry(shown[index]);
+        entry.meta->show(&entry, &text);
+        free(text.data);
+    }
+
+    char byte = 0;
+    struct proc_data memory = {.data = &byte, .size = 1, .capacity = 1};
+    entry.meta = proc_check_entry("mem");
+    entry.meta->pread(&entry, &memory, 0);
+    entry.meta->pwrite(&entry, &memory, 0);
+
+    entry.meta = proc_check_entry("exe");
+    return entry.meta->readlink(&entry, path);
+}
+
+/* Starts one process, reads its /proc while it ends, and reaps it. */
+static bool exe_check_round(struct task *parent) {
+    struct tgroup *group = check_group_new();
+    if (group == NULL)
+        return false;
+    struct task *task = signal_exit_check_task(group, parent);
+    if (task == NULL) {
+        free(group);
+        return false;
+    }
+    group->leader = task;
+    pid_t_ pid = task->pid;
+
+    char path[MAX_PATH] = "";
+    pthread_t thread;
+    struct mm *mm = task->mm;
+    mm->argv_start = mm->argv_end = mm->auxv_start = mm->auxv_end = 0;
+    mm->exefile = fd_create(&exe_check_fdops);
+    if (mm->exefile == NULL)
+        goto fail;
+    mount_retain(&exe_check_mount);
+    mm->exefile->mount = &exe_check_mount;
+    atomic_store(&exe_check_closed, false);
+    atomic_store(&exe_check_read_after_close, false);
+
+    if (exe_check_read(pid, path) != 0 || strcmp(path, EXE_CHECK_PATH) != 0)
+        goto fail;
+    if (pthread_create(&thread, NULL, proc_check_exit, task) != 0)
+        goto fail;
+    int result;
+    while ((result = exe_check_read(pid, path)) == 0)
+        usleep(EXE_CHECK_PAUSE_US);
+    pthread_join(thread, NULL);
+    bool passed = result == _ESRCH && exe_check_read(pid, path) == _ESRCH &&
+        !atomic_load(&exe_check_read_after_close);
+
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
+    free(group);
+    return passed;
+
+fail:
+    signal_exit_check_release(task);
+    free(group);
+    return false;
+}
+
+int guest_runtime_check_exit_exe_race(int rounds) {
+    int passed = 0;
+    struct tgroup *group = check_group_new();
+    struct task *parent = task_create_(NULL);
+    if (group != NULL && parent != NULL) {
+        parent->group = group;
+        group->leader = parent;
+        while (passed < rounds && exe_check_round(parent))
+            passed++;
+    }
+    if (parent != NULL) {
+        lock(&pids_lock);
+        task_destroy(parent);
+        unlock(&pids_lock);
+    }
+    free(group);
+    return passed;
+}
 #endif

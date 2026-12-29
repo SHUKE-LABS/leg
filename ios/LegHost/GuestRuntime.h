@@ -238,6 +238,17 @@ int guest_runtime_check_root_mode(const char *root_data_dir, uint32_t *mode);
  * The result is 0 when the exit was seen within five seconds, and 1 when it
  * was not. */
 int guest_runtime_check_blocked_signal_exit(void);
+
+/* The check of the exit of a process and the reads of its memory by the /proc.
+ *
+ * Each round starts a process, reads its exe, auxv, cmdline, maps and mem in a
+ * loop while the process exits, and reaps it. A round passes when exe names
+ * the executable of the live process, is ESRCH for the ended one, and is never
+ * read from a file that the exit already closed.
+ *
+ * Returns the number of rounds that passed; the first one that fails ends the
+ * check. A read of memory that is gone can also end the run in a crash. */
+int guest_runtime_check_exit_exe_race(int rounds);
 #endif
 
 #endif /* LEGHOST_GUEST_RUNTIME_H */

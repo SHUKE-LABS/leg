@@ -311,5 +311,12 @@ final class GuestRuntimeKernelTests: XCTestCase {
         XCTAssertEqual(guest_runtime_check_blocked_signal_exit(), 0,
                        "the guest did not end while its reader waited for data")
     }
+
+    /// A process ends while its `/proc/<pid>/exe` and the other entries that
+    /// use its memory are read: a read gets the path or ESRCH, and never the
+    /// memory the exit let go of.
+    func testTheExitOfAProcessDoesNotRaceTheReadsOfItsMemory() {
+        XCTAssertEqual(guest_runtime_check_exit_exe_race(100), 100)
+    }
     #endif
 }

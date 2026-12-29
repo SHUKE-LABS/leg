@@ -146,7 +146,7 @@ fail_free_files:
     task->files = NULL;
     unlock(&pids_lock);
 fail_free_mem:
-    mm_release(task->mm);
+    mm_release(task_detach_mm(task));
     return err;
 }
 

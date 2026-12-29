@@ -23,6 +23,22 @@ found:
     return child;
 }
 
+// A tracee that is killed while it is stopped exits and still counts as
+// stopped, so it may have no memory any more. These return nonzero then.
+static int read_child(struct task *child, addr_t addr, dword_t *data) {
+    lock(&child->general_lock);
+    int err = child->mem == NULL || user_get_task(child, addr, *data);
+    unlock(&child->general_lock);
+    return err;
+}
+
+static int write_child(struct task *child, addr_t addr, dword_t data) {
+    lock(&child->general_lock);
+    int err = child->mem == NULL || user_write_task_ptrace(child, addr, &data, sizeof(data));
+    unlock(&child->general_lock);
+    return err;
+}
+
 // Ensure stopped, ptrace locked, etc. before calling this
 static void get_user_regs(struct cpu_state *cpu, struct user_regs_struct_ *user_regs_) {
     user_regs_->ebx = cpu->ebx;
@@ -79,7 +95,7 @@ dword_t sys_ptrace(dword_t request, dword_t pid, addr_t addr, dword_t data) {
             struct task *child = find_child(pid);
             if (!child) return _EPERM;
 
-            if (user_get_task(child, addr, peek)) {
+            if (read_child(child, addr, &peek)) {
                 unlock(&child->ptrace.lock);
                 return _EFAULT;
             } else if (user_put(data, peek)) {
@@ -119,7 +135,7 @@ dword_t sys_ptrace(dword_t request, dword_t pid, addr_t addr, dword_t data) {
             struct task *child = find_child(pid);
             if (!child) return _EPERM;
 
-            if (user_write_task_ptrace(child, addr, &data, sizeof(data))) {
+            if (write_child(child, addr, data)) {
                 unlock(&child->ptrace.lock);
                 return _EFAULT;
             }
