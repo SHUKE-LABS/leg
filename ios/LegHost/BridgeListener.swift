@@ -679,6 +679,11 @@ final class BridgeListener: @unchecked Sendable {
     var now: () -> Int64 = { Int64(Date().timeIntervalSince1970.rounded(.down)) }
     /// Called with the status of every reply the listener wrote.
     var onReply: ((String) -> Void)?
+    /// Called with the errno of every reply the listener could not write.
+    ///
+    /// The guest closed the connection before the answer could reach it: the
+    /// host has no one left to answer, and the reason belongs in the log.
+    var onReplyFailure: ((Int32) -> Void)?
     /// Called with the operation id once the `perform` of an adapter is over
     /// for the guest: the guest took the reply, or its connection is gone.
     var onSettled: ((_ operationID: String) -> Void)?
@@ -688,8 +693,23 @@ final class BridgeListener: @unchecked Sendable {
     /// How long a settled request waits for the guest to take its reply, in
     /// milliseconds.
     private static let replyPickupTimeout: Int32 = 1_000
-    /// How long a stopped request waits for its adapter before it answers.
-    var cancelGrace: DispatchTimeInterval = .seconds(5)
+    /// How long a stopped request waits for its adapter before it answers, in
+    /// seconds.
+    ///
+    /// The wait is the worst case: an adapter that honours the cancellation
+    /// is back in milliseconds.
+    var cancelGrace: TimeInterval = 5
+    /// The room the host keeps for the answer, in seconds.
+    ///
+    /// The guest counts its deadline from the moment it starts the request;
+    /// the host counts the same number from the moment the frame arrives. The
+    /// guest is ahead by the work it does before the request goes out (15 ms
+    /// on the simulator), so the host keeps this much of the deadline for that
+    /// difference, with room for a runner that is slower than that.
+    var answerGap: TimeInterval = 0.1
+    /// How long a stopped adapter may take to remove what it staged before
+    /// the answer goes out anyway, in seconds.
+    var answerCleanup: TimeInterval = 0.2
     /// Called with the socket path right before the bind, for the tests.
     var beforeBind: ((String) -> Void)?
 
@@ -1099,7 +1119,12 @@ final class BridgeListener: @unchecked Sendable {
     }
 
     private func serve(_ fd: Int32) {
-        guard let line = readFrame(fd), let reply = process(line, fd: fd) else { return }
+        guard let line = readFrame(fd) else { return }
+        // The clock of the host starts when the frame arrives: the parse and
+        // everything after it are the work of the host, and the deadline of
+        // the request covers them.
+        let arrived = Date()
+        guard let reply = process(line, fd: fd, arrived: arrived) else { return }
         defer { if let operationID = reply.settles { onSettled?(operationID) } }
         var bytes = Array(BridgeCanonicalJSON.encode(reply.body))
         bytes.append(0x0A)
@@ -1108,6 +1133,9 @@ final class BridgeListener: @unchecked Sendable {
             let written = bytes[offset...].withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
             if written < 0 {
                 if errno == EINTR || errno == EAGAIN { continue }
+                // The guest is gone before the answer could reach it. The
+                // answer is lost, and the reason is worth a line in the log.
+                onReplyFailure?(errno)
                 return
             }
             offset += written
@@ -1129,7 +1157,7 @@ final class BridgeListener: @unchecked Sendable {
         var settles: String?
     }
 
-    private func process(_ line: Data, fd: Int32) -> Reply? {
+    private func process(_ line: Data, fd: Int32, arrived: Date) -> Reply? {
         // A frame without a usable identity cannot be answered: the guest
         // would not take a reply that names no request of its own. A frame
         // the strict parser refuses — a duplicate name, a number that is not
@@ -1183,10 +1211,22 @@ final class BridgeListener: @unchecked Sendable {
             return failure(.invalidInput("the input does not fit the capability"))
         }
         let operationID = BridgeValidation.newGeneratedID()
+        // The host keeps a part of the deadline for its answer: the clock of
+        // the guest is ahead of the clock of the host by the work the guest
+        // does before the request goes out, and the answer has to land inside
+        // the patience of the guest. The two parts of the room shrink
+        // together when the deadline is too short to hold them, so the work
+        // deadline stays before the answer deadline.
+        let timeout = TimeInterval(request.timeoutMs) / 1000
+        let room = answerGap + answerCleanup
+        let reserve = min(room, timeout / 2)
+        let gap = answerGap * reserve / room
+        let workDeadline = arrived.addingTimeInterval(timeout - reserve)
+        let answerDeadline = arrived.addingTimeInterval(timeout - gap)
         let context = BridgeOperationContext(
             generation: generationID,
             operationID: operationID,
-            deadline: Date().addingTimeInterval(TimeInterval(request.timeoutMs) / 1000),
+            deadline: workDeadline,
             paths: BridgeOperationPaths(
                 staging: stagingRoot.appendingPathComponent(generationID, isDirectory: true)
                     .appendingPathComponent(operationID, isDirectory: true),
@@ -1199,7 +1239,8 @@ final class BridgeListener: @unchecked Sendable {
 
         // A preview: the adapter says what it would do, and nothing happens.
         if typed.requiresApproval && request.approvalToken == nil {
-            switch run(fd: fd, deadline: context.deadline, { try await adapter.preview(typed, context: context) }) {
+            switch run(fd: fd, deadline: context.deadline, answerDeadline: answerDeadline,
+                       { try await adapter.preview(typed, context: context) }) {
             case .failure(let error):
                 return failure(error)
             case .success(let review):
@@ -1228,7 +1269,8 @@ final class BridgeListener: @unchecked Sendable {
         }
 
         var answer: Reply
-        switch run(fd: fd, deadline: context.deadline, { try await adapter.perform(typed, context: context) }) {
+        switch run(fd: fd, deadline: context.deadline, answerDeadline: answerDeadline,
+                   { try await adapter.perform(typed, context: context) }) {
         case .success(let result):
             if BridgeCanonicalJSON.encode(result).count > BridgeLimits.maxResultBytes {
                 answer = failure(.error("result_too_large", "the result is larger than the limit"))
@@ -1248,9 +1290,27 @@ final class BridgeListener: @unchecked Sendable {
         return answer
     }
 
+    /// Why the listener stopped the work of a request.
+    private enum StopReason {
+        /// The work ran past the deadline of the request.
+        case timeout
+        /// The guest closed the connection or the session went down.
+        case cancelled
+
+        var failure: BridgeFailure {
+            switch self {
+            case .timeout: return .timeout
+            case .cancelled: return .cancelled
+            }
+        }
+    }
+
     /// Runs the work of an adapter until it ends, the deadline passes, the
     /// guest closes the connection, or the listener shuts down.
-    private func run(fd: Int32, deadline: Date,
+    ///
+    /// The deadline is the deadline of the work; the answer deadline is the
+    /// moment the answer has to be written to reach the guest.
+    private func run(fd: Int32, deadline: Date, answerDeadline: Date,
                      _ body: @escaping () async throws -> BridgeJSON) -> Result<BridgeJSON, BridgeFailure> {
         let done = DispatchSemaphore(value: 0)
         let box = ResultBox()
@@ -1286,8 +1346,14 @@ final class BridgeListener: @unchecked Sendable {
             lock.unlock()
         }
 
-        while done.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
-            var stopReason: BridgeFailure?
+        while true {
+            // The wait is bounded by the deadline of the work, so a stop is
+            // seen when the deadline passes and not a poll later.
+            let wait = min(0.1, max(0, deadline.timeIntervalSinceNow))
+            if done.wait(timeout: .now() + .nanoseconds(Int(wait * 1_000_000_000))) != .timedOut {
+                break
+            }
+            var stopReason: StopReason?
             if Date() >= deadline {
                 stopReason = .timeout
             } else if Self.peerClosed(fd) || !isAccepting {
@@ -1295,9 +1361,20 @@ final class BridgeListener: @unchecked Sendable {
             }
             if let stopReason {
                 task.cancel()
-                // The adapter removes what it staged before it returns.
-                _ = done.wait(timeout: .now() + cancelGrace)
-                return .failure(stopReason)
+                switch stopReason {
+                case .timeout:
+                    // The answer has to reach the guest before its patience
+                    // ends, so the wait for the adapter ends with it. The
+                    // adapter removes what it staged before it returns, and
+                    // the teardown joins it when it is late.
+                    let room = min(cancelGrace, max(0, answerDeadline.timeIntervalSinceNow))
+                    _ = done.wait(timeout: .now() + .nanoseconds(Int(room * 1_000_000_000)))
+                case .cancelled:
+                    // No answer is racing here: the guest is gone or the
+                    // session is going down.
+                    _ = done.wait(timeout: .now() + .nanoseconds(Int(cancelGrace * 1_000_000_000)))
+                }
+                return .failure(stopReason.failure)
             }
         }
         return box.get() ?? .failure(.error("io_failure", "the host failed"))
