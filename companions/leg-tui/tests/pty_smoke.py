@@ -3209,7 +3209,7 @@ def run_windowed_history_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Inspector · Up/Down field")
             inspector_ms = time.perf_counter() - inspector_started
 
-            os.write(master_fd, b"\x1b[B" * 6)
+            os.write(master_fd, b"\x1b[B" * 5)
             read_until(master_fd, child, output, "Tool bash · stdout")
             read_until(master_fd, child, output, "literal Ω output from turn 0999")
             before_page = output.text()
