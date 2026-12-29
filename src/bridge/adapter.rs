@@ -24,7 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::protocol::{BridgeError, BridgeStatus, MAX_REVIEW_BYTES, PROTOCOL_VERSION};
+use super::protocol::{
+    BridgeError, BridgeStatus, MAX_REVIEW_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROTOCOL_VERSION,
+};
 
 /// The largest frame the bridge reads from the host.
 pub const MAX_HOST_FRAME_BYTES: usize = 64 * 1024;
@@ -56,8 +58,28 @@ pub struct HostRequest {
     /// The approval token a previous answer issued, when the caller replays it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_token: Option<String>,
-    /// The deadline the bridge applies to this request.
-    pub timeout_ms: u64,
+}
+
+/// The frame that carries a request to the host.
+#[derive(Serialize)]
+struct RequestFrame<'a> {
+    /// The request itself.
+    #[serde(flatten)]
+    request: &'a HostRequest,
+    /// The time the request has left when the frame goes out.
+    ///
+    /// The host counts it from the moment the frame arrives, so the work the
+    /// bridge did before, such as the wait for the state lock, is not in it.
+    timeout_ms: u64,
+}
+
+/// The time left until `deadline` in whole milliseconds, within the bounds
+/// the host accepts.
+fn time_left_ms(deadline: Instant) -> u64 {
+    let left = deadline.saturating_duration_since(Instant::now());
+    u64::try_from(left.as_millis())
+        .unwrap_or(MAX_TIMEOUT_MS)
+        .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
 }
 
 /// What the host answered.
@@ -583,7 +605,10 @@ pub fn exchange(
         return HostOutcome::Cancelled;
     }
 
-    let frame = match serde_json::to_string(request) {
+    let frame = match serde_json::to_string(&RequestFrame {
+        request,
+        timeout_ms: time_left_ms(deadline),
+    }) {
         Ok(frame) => frame,
         Err(error) => {
             return HostOutcome::Failed {
