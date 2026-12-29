@@ -116,7 +116,7 @@ for the approval carries `"timeout_ms":30000`, because the user answers a
 confirmation, and the approved request carries `"timeout_ms":25000`, because
 the run opens Apple's Shortcuts app: iOS grants about thirty seconds in the
 background, and the answer has to be inside that grant. The default of 5000
-milliseconds is shorter than the app switch, so a run with it always ends at
+milliseconds can be shorter than the app switch, so a run with it may end at
 its deadline instead of at the Shortcut.
 
 A file input names a managed copy of the guest, by the `copy_id` and the

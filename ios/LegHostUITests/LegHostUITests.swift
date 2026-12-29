@@ -55,6 +55,11 @@ final class LegHostUITests: XCTestCase {
     /// got: the host hides the terminal once the guest exits, and the exit
     /// status is what outlives the exchange.
     ///
+    /// The codes tell the reasons of the guest apart, because the guest
+    /// makes some of them itself: a broken connection is the first suspicion
+    /// when an exchange ends without an answer, and it must not read as one
+    /// the host sent.
+    ///
     /// The preview asks for the whole deadline of the bridge, because the
     /// user answers a confirmation and may take a moment. The approved run
     /// asks for less, because it opens the Shortcuts app and iOS grants
@@ -70,12 +75,16 @@ final class LegHostUITests: XCTestCase {
         #"reason=$(printf '%s\n' "$second" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p');"#,
         #"message=$(printf '%s\n' "$second" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p');"#,
         #"case "$status/$reason/$message" in ok/*) code=0 ;;"#,
-        #"error/timeout/*"did not answer in time"*) code=3 ;;"#,
-        #"error/timeout/*) code=4 ;;"#,
-        #"error/*) code=5 ;;"#,
-        #"unavailable/*) code=6 ;;"#,
-        #"cancelled/*) code=7 ;;"#,
-        #"*) code=8 ;; esac; exit $code"#,
+        #"error/timeout/*"did not answer in time"*) code=1 ;;"#,
+        #"error/timeout/*) code=2 ;;"#,
+        #"error/host_crashed/*) code=3 ;;"#,
+        #"error/transport_error/*) code=4 ;;"#,
+        #"error/host_protocol_violation/*) code=5 ;;"#,
+        #"error/*) code=6 ;;"#,
+        #"unavailable/*) code=7 ;;"#,
+        #"cancelled/*) code=8 ;;"#,
+        #"denied/*) code=9 ;;"#,
+        #"*) code=10 ;; esac; exit $code"#,
     ].joined(separator: " ")
 
     private static let realShortcutScriptBase64 =
@@ -452,7 +461,7 @@ final class LegHostUITests: XCTestCase {
         let code = guestAnswerCode()
         XCTAssertNotNil(code, "the guest program did not report the answer it got; host state: \(state)")
         let answer = code.flatMap { Self.shortcutAnswers[$0] } ?? "an answer the script does not name"
-        XCTAssertNotEqual(code, 8, "the guest could not read the answer it got; host state: \(state)")
+        XCTAssertNotEqual(code, 10, "the guest could not read the answer it got; host state: \(state)")
         XCTAssertTrue(state.contains("replies=2") && state.contains("reply_statuses=approval_required,"),
                       "the host did not answer the approved request; the guest got \(answer); host state: \(state)")
     }
@@ -462,14 +471,22 @@ final class LegHostUITests: XCTestCase {
     /// The script exits with the code of the answer the guest got. The host
     /// hides the terminal once the guest exits, so the exit status is what
     /// outlives the exchange and what a failure can report.
+    ///
+    /// A code says what the guest got, not who made it: the guest answers
+    /// some of these itself, and a failure that names the wrong side sends
+    /// the next reader after the wrong cause.
     private static let shortcutAnswers: [Int: String] = [
         0: "an ok answer",
-        3: "a timeout the guest answered itself",
-        4: "a timeout the host answered",
-        5: "an error the host answered",
-        6: "an unavailable the host answered",
-        7: "a cancelled the host answered",
-        8: "no answer the guest could read",
+        1: "a timeout the guest answered itself",
+        2: "a timeout with another reason",
+        3: "a broken connection (host_crashed)",
+        4: "a broken transport (transport_error)",
+        5: "a protocol violation (host_protocol_violation)",
+        6: "an error with another reason",
+        7: "an unavailable",
+        8: "a cancelled",
+        9: "a denied",
+        10: "an answer the script does not name",
     ]
 
     /// The code of the answer the guest got, read from the exit status of
