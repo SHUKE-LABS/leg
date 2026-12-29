@@ -117,7 +117,7 @@ path, and never end that one.
 
 ```bash
 # the test runners that are still alive on the phone
-xcrun devicectl device info processes --device <device-udid> --search -Runner.app
+xcrun devicectl device info processes --device <device-udid> --search UITests-Runner
 # end one of them, and wait until it is gone
 xcrun devicectl device process terminate --device <device-udid> --pid <pid> --wait
 ```
@@ -360,8 +360,9 @@ through the pinned `leg-bridge`; XCUITest answers the system prompts and the
 pickers.
 
 The rows of the device come from the iPhone 12 (iOS 27.3.1) of the run of
-2026-12-28 and of the window of 2026-12-29. The rows of the simulator come
-from the iOS Simulator (iOS 27.3) with the same build of the host. The rows
+2026-12-28 and of the window of 2026-12-29 (18:52 to 18:58 UTC). An earlier
+window gave no row, because the runner did not attach. The rows of the simulator
+come from the iOS Simulator (iOS 27.3) with the same build of the host. The rows
 of the item of the pasteboard come from a local build with the log of the item
 on top of it, on the phone and on the simulator, and that log is the evidence
 of the rows.
@@ -373,10 +374,15 @@ of the rows.
 | The registration takes the File kind | pass | the form shows `Accepted input, File`, and the saved row shows "Get Details of Files 7", "File", "File". The same row on the simulator: "the kind=Accepted input, File" |
 | The import of the file | pass | `import=ok`: the copy of the picked file is in the workspace of the guest with its SHA-256 and its size. The same row on the simulator: the terminal of the guest holds `ROW import=ok` |
 | The item on the pasteboard | pass | the log of the item of the phone of 2026-12-28: the item is written, the load handler of the item is called in the second of the write, and the provider answered the 10044 bytes of the file |
-| The paste prompt | not run | no prompt appeared on 2026-12-28, but the Shortcut had no input set then, so that run does not settle it. The window of 2026-12-29 gave no row |
-| The round trip of the file | not run | the window of 2026-12-29 gave no row: the runner of the tests did not attach to the phone, so no case ran |
-| The cancellation of the run | not run | the same |
-| The timeout of the run | not run | the same |
+| The paste prompt | pass | iOS showed no paste permission in the round trip of 2026-12-29: the harness writes down the name of every paste prompt it sees, and wrote `["none"]`. The question that came was "Allow Once", whether the Shortcut may give its result to LegHost, and the harness answered it |
+| The round trip of the file | pass | `ROW import=ok`, `ROW run=ok`, and the answer holds the size of the file in KB: the Shortcut `legtest-312`, made by the harness with the detail "File Size" and the input "Shortcut Input", read the file. The audit of the guest holds `files.import` `ok`, then `shortcuts.invoke` `approval_required`, then `ok` with `approved` true. First run, no repeat |
+| The cancellation of the run | simulator only | the row is below |
+| The timeout of the run | simulator only | the row is below |
+
+The test Shortcut, the test file, the test build and the runner were removed from
+the phone after the window. The Keychain entry of an app survives its uninstall:
+the old host was removed with its data before this window, and the new install
+started the guest without asking for a provider.
 
 ### The rows of the simulator
 
@@ -388,5 +394,5 @@ of the rows.
 | The paste prompt | pass | iOS asked for no paste permission: no "Allow Paste" appeared while the Shortcuts app was in front. The question that came was "Allow Once", whether the Shortcut may give its result to LegHost, and the harness answered it: "left=true asked=true paste=false back=true" |
 | The file reaches the Shortcut | pass | `ROW run=ok` and `VALUE 10 KB`: the Shortcut "Get Details of Files" with the detail "File Size" and the input "Shortcut Input" read the 10044 bytes of the file, and the Shortcuts app formats the size. The Shortcut sees the item, not the name of the file: with the detail "Name" it answers "Clipboard 29 Dec 2026 at 3.24 AM" |
 | The control: a file of the Files app | `error`/`missing_result` | a file copied by hand in the Files app, and the host writing nothing to the clipboard, gave `error`/`missing_result` ("the Shortcut completed without a result"); the cause is not known |
-| The cancellation of the run | pass | the guest interrupts the bridge while it waits for the Shortcut: `ROW run=cancelled:cancelled`, and the audit of the guest holds `cancelled`/`cancelled` |
-| The timeout of the run | pass | with the confirmation of the run unanswered, a deadline of 1500 ms ends with `ROW run=error:timeout` in the terminal. With the confirmation answered (the tap is logged at 19:29:39, and the Shortcuts app comes to the front) and nothing else answered, the Shortcut was still running when the deadline of 10 s passed, and the answer is the same: `ROW run=error:timeout`. That run recorded no alert in the Shortcuts app, so what held the Shortcut is not known. The audit of the guest holds `error`/`timeout` with the duration of the deadline in both cases; its `approved` says only that the token was good, so the tap and the Shortcuts app in the front are the proof that the confirmation was answered |
+| The cancellation of the run | pass | the guest interrupts the bridge while it waits for the Shortcut: `ROW run=cancelled:cancelled`, and the audit of the guest holds `cancelled`/`cancelled`. The same with `legtest-312 wait`, a Shortcut of eleven actions that is slow by itself: `ROW run=cancelled`, and the audit holds `cancelled`/`cancelled` after 5958 ms with `approved` true |
+| The timeout of the run | pass | with the confirmation of the run unanswered, a deadline of 1500 ms ends with `ROW run=error:timeout` in the terminal. With the confirmation answered (the tap is logged at 19:29:39, and the Shortcuts app comes to the front) and nothing else answered, the Shortcut was still running when the deadline of 10 s passed, and the answer is the same: `ROW run=error:timeout`. That run recorded no alert in the Shortcuts app, so what held the Shortcut is not known. The audit of the guest holds `error`/`timeout` with the duration of the deadline in both cases; its `approved` says only that the token was good, so the tap and the Shortcuts app in the front are the proof that the confirmation was answered. With `legtest-312 wait`, which is slow by itself, and the confirmation answered, a deadline of 8 s gives the same: `ROW run=error:timeout`, and the audit holds `error`/`timeout` after 8007 ms |
