@@ -400,6 +400,10 @@ One JSON line each way, bounded in size:
 {"version":1,"nonce":"…","request_id":"r-1","status":"ok","result":{},"error":null}
 ```
 
+`timeout_ms` is the time the request has left at the moment the frame goes
+out, not the deadline the caller gave. The host counts it from the moment the
+frame arrives. It is never less than 100, the lowest value the host accepts.
+
 The bridge accepts an answer only when it carries the request's nonce and
 request id, so a stale answer is never mistaken for a fresh one. An answer in
 another version, an answer for another request, an answer that cannot be
@@ -421,6 +425,12 @@ looks at the clock and at the interrupt flag, and writes again, so a cancelled
 request ends within that interval rather than at the deadline. In both cases
 it closes the connection, so the host sees the end of the exchange and can stop
 the work it started.
+
+The deadline starts when the bridge accepts the request, so it also covers the
+wait for the state lock and the write of the ledger. The bridge takes that time
+off the `timeout_ms` it sends, so the host does not work past the moment the
+bridge stops waiting. Only a request with less than 100 ms left is an
+exception: the frame says 100, and the bridge can answer `timeout` first.
 
 ### What a platform adapter must keep
 

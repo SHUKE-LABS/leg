@@ -201,7 +201,6 @@ impl Bridge {
             input: request.input.clone(),
             input_sha256: digest.clone(),
             approval_token: request.approval_token.clone(),
-            timeout_ms,
         };
 
         let exchange = self.adapter.dispatch(&host_request, deadline);
