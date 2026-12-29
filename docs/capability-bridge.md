@@ -125,6 +125,9 @@ limit of the bridge: a file that is not a managed copy is
 `denied/invalid_selection`, a file over the limit is `error/size_limit`, a
 copy that fails is `error/io_failure` or `error/insufficient_space`, and a
 clipboard that does not take the item is `error/pasteboard_failed`.
+A Shortcut reads the content of the file, not its name: iOS names the item of
+the pasteboard itself, so an action that asks for the name of a file answers
+`Clipboard <date>`.
 
 The host limits text and JSON input to 32 KiB, callback results to 32 KiB, and
 callback waits to 30 s.
