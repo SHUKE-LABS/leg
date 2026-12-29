@@ -1,13 +1,14 @@
-//! The exact schemas of the Photos and Files capabilities.
+//! The exact schemas of the Photos, Files, and media capabilities.
 //!
-//! The early capabilities name a flat table of fields; the Photos and Files
-//! capabilities that LegHost serves have nested, exact inputs and results.
+//! The early capabilities name a flat table of fields; the Photos, Files, and
+//! media capabilities that the mobile hosts serve have nested, exact inputs and results.
 //! Every field here is checked against its bound before the request reaches
 //! the host, and every result the host returns is checked against its schema
 //! before it reaches the caller: a field the schema does not name is refused
 //! at any depth.
 //!
-//! The host checks the same rules again (`ios/LegHost/BridgeListener.swift`),
+//! The host checks the same rules again (`ios/LegHost/BridgeListener.swift`,
+//! `android/host/app/src/main/java/com/shukelabs/leghost/bridge/Requests.java`),
 //! with one addition the guest cannot make without Unicode tables: a file
 //! name must already be NFC.
 
@@ -42,6 +43,11 @@ pub const MAX_DIMENSION: u64 = 32_768;
 /// The longest video duration, in milliseconds: seven days.
 pub const MAX_DURATION_MS: u64 = 604_800_000;
 
+/// The largest size `media.search` reports: the largest integer a binary64
+/// holds exactly. It is above the transfer limit on purpose, because the
+/// longest video of a library is often too large to copy.
+pub const MAX_ASSET_BYTES: u64 = (1 << 53) - 1;
+
 /// The longest file name, in bytes.
 pub const MAX_BASENAME_BYTES: usize = 128;
 
@@ -61,13 +67,17 @@ pub enum InputSchema {
     FilesImport,
     /// `files.export`.
     FilesExport,
+    /// `media.search`: `photos.search` with the size of every asset.
+    MediaSearch,
+    /// `media.export`: `photos.export` into the guest workspace only.
+    MediaExport,
 }
 
 /// Checks the input of a capability with an exact schema.
 pub fn validate_input(schema: InputSchema, input: &Value) -> Result<(), BridgeError> {
     match schema {
         InputSchema::Fields => Ok(()),
-        InputSchema::PhotosSearch => {
+        InputSchema::PhotosSearch | InputSchema::MediaSearch => {
             let fields = members(
                 input,
                 &["filter", "sort", "limit"],
@@ -117,7 +127,7 @@ pub fn validate_input(schema: InputSchema, input: &Value) -> Result<(), BridgeEr
             }
             Ok(())
         }
-        InputSchema::PhotosExport => {
+        InputSchema::PhotosExport | InputSchema::MediaExport => {
             let fields = members(
                 input,
                 &["asset_id", "destination", "filename"],
@@ -132,10 +142,11 @@ pub fn validate_input(schema: InputSchema, input: &Value) -> Result<(), BridgeEr
                     "asset_id must be printable text of 1 to {MAX_ASSET_ID_BYTES} bytes"
                 )));
             }
-            if !matches!(
-                fields["destination"].as_str(),
-                Some("guest_workspace" | "files_picker")
-            ) {
+            let destination = fields["destination"].as_str();
+            if schema == InputSchema::MediaExport && destination != Some("guest_workspace") {
+                return Err(invalid("destination must be \"guest_workspace\""));
+            }
+            if !matches!(destination, Some("guest_workspace" | "files_picker")) {
                 return Err(invalid(
                     "destination must be \"guest_workspace\" or \"files_picker\"",
                 ));
@@ -182,7 +193,7 @@ pub fn validate_input(schema: InputSchema, input: &Value) -> Result<(), BridgeEr
 pub fn validate_result(schema: InputSchema, input: &Value, result: &Value) -> Result<(), String> {
     match schema {
         InputSchema::Fields => Ok(()),
-        InputSchema::PhotosSearch => {
+        InputSchema::PhotosSearch | InputSchema::MediaSearch => {
             let fields = exact(result, &["authorization", "assets", "truncated"], "result")?;
             authorization(fields)?;
             let limit = input
@@ -213,20 +224,27 @@ pub fn validate_result(schema: InputSchema, input: &Value, result: &Value) -> Re
                 .and_then(Value::as_str)
                 .and_then(parse_rfc3339);
             let sort = input["sort"].as_str().unwrap_or_default();
+            let mut names = vec![
+                "asset_id",
+                "media_type",
+                "duration_ms",
+                "created_at",
+                "width",
+                "height",
+            ];
+            if schema == InputSchema::MediaSearch {
+                names.push("size_bytes");
+            }
             let mut previous: Option<(u64, (i64, u32), &str)> = None;
             for asset in assets {
-                let asset = exact(
-                    asset,
-                    &[
-                        "asset_id",
-                        "media_type",
-                        "duration_ms",
-                        "created_at",
-                        "width",
-                        "height",
-                    ],
-                    "asset",
-                )?;
+                let asset = exact(asset, &names, "asset")?;
+                if schema == InputSchema::MediaSearch
+                    && asset["size_bytes"]
+                        .as_u64()
+                        .is_none_or(|size| size > MAX_ASSET_BYTES)
+                {
+                    return Err("an asset size is out of range".to_string());
+                }
                 let Some(id) = asset["asset_id"]
                     .as_str()
                     .filter(|id| is_printable_id(id, MAX_ASSET_ID_BYTES))
@@ -277,7 +295,7 @@ pub fn validate_result(schema: InputSchema, input: &Value, result: &Value) -> Re
             }
             Ok(())
         }
-        InputSchema::PhotosExport => {
+        InputSchema::PhotosExport | InputSchema::MediaExport => {
             let fields = exact(
                 result,
                 &[

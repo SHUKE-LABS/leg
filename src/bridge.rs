@@ -18,13 +18,15 @@
 //!   *shape* — never provider credentials, photo contents, file contents, or
 //!   shortcut inputs ([`state::AuditLog`]).
 //!
-//! The slice ships no platform adapter: [`adapter::SocketHostAdapter`] is the
-//! one fixed transport the contract names, [`adapter::HostAdapter`] is the
-//! seam a later mobile slice fills in, and the capability table names the
-//! capabilities a later mobile slice implements.
+//! [`adapter::SocketHostAdapter`] is the transport of a host that shares a Unix
+//! socket with the guest, as the iOS host does. The `loopback` module is the
+//! transport of the Android host, which is another app with its own files.
+//! Both implement [`adapter::HostAdapter`].
 
 pub mod adapter;
 pub mod canonical_json;
+#[cfg(unix)]
+pub mod loopback;
 pub mod protocol;
 pub mod schema;
 pub mod service;
