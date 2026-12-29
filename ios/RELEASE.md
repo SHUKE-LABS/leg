@@ -87,8 +87,13 @@ result of each row, the iOS version and the build with the release.
 
 ## Manual steps in App Store Connect
 
-1. **Export compliance.** Answer it for the build. The guest carries OpenSSL and
-   rustls and uses TLS to reach the provider.
+1. **Export compliance.** Each build needs the answer before a tester can get it:
+   standard encryption algorithms in addition to those of Apple's operating
+   system (OpenSSL and rustls, for TLS to the provider), no proprietary
+   algorithm, not distributed on the App Store in France. Apple asks for no
+   document for that; in the API it is `usesNonExemptEncryption: false`. Keep
+   France out of the store availability until a French encryption declaration
+   exists, and answer again when the cryptography changes.
 2. **App Privacy.** Answer from [`PRIVACY.md`](PRIVACY.md) and its public URL.
    SHUKE LABS collects nothing; the user's own provider receives the turns.
 3. **Beta review notes.** Say that the app runs the open-source iSH emulator,
@@ -113,6 +118,7 @@ result of each row, the iOS version and the build with the release.
 | --- | --- | --- | --- |
 | 0.1.0 (373) | `57e03cd` | 2026-12-28 21:47 UTC, `VALID` | not run; use a later build with [#435](https://github.com/SHUKE-LABS/leg/issues/435) |
 | 0.1.0 (387) | `1440423` | 2026-12-29 14:52 UTC, `VALID` | not run, not for the phone; use a later build with [#444](https://github.com/SHUKE-LABS/leg/issues/444) |
+| 0.1.0 (390) | `51e4ed4` | 2026-12-29 16:00 UTC, `VALID` | phone rows passed; the device log is not read yet |
 
 ### 0.1.0 (373)
 
@@ -184,3 +190,58 @@ The search was proven on a copy of the same log with 47 planted lines. Each of
 the seven texts had a line as plain text, two as hex (lower and upper case) and
 three as base64, one for each alignment; the bytes of the video had the same
 without the plain text. The search found all 47.
+
+### 0.1.0 (390)
+
+This build has the fixes of #435 and #444 and is the one for the phone. Its
+export compliance was answered as above on 2026-12-29, and it is in the internal
+tester group. The simulator rows ran on 2026-12-29 (UTC) in the same way as for
+build 387, all in one run on a clean install.
+
+| Step | Simulator | Phone |
+| --- | --- | --- |
+| Install and open, About | passed: 0.1.0 (390), notices and privacy text | passed: 0.1.0 (390), notices and privacy text |
+| Empty key, then a valid provider | passed: `Enter an API key.`, then `imported root` | passed: `Enter an API key.`, then `imported root` |
+| One prompt | passed; a second one with a still picture passed too, and the server received the same bytes | passed, see the local network note below; a second one with a still picture passed too, and the server received the same bytes |
+| One prompt with a wrong key | passed: `invalid x-api-key`, no key on the screen | simulator only |
+| Deny Photos | passed: `denied`, `user_refused` | simulator only |
+| Limited Photos access | passed: only the selected video was found, and its copy has the same SHA-256 | passed: only the test video was found, and its copy has the same SHA-256 |
+| Import a file, cancel an import and an export | passed: the copy has the same SHA-256; each cancel gives `cancelled` and leaves no file | import passed: the copy has the same SHA-256; the cancels are simulator only |
+| Reset guest | passed: `imported root`, the old guest file and the copies are gone, the provider is kept | simulator only |
+| Close and open again | passed: `reused verified root`, the session is in the list | simulator only |
+| Device log | rehearsed, see below | not read yet, see below |
+
+The phone rows ran on 2026-12-29 (18:38 to 18:42 UTC) on an iPhone 12 with iOS
+27.3.1. The owner installed the build from TestFlight and was asked not to
+open it. A separately signed UI test runner made the first launch and did every
+step, by bundle ID, so the installed app stayed as TestFlight delivered it.
+
+- **Local network.** The provider of the test is on the local network, so the
+  first prompt made iOS ask for that access. That prompt did not finish within
+  60 s; after the access was allowed and the prompt was sent again, it passed.
+- **Device log.** `log collect` needs the phone on a USB cable. Over Wi-Fi alone
+  it fails with `Device not configured`, so connect the cable before the rows.
+- **Clean install.** A check of the phone before the install found no app with
+  this bundle ID. The older test build had another bundle ID, `com.shukelabs.leg.ioshost`,
+  and this build has no shared Keychain group, so it could not read that saved
+  provider and there was nothing to clear. The empty-key row began on the empty
+  provider form, which opens only when no provider is saved.
+- **After this run.** iOS keeps the Keychain after an uninstall, so the next
+  install of Leg on that phone starts with the provider of the test. Clear the
+  provider in the app before another clean run.
+
+The log search of build 387 ran again, now also for the name, asset ID and bytes
+of the still picture. It found all 64 planted lines. No process logged a key, a
+prompt, the content of the file, or bytes of the video or the picture. A
+simulator also shows the values that iOS marks as private; a phone is expected to
+write `<private>` for those, which the phone run has to show.
+
+| Found | In the lines of | Marked public by iOS |
+| --- | --- | --- |
+| Asset ID of the picture | LegHost: 1 line that Foundation writes when it reads the picked picture | no |
+| Name of the imported file | the Files picker | in some lines |
+| Name of the imported file | `ThumbnailsAgent`, `fileindexerd` | no |
+| Asset ID of the picture | `PhotosPicker`, `PhotosFileProvider` | in some lines |
+| Asset ID of the picture | `fileproviderd`, `mediaanalysisd` | no |
+| Asset ID of the video | `PhotosPicker` | in some lines |
+| Name of the picture | `PhotosPicker`, `PhotosFileProvider` | no |
