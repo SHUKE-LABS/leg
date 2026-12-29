@@ -14,6 +14,12 @@ Use this Skill only when the user asks to run an existing iOS Shortcut.
    capability is exactly `shortcuts.invoke` and whose input contains only the
    exact `name` and the bounded `input` object. Never send a shell command,
    URL, host path, Shortcut source, or automation definition as input.
+   Set `"timeout_ms":30000` on the request that asks for the approval: the
+   user answers a confirmation, and the call ends at its deadline
+   (`timeout_ms`, 5000 ms by default, at most 30000 ms). Set
+   `"timeout_ms":25000` on the approved request: the run opens Apple's
+   Shortcuts app, iOS grants about thirty seconds in the background, and the
+   answer has to be inside that grant.
 3. A Shortcut whose input kind is **File** takes a copy of a file in the
    workspace, never a path. Send the `copy_id` and the `relative_path` of a
    copy the guest already holds, as

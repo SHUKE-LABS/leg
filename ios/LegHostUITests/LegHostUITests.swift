@@ -31,10 +31,10 @@ final class LegHostUITests: XCTestCase {
     /// snapshotting the live terminal, whose large accessibility tree can
     /// wedge the simulator while the guest is running.
     private static let shortcutBridgeScript = [
-        #"request='{"version":1,"request_id":"shortcut-e2e-approval","capability":"shortcuts.invoke","input":{"name":"LegHost bridge fixture","input":{"format":"json","value":"deterministic"}}}';"#,
+        #"request='{"version":1,"request_id":"shortcut-e2e-approval","capability":"shortcuts.invoke","timeout_ms":30000,"input":{"name":"LegHost bridge fixture","input":{"format":"json","value":"deterministic"}}}';"#,
         #"first=$(printf '%s\n' "$request" | /usr/local/bin/leg-bridge);"#,
         #"token=$(printf '%s\n' "$first" | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p');"#,
-        #"approved='{"version":1,"request_id":"shortcut-e2e-result","capability":"shortcuts.invoke","input":{"name":"LegHost bridge fixture","input":{"format":"json","value":"deterministic"}},"approval_token":"'"$token"'"}';"#,
+        #"approved='{"version":1,"request_id":"shortcut-e2e-result","capability":"shortcuts.invoke","timeout_ms":25000,"input":{"name":"LegHost bridge fixture","input":{"format":"json","value":"deterministic"}},"approval_token":"'"$token"'"}';"#,
         #"second=$(printf '%s\n' "$approved" | /usr/local/bin/leg-bridge);"#,
         #"if printf '%s\n' "$second" | grep -F '"status":"ok"' >/dev/null && printf '%s\n' "$second" | grep -F '"result":{"count":2,"ok":true,"source":"ios-shortcuts-fixture"}' >/dev/null; then"#,
         #"printf '%s\n' 'SHORTCUT_E2E_RESULT status=ok count=2 ok=true source=ios-shortcuts-fixture'; exit 0; else"#,
@@ -51,15 +51,40 @@ final class LegHostUITests: XCTestCase {
     /// opener and waits for whatever final answer the host gives.
     ///
     /// The name has no Shortcut on the simulator, so the answer is a failure
-    /// of the run. The shell exits with success on every final status: what
-    /// the script proves is that the answer reached this same guest session.
+    /// of the run. The shell exits with the code of the answer the guest
+    /// got: the host hides the terminal once the guest exits, and the exit
+    /// status is what outlives the exchange.
+    ///
+    /// The codes tell the reasons of the guest apart, because the guest
+    /// makes some of them itself: a broken connection is the first suspicion
+    /// when an exchange ends without an answer, and it must not read as one
+    /// the host sent.
+    ///
+    /// The preview asks for the whole deadline of the bridge, because the
+    /// user answers a confirmation and may take a moment. The approved run
+    /// asks for less, because it opens the Shortcuts app and iOS grants
+    /// about thirty seconds in the background: the answer has to be inside
+    /// that grant.
     private static let realShortcutScript = [
-        #"request='{"version":1,"request_id":"shortcut-real-approval","capability":"shortcuts.invoke","input":{"name":"LegHost bridge fixture","input":{"format":"json"}}}';"#,
+        #"request='{"version":1,"request_id":"shortcut-real-approval","capability":"shortcuts.invoke","timeout_ms":30000,"input":{"name":"LegHost bridge fixture","input":{"format":"json"}}}';"#,
         #"first=$(printf '%s\n' "$request" | /usr/local/bin/leg-bridge);"#,
         #"token=$(printf '%s\n' "$first" | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p');"#,
-        #"approved='{"version":1,"request_id":"shortcut-real-result","capability":"shortcuts.invoke","input":{"name":"LegHost bridge fixture","input":{"format":"json"}},"approval_token":"'"$token"'"}';"#,
+        #"approved='{"version":1,"request_id":"shortcut-real-result","capability":"shortcuts.invoke","timeout_ms":25000,"input":{"name":"LegHost bridge fixture","input":{"format":"json"}},"approval_token":"'"$token"'"}';"#,
         #"second=$(printf '%s\n' "$approved" | /usr/local/bin/leg-bridge);"#,
-        #"printf '%s\n' "$second" | grep -E '"status":"(ok|error|unavailable|cancelled)"' >/dev/null"#,
+        #"status=$(printf '%s\n' "$second" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p');"#,
+        #"reason=$(printf '%s\n' "$second" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p');"#,
+        #"message=$(printf '%s\n' "$second" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p');"#,
+        #"case "$status/$reason/$message" in ok/*) code=0 ;;"#,
+        #"error/timeout/*"did not answer in time"*) code=1 ;;"#,
+        #"error/timeout/*) code=2 ;;"#,
+        #"error/host_crashed/*) code=3 ;;"#,
+        #"error/transport_error/*) code=4 ;;"#,
+        #"error/host_protocol_violation/*) code=5 ;;"#,
+        #"error/*) code=6 ;;"#,
+        #"unavailable/*) code=7 ;;"#,
+        #"cancelled/*) code=8 ;;"#,
+        #"denied/*) code=9 ;;"#,
+        #"*) code=10 ;; esac; exit $code"#,
     ].joined(separator: " ")
 
     private static let realShortcutScriptBase64 =
@@ -433,10 +458,46 @@ final class LegHostUITests: XCTestCase {
         let state = fixtureStateLabel()
         XCTAssertFalse(interrupted.exists, "the host interrupted the session; host state: \(state)")
         XCTAssertTrue(exited.exists, "the guest did not get a final answer; host state: \(state)")
-        XCTAssertEqual(app.staticTexts["guest-status-detail"].label, "The guest program exited.",
-                       "the guest got no final status; host state: \(state)")
+        let code = guestAnswerCode()
+        XCTAssertNotNil(code, "the guest program did not report the answer it got; host state: \(state)")
+        let answer = code.flatMap { Self.shortcutAnswers[$0] } ?? "an answer the script does not name"
+        XCTAssertNotEqual(code, 10, "the guest could not read the answer it got; host state: \(state)")
         XCTAssertTrue(state.contains("replies=2") && state.contains("reply_statuses=approval_required,"),
-                      "the host did not answer the approved request; host state: \(state)")
+                      "the host did not answer the approved request; the guest got \(answer); host state: \(state)")
+    }
+
+    /// What the exit codes of the Shortcut script mean.
+    ///
+    /// The script exits with the code of the answer the guest got. The host
+    /// hides the terminal once the guest exits, so the exit status is what
+    /// outlives the exchange and what a failure can report.
+    ///
+    /// A code says what the guest got, not who made it: the guest answers
+    /// some of these itself, and a failure that names the wrong side sends
+    /// the next reader after the wrong cause.
+    private static let shortcutAnswers: [Int: String] = [
+        0: "an ok answer",
+        1: "a timeout the guest answered itself",
+        2: "a timeout with another reason",
+        3: "a broken connection (host_crashed)",
+        4: "a broken transport (transport_error)",
+        5: "a protocol violation (host_protocol_violation)",
+        6: "an error with another reason",
+        7: "an unavailable",
+        8: "a cancelled",
+        9: "a denied",
+        10: "an answer the script does not name",
+    ]
+
+    /// The code of the answer the guest got, read from the exit status of
+    /// its program.
+    private func guestAnswerCode() -> Int? {
+        let label = app.staticTexts["guest-status-detail"].label
+        guard let range = label.range(of: "code ") else {
+            return label == "The guest program exited." ? 0 : nil
+        }
+        let digits = label[range.upperBound...].prefix { $0.isNumber }
+        return Int(digits)
     }
 
     /// The second launch verifies the root and reuses it instead of importing

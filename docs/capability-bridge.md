@@ -111,6 +111,14 @@ callback to `cancelled/cancelled`, a missing Shortcut to
 Each callback URL carries a host-generated one-time state value, not the
 guest's predictable request id; unknown or stale callback states are ignored.
 
+A Shortcut run needs more than the default deadline. The request that asks
+for the approval carries `"timeout_ms":30000`, because the user answers a
+confirmation, and the approved request carries `"timeout_ms":25000`, because
+the run opens Apple's Shortcuts app: iOS grants about thirty seconds in the
+background, and the answer has to be inside that grant. The default of 5000
+milliseconds can be shorter than the app switch, so a run with it may end at
+its deadline instead of at the Shortcut.
+
 A file input names a managed copy of the guest, by the `copy_id` and the
 `relative_path` the host issued, and uses `input=clipboard`: Apple's public
 URL scheme defines no file parameter, so the file travels through the
@@ -432,6 +440,12 @@ off the `timeout_ms` it sends, so the host does not work past the moment the
 bridge stops waiting. Only a request with less than 100 ms left is an
 exception: the frame says 100, and the bridge can answer `timeout` first.
 
+The host keeps a small part of the time it was given for its own answer: it
+stops the work that much earlier, so the answer still lands before the bridge
+stops waiting. That part also covers a bridge from before this rule, which
+sends the whole deadline instead of the time it has left. Such a bridge can
+still answer `timeout` first when it waited a long time for the state lock.
+
 ### What a platform adapter must keep
 
 - **The sandbox does not grow.** An adapter maps a request onto the host API
@@ -507,8 +521,9 @@ numbers, a `timeout_ms` of 100–30000, and an `input_sha256` equal to the
 digest the host recomputes; anything else is `error`/`host_protocol_violation`
 when the frame names a printable request id and nonce, and the connection is
 closed without a reply otherwise (the bridge reports `host_crashed`). No
-refusal reaches an adapter. Work stops at the request deadline
-(`error`/`timeout`), when the guest closes the connection, and at teardown
+refusal reaches an adapter. Work stops a small part before the request
+deadline (`error`/`timeout`), so the answer still lands inside the patience of
+the guest, when the guest closes the connection, and at teardown
 (`cancelled`).
 
 **The host ledger.** The listener keeps its own approvals, in memory, per
