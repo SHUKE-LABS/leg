@@ -206,7 +206,6 @@ fn host_request() -> HostRequest {
         input: json!({"limit": 1}),
         input_sha256: protocol::sha256_hex(b"{}"),
         approval_token: None,
-        timeout_ms: 1000,
     }
 }
 
@@ -1291,6 +1290,108 @@ fn a_request_that_finds_the_state_busy_times_out() {
         response.error.as_ref().expect("the request failed").reason,
         "timeout"
     );
+}
+
+/// Listens on `path`, reads the frame of one request, and closes the
+/// connection after `silence`.
+#[cfg(unix)]
+fn read_one_frame(path: &std::path::Path, silence: Duration) -> std::thread::JoinHandle<Value> {
+    use std::io::{BufRead, BufReader};
+
+    let listener = std::os::unix::net::UnixListener::bind(path).expect("bind the host socket");
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept the bridge");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read the request");
+        std::thread::sleep(silence);
+        serde_json::from_str(&line).expect("the request is JSON")
+    })
+}
+
+/// A bridge that reaches its host through the socket at `path`.
+#[cfg(unix)]
+fn socket_bridge(path: &std::path::Path, scratch: &Scratch) -> Bridge {
+    let state = BridgeState::load(&scratch.path).expect("load the bridge state");
+    Bridge::new(
+        Box::new(adapter::SocketHostAdapter::new(path)),
+        state,
+        AuditLog::new(None),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_request_that_waited_for_the_state_sends_the_time_it_has_left() {
+    let scratch = scratch("time-left");
+    let path = scratch.path.join("host.sock");
+    let host = read_one_frame(&path, Duration::ZERO);
+    let mut bridge = socket_bridge(&path, &scratch);
+
+    let held = BridgeState::load(&scratch.path)
+        .expect("load the bridge state")
+        .lock_until(Instant::now() + Duration::from_secs(10))
+        .expect("take the ledger lock");
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        drop(held);
+    });
+    let line = request("r-1", "files.list", json!({}))
+        .replace(r#""input":{}"#, r#""input":{},"timeout_ms":10000"#);
+    bridge.handle(&line);
+    holder.join().expect("the holder finished");
+
+    // The clock of the holder starts before the clock of the request, so the
+    // request waits a little less than 600 ms.
+    let sent = host.join().expect("the host finished")["timeout_ms"]
+        .as_u64()
+        .expect("the frame carries a deadline");
+    assert!(
+        (100..=9_700).contains(&sent),
+        "the frame does not carry the time the request has left: {sent}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_guest_keeps_the_deadline_it_was_given() {
+    let scratch = scratch("own-deadline");
+    let path = scratch.path.join("host.sock");
+    let host = read_one_frame(&path, Duration::from_secs(2));
+    let mut bridge = socket_bridge(&path, &scratch);
+    let line = request("r-1", "files.list", json!({}))
+        .replace(r#""input":{}"#, r#""input":{},"timeout_ms":500"#);
+
+    let started = Instant::now();
+    let response = bridge.handle(&line);
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        response.error.as_ref().expect("the request failed").reason,
+        "timeout"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "the guest stopped before its deadline: {elapsed:?}"
+    );
+    let sent = host.join().expect("the host finished")["timeout_ms"]
+        .as_u64()
+        .expect("the frame carries a deadline");
+    assert!((100..=500).contains(&sent), "the frame carries {sent}");
+}
+
+#[test]
+fn a_request_with_little_time_left_sends_the_shortest_deadline_the_host_takes() {
+    let mut connection = FakeConnection::silent();
+
+    adapter::exchange(
+        &mut connection,
+        &host_request(),
+        Instant::now() + Duration::from_millis(40),
+    );
+
+    let frame: Value = serde_json::from_str(&connection.sent[0]).expect("the frame is JSON");
+    assert_eq!(frame["timeout_ms"], json!(protocol::MIN_TIMEOUT_MS));
 }
 
 /// A host that breaks the ledger while the request is in flight.

@@ -32,6 +32,7 @@ final class BridgeListenerTests: XCTestCase {
         private var _previews = 0
         private var _performs = 0
         private var _cancelled = 0
+        private var _deadline: Date?
         var previewResult: () async throws -> BridgeJSON = { .object(["summary": .string("export one video")]) }
         var performResult: () async throws -> BridgeJSON = { .object(["done": .bool(true)]) }
         /// The managed copy a perform commits and gives the guest.
@@ -40,6 +41,8 @@ final class BridgeListenerTests: XCTestCase {
         var previews: Int { lock.withLock { _previews } }
         var performs: Int { lock.withLock { _performs } }
         var cancelled: Int { lock.withLock { _cancelled } }
+        /// The deadline of the last operation the adapter was given.
+        var deadline: Date? { lock.withLock { _deadline } }
 
         func preview(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {
             lock.withLock { _previews += 1 }
@@ -47,7 +50,10 @@ final class BridgeListenerTests: XCTestCase {
         }
 
         func perform(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {
-            lock.withLock { _performs += 1 }
+            lock.withLock {
+                _performs += 1
+                _deadline = context.deadline
+            }
             do {
                 if let publishedCopy { try context.publishManagedCopy(publishedCopy) }
                 return try await performResult()
@@ -180,6 +186,45 @@ final class BridgeListenerTests: XCTestCase {
         }
         XCTAssertTrue(reply.isEmpty, "a partial reply")
         return nil
+    }
+
+    /// Connects to the listener, sends `line`, and reads the reply while the
+    /// patience of the guest lasts.
+    ///
+    /// The patience of the guest starts before the send, because the guest
+    /// does its own work before the request goes out (15 ms on the
+    /// simulator). The guest gives up when the patience ends and closes the
+    /// connection, and the reply it never took is lost.
+    private func exchangeWithinPatience(_ line: Data, patience: TimeInterval,
+                                         patienceBeforeSend: TimeInterval = 0.015)
+        throws -> (reply: BridgeJSON?, gaveUp: Bool, sent: Date) {
+        let fd = try connect(to: listener.socketPath)
+        defer { close(fd) }
+        let patienceStart = Date().addingTimeInterval(-patienceBeforeSend)
+        var bytes = Array(line)
+        bytes.append(0x0A)
+        var offset = 0
+        while offset < bytes.count {
+            let written = bytes[offset...].withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            guard written > 0 else { break }
+            offset += written
+        }
+        let sent = Date()
+        var reply = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let deadline = patienceStart.addingTimeInterval(patience)
+        while Date() < deadline {
+            var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let wait = Int32(max(0, deadline.timeIntervalSinceNow) * 1000)
+            guard poll(&pollFD, 1, wait) > 0 else { continue }
+            let count = read(fd, &chunk, chunk.count)
+            if count <= 0 { break }
+            reply.append(contentsOf: chunk[0..<count])
+            if let newline = reply.firstIndex(of: 0x0A) {
+                return (try BridgeCanonicalJSON.parse(reply[reply.startIndex..<newline]), false, sent)
+            }
+        }
+        return (nil, true, sent)
     }
 
     private func connect(to path: String) throws -> Int32 {
@@ -457,7 +502,7 @@ final class BridgeListenerTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.05)
         }
         listener.joinTimeout = .milliseconds(200)
-        listener.cancelGrace = .milliseconds(100)
+        listener.cancelGrace = 0.1
         listener.beginShutdown()
         wait(for: [replied], timeout: 15)
         // The connection worker has answered and ended by now; only the work
@@ -692,6 +737,75 @@ final class BridgeListenerTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.05)
         }
         XCTAssertNil(listener.approvals.records[BridgeApprovalLedger.key(token)])
+    }
+
+    /// The answer of the host reaches the guest before the guest gives up.
+    ///
+    /// The guest counts its deadline from the moment it starts the request
+    /// and the host counts the same number from the moment the frame
+    /// arrives, so the guest is ahead by the work it does before the request
+    /// goes out (15 ms on the simulator). The host has to answer early
+    /// enough that the answer is still inside the patience of the guest.
+    ///
+    /// The adapter of this test ignores the cancellation, so the wait for it
+    /// ends with the answer and not with the adapter.
+    func testTheAnswerReachesTheGuestBeforeItsPatienceEnds() throws {
+        let token = try preview()
+        let gate = Gate()
+        adapter.performResult = {
+            // Ignores the cancellation.
+            while !gate.isOpen { usleep(10_000) }
+            return .object(["done": .bool(true)])
+        }
+        defer { gate.open() }
+        let outcome = try exchangeWithinPatience(
+            frame("photos.export", Self.exportInput, token: token, timeoutMs: 300), patience: 0.3)
+        XCTAssertFalse(outcome.gaveUp, "the guest gave up before the host answered")
+        XCTAssertEqual(status(outcome.reply), "error")
+        XCTAssertEqual(reason(outcome.reply), "timeout")
+    }
+
+    /// The answer of the host reaches a guest whose adapter stops at the
+    /// deadline of the work.
+    func testTheAnswerReachesTheGuestWhenTheAdapterStopsAtTheDeadline() throws {
+        let token = try preview()
+        adapter.performResult = Self.forever
+        let outcome = try exchangeWithinPatience(
+            frame("photos.export", Self.exportInput, token: token, timeoutMs: 300), patience: 0.3)
+        XCTAssertFalse(outcome.gaveUp, "the guest gave up before the host answered")
+        XCTAssertEqual(status(outcome.reply), "error")
+        XCTAssertEqual(reason(outcome.reply), "timeout")
+    }
+
+    /// A request with the shortest deadline the bridge allows still gets its
+    /// answer, and the work stops before the answer goes out.
+    func testTheShortestDeadlineStillAnswersTheGuest() throws {
+        let token = try preview()
+        adapter.performResult = Self.forever
+        let outcome = try exchangeWithinPatience(
+            frame("photos.export", Self.exportInput, token: token, timeoutMs: 100), patience: 0.1)
+        XCTAssertFalse(outcome.gaveUp, "the guest gave up before the host answered")
+        XCTAssertEqual(reason(outcome.reply), "timeout")
+        let work = try XCTUnwrap(adapter.deadline)
+        XCTAssertLessThan(work, outcome.sent.addingTimeInterval(0.1),
+                          "the work ran past the patience of the guest")
+    }
+
+    /// A request with the default deadline keeps nearly all of its time for
+    /// the work: the room the host keeps for the answer is small.
+    func testTheDefaultDeadlineKeepsNearlyAllOfItsWorkTime() throws {
+        let token = try preview()
+        adapter.performResult = Self.forever
+        let started = Date()
+        DispatchQueue.global().async {
+            _ = try? self.exchange(self.frame("photos.export", Self.exportInput, token: token))
+        }
+        let recorded = Date().addingTimeInterval(5)
+        while adapter.deadline == nil && Date() < recorded {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let work = try XCTUnwrap(adapter.deadline).timeIntervalSince(started)
+        XCTAssertGreaterThan(work, 4.5, "the host kept \(work) of the five second deadline")
     }
 
     func testTeardownCancelsRunningWorkAndDiscardsTheLedger() throws {

@@ -302,6 +302,9 @@ struct HostState: Equatable {
     /// The status of the most recent bridge replies, bounded for the screen
     /// diagnostic so a long-lived session cannot grow it without limit.
     var bridgeReplyStatuses: [String] = []
+    /// The number of replies the bridge listener could not write: the guest
+    /// was gone before the answer could reach it.
+    var bridgeReplyErrors = 0
     /// What the install of the bundled Skill did.
     var skill = "none"
     /// Whether the endpoint hook still records an endpoint it made after the
@@ -325,7 +328,8 @@ struct HostState: Equatable {
         return "provision=\(provisions),boot=\(boots),session=\(sessions),requests=\(requests),"
             + "statuses=\(statuses),validation=\(validation),listener=\(listeners),trail=\(trail),"
             + "tasks=\(guestTasks),bridge=\(bridge),replies=\(bridgeReplies),"
-            + "reply_statuses=\(bridgeReplyStatuses.joined(separator: ",")),skill=\(skill),"
+            + "reply_statuses=\(bridgeReplyStatuses.joined(separator: ",")),"
+            + "reply_errors=\(bridgeReplyErrors),skill=\(skill),"
             + "sockets=\(sockets),swept=\(swept),endpoint=\(endpoint),"
             + "attachments=\(attachments),handoffs=\(handoffs)"
     }
@@ -1588,6 +1592,14 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 if self.state.bridgeReplyStatuses.count > 8 {
                     self.state.bridgeReplyStatuses.removeFirst()
                 }
+            }
+        }
+        listener.onReplyFailure = { [weak self] errno in
+            // The guest was gone before the answer could reach it. The count
+            // says how often it happened, and the log says why.
+            NSLog("LegHost: the bridge could not write a reply: errno %d", errno)
+            DispatchQueue.main.async {
+                self?.state.bridgeReplyErrors += 1
             }
         }
         shortcutsAdapter.onRunStarted = { [weak self] in self?.shortcutHold.runStarted($0) }
