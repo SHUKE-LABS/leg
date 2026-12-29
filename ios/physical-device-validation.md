@@ -347,7 +347,7 @@ device and the build of [The run of 2026-12-28](#the-run-of-2026-12-28).
 | Cancel | pass | closing the Files picker and the Photos picker leaves the tray and the draft unchanged |
 | Ordered turn | pass | `testAnInsertedImageReachesTheProviderAsOneOrderedTurn`: one request with text/image/text, and the fixture matched the SHA-256 of the image |
 | Receiver exit | pass | after `leg-tui` ended under a shell, **Insert** reports that the session cannot receive images, and the image stays in the tray |
-| Unsupported model | **fail** ([#409](https://github.com/SHUKE-LABS/leg/issues/409)) | the turn stays on `Running`, with no refusal, and the draft loses the image |
+| Unsupported model | **fail**, fixed in [#409](https://github.com/SHUKE-LABS/leg/issues/409); simulator only since then | in this run the turn stayed on `Running`, with no refusal, and the draft lost the image. With the fix, `ImageAttachmentUITests.testTheImageOfAModelThatTakesNoImageIsRefusedAndTheDraftIsKept` passes on the simulator in CI: the refusal shows, and the draft keeps its text and its image. Not repeated on a phone |
 | Cleanup | pass | both attachment directories are empty 8 s after the app went to the background, after a relaunch, and after a relaunch that followed a killed host |
 | The device log | pass for LegHost | as in [The capability bridge on the device](#the-capability-bridge-on-the-device) |
 
