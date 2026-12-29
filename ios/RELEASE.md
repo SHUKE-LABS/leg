@@ -87,8 +87,13 @@ result of each row, the iOS version and the build with the release.
 
 ## Manual steps in App Store Connect
 
-1. **Export compliance.** Answer it for the build. The guest carries OpenSSL and
-   rustls and uses TLS to reach the provider.
+1. **Export compliance.** Each build needs the answer before a tester can get it:
+   standard encryption algorithms in addition to those of Apple's operating
+   system (OpenSSL and rustls, for TLS to the provider), no proprietary
+   algorithm, not distributed on the App Store in France. Apple asks for no
+   document for that; in the API it is `usesNonExemptEncryption: false`. Keep
+   France out of the store availability until a French encryption declaration
+   exists, and answer again when the cryptography changes.
 2. **App Privacy.** Answer from [`PRIVACY.md`](PRIVACY.md) and its public URL.
    SHUKE LABS collects nothing; the user's own provider receives the turns.
 3. **Beta review notes.** Say that the app runs the open-source iSH emulator,
@@ -188,9 +193,10 @@ without the plain text. The search found all 47.
 
 ### 0.1.0 (390)
 
-This build has the fixes of #435 and #444 and is the one for the phone. The
-simulator rows ran on 2026-12-29 (UTC) in the same way as for build 387, all in
-one run on a clean install.
+This build has the fixes of #435 and #444 and is the one for the phone. Its
+export compliance was answered as above on 2026-12-29, and it is in the internal
+tester group. The simulator rows ran on 2026-12-29 (UTC) in the same way as for
+build 387, all in one run on a clean install.
 
 | Step | Simulator | Phone |
 | --- | --- | --- |
