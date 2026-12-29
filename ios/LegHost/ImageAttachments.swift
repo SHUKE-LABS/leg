@@ -480,8 +480,8 @@ enum ImageAttachmentFiles {
         let data: Data = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(with: Result {
-                    try BridgeFileSystem.coordinatedRead(url) { readURL in
-                        let source = try BridgeFileSystem.openContained(readURL, root: root)
+                    try BridgeFileSystem.coordinatedRead(url) {
+                        let source = try BridgeFileSystem.openContained(url, root: root)
                         defer { close(source.descriptor) }
                         guard source.size <= Int64(maxBytes) else { throw ImageAttachmentFailure.tooLarge(limits) }
                         return try readAll(source.descriptor, maxBytes: maxBytes, limits: limits)

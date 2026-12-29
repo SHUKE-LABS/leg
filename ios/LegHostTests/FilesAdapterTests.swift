@@ -1,3 +1,4 @@
+import OSLog
 import XCTest
 @testable import LegHost
 
@@ -86,6 +87,75 @@ extension Result where Failure == BridgeFailure {
     var failure: BridgeFailure? {
         if case .failure(let failure) = self { return failure }
         return nil
+    }
+}
+
+/// Notes the claims other coordinators make on an item.
+private final class ClaimWatcher: NSObject, NSFilePresenter {
+    let presentedItemURL: URL?
+    let presentedItemOperationQueue = OperationQueue()
+    private let lock = NSLock()
+    private var count = 0
+
+    init(_ url: URL) {
+        presentedItemURL = url
+        presentedItemOperationQueue.maxConcurrentOperationCount = 1
+    }
+
+    var readers: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func relinquishPresentedItem(toReader reader: @escaping ((() -> Void)?) -> Void) {
+        lock.lock()
+        count += 1
+        lock.unlock()
+        reader(nil)
+    }
+}
+
+/// Records the URLs this process hands to `NSFileCoordinator`, which are the
+/// ones iOS writes to the log, until `stop`.
+private final class CoordinationRecorder {
+    private typealias Coordinate = @convention(c) (AnyObject, Selector, NSURL, UInt, UnsafeRawPointer?, UnsafeRawPointer) -> Void
+
+    private let lock = NSLock()
+    private var recorded: [URL] = []
+    private var originals: [(method: Method, implementation: IMP)] = []
+
+    init() throws {
+        for selector in [#selector(NSFileCoordinator.coordinate(readingItemAt:options:error:byAccessor:)),
+                         #selector(NSFileCoordinator.coordinate(writingItemAt:options:error:byAccessor:))] {
+            let method = try XCTUnwrap(class_getInstanceMethod(NSFileCoordinator.self, selector))
+            let original = method_getImplementation(method)
+            let coordinate = unsafeBitCast(original, to: Coordinate.self)
+            let record: @convention(block) (AnyObject, NSURL, UInt, UnsafeRawPointer?, UnsafeRawPointer) -> Void = {
+                [weak self] coordinator, url, options, error, accessor in
+                self?.add(url as URL)
+                coordinate(coordinator, selector, url, options, error, accessor)
+            }
+            method_setImplementation(method, imp_implementationWithBlock(record))
+            originals.append((method, original))
+        }
+    }
+
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func stop() {
+        originals.forEach { method_setImplementation($0.method, $0.implementation) }
+        originals = []
+    }
+
+    private func add(_ url: URL) {
+        lock.lock()
+        recorded.append(url)
+        lock.unlock()
     }
 }
 
@@ -419,6 +489,103 @@ final class FilesAdapterTests: XCTestCase {
         XCTAssertEqual(result.failure?.status, .cancelled)
         XCTAssertEqual(adapter.sourceReads, 0)
         XCTAssertFalse(scratch.exists(scratch.staging))
+    }
+
+    // MARK: - The coordinated access
+
+    /// The log lines of this process since `start` that hold `text`.
+    private func logLines(holding text: String, since start: Date) throws -> [String] {
+        let store = try OSLogStore(scope: .currentProcessIdentifier)
+        return try store.getEntries(at: store.position(date: start),
+                                    matching: NSPredicate(format: "composedMessage CONTAINS %@", text))
+            .map(\.composedMessage)
+    }
+
+    /// The links of coordinated accesses that are still in the temporary directory.
+    private var claimLinks: [String] {
+        scratch.contents(of: FileManager.default.temporaryDirectory).filter { $0.hasPrefix("claim-") }
+    }
+
+    func testTheCoordinatorGetsNoPathOfAnImportOrAnExport() async throws {
+        let recorder = try CoordinationRecorder()
+        defer { recorder.stop() }
+        presenter.importURL = try scratch.write("body", to: scratch.provider.appendingPathComponent("secret-name.txt"))
+        presenter.exportDirectory = scratch.picked
+        let imported = await importFile()
+        let exported = await export(try XCTUnwrap(imported.value?["relative_path"]?.stringValue))
+        XCTAssertNotNil(exported.value)
+
+        let paths = recorder.urls.map(\.path)
+        XCTAssertEqual(paths.filter { $0.contains("/claim-") }.count, 2, "an access was not coordinated: \(paths)")
+        XCTAssertEqual(paths.filter { $0.contains(scratch.root.lastPathComponent) }, [])
+    }
+
+    /// The same in the log itself. The log of the simulator is the one of the
+    /// Mac, which only an administrator can read; the CI user is not one.
+    func testTheLogHoldsNoPathOfAnImportOrAnExport() async throws {
+        try XCTSkipUnless(access("/private/var/db/diagnostics", R_OK) == 0, "this user cannot read the log of the Mac")
+        let start = Date()
+        presenter.importURL = try scratch.write("body", to: scratch.provider.appendingPathComponent("secret-name.txt"))
+        presenter.exportDirectory = scratch.picked
+        let imported = await importFile()
+        let relativePath = try XCTUnwrap(imported.value?["relative_path"]?.stringValue)
+        let exported = await export(relativePath)
+        XCTAssertNotNil(exported.value)
+
+        // The control: iOS logs the path of a plain coordinated read. It comes
+        // last, so a line of the import or the export is in the log before it.
+        let control = FileManager.default.temporaryDirectory.appendingPathComponent("log-control-\(UUID().uuidString)")
+        try Data().write(to: control)
+        defer { try? FileManager.default.removeItem(at: control) }
+        NSFileCoordinator().coordinate(readingItemAt: control, options: [.withoutChanges], error: nil) { _ in }
+        var found: [String] = []
+        for _ in 0 ..< 20 where found.isEmpty {
+            found = try logLines(holding: control.lastPathComponent, since: start)
+            if found.isEmpty { try await Task.sleep(nanoseconds: 250_000_000) }
+        }
+        XCTAssertFalse(found.isEmpty, "the check cannot see the lines of the file coordination")
+
+        // Every path of the scratch tree holds the name of its root.
+        XCTAssertEqual(try logLines(holding: scratch.root.lastPathComponent, since: start), [])
+    }
+
+    func testTheClaimsReachThePickedFileAndThePickedFolder() async throws {
+        let file = try scratch.write("body", to: scratch.provider.appendingPathComponent("a.txt"))
+        presenter.importURL = file
+        presenter.exportDirectory = scratch.picked
+        let watchers = [ClaimWatcher(file), ClaimWatcher(scratch.picked)]
+        watchers.forEach(NSFileCoordinator.addFilePresenter)
+        defer { watchers.forEach(NSFileCoordinator.removeFilePresenter) }
+
+        let imported = await importFile()
+        XCTAssertEqual(watchers.map(\.readers), [1, 0])
+        let relativePath = try XCTUnwrap(imported.value?["relative_path"]?.stringValue)
+        let exported = await export(relativePath)
+
+        XCTAssertNotNil(exported.value)
+        XCTAssertEqual(watchers.map(\.readers), [1, 1])
+    }
+
+    func testNoLinkOfAnAccessIsLeftBehind() async throws {
+        let before = claimLinks
+        presenter.importURL = try scratch.write("body", to: scratch.provider.appendingPathComponent("a.txt"))
+        let imported = await importFile()
+        XCTAssertNotNil(imported.value)
+        presenter.importURL = scratch.provider.appendingPathComponent("missing.txt")
+        let refused = await importFile()
+
+        XCTAssertNotNil(refused.failure)
+        XCTAssertEqual(claimLinks, before)
+    }
+
+    /// A picked link stays a link, although the coordinator resolves it.
+    func testAnImportRefusesALinkToAFileInsideTheScope() async throws {
+        let target = try scratch.write("body", to: scratch.provider.appendingPathComponent("a.txt"))
+        let link = scratch.provider.appendingPathComponent("link.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        presenter.importURL = link
+
+        assertRefused(await importFile(), .denied, "invalid_selection")
     }
 
     // MARK: - The transfer

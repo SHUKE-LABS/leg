@@ -255,8 +255,8 @@ final class FilesAdapter: BridgeCapabilityAdapter {
         let copyID = BridgeValidation.newGeneratedID()
         let limit = transferLimit
         let staged: BridgeStagedFile = try await BridgeIO.run(deadline: context.deadline) { [self] flag in
-            try BridgeFileSystem.coordinatedRead(url) { readURL in
-                let source = try BridgeFileSystem.openContained(readURL, root: root)
+            try BridgeFileSystem.coordinatedRead(url) {
+                let source = try BridgeFileSystem.openContained(url, root: root)
                 defer { close(source.descriptor) }
                 guard source.size <= limit else {
                     throw BridgeFailure.error("size_limit", "the picked file is larger than the \(limit) byte limit")
@@ -517,14 +517,16 @@ enum BridgeCommit {
     ///
     /// The copy goes to a temporary sibling the commit creates exclusively,
     /// and the sibling is renamed with `renameatx_np(RENAME_EXCL)` under a
-    /// coordinated write of the folder. A provider that cannot rename
-    /// exclusively fails the commit with `io_failure`; a destination that
-    /// exists fails it with `duplicate_destination`. The sibling is removed
-    /// whenever the commit does not finish.
+    /// coordinated read of the folder: the commit only adds a name, so the
+    /// claim has to keep the folder in its place, and the rename is what
+    /// never replaces a file. A provider that cannot rename exclusively fails
+    /// the commit with `io_failure`; a destination that exists fails it with
+    /// `duplicate_destination`. The sibling is removed whenever the commit
+    /// does not finish.
     static func commitToDirectory(_ staged: BridgeStagedFile, directory: URL, name: String, operationID: String,
                                   flag: BridgeCancelFlag?, beforeCommit: ((URL) -> Void)?) throws {
-        try BridgeFileSystem.coordinatedWrite(directory) { folder in
-            let parent = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        try BridgeFileSystem.coordinatedRead(directory) {
+            let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             guard parent >= 0 else { throw BridgeFailure.posix(errno, "the picked folder could not be opened") }
             defer { close(parent) }
             try BridgeFileSystem.requireAbsent(parent, name)
@@ -551,7 +553,7 @@ enum BridgeCommit {
                 }
             }
             try flag?.check()
-            beforeCommit?(folder.appendingPathComponent(name))
+            beforeCommit?(directory.appendingPathComponent(name))
             try BridgeFileSystem.renameExclusive(parent, sibling, parent, name)
             renamed = true
             fsync(parent)
@@ -744,35 +746,33 @@ enum BridgeFileSystem {
         }
     }
 
-    /// Runs `body` under a coordinated read of `url`.
-    static func coordinatedRead<T>(_ url: URL, _ body: (URL) throws -> T) throws -> T {
+    /// Runs `body` under a coordinated read of the file or folder at `url`.
+    ///
+    /// iOS writes the URL a process coordinates on to the device log, so the
+    /// claim is made on a temporary link whose name says nothing about the
+    /// item. `resolvesSymbolicLink` moves the claim to the item itself; a
+    /// coordinated write has no such option and would claim only the link.
+    ///
+    /// `body` opens the picked path and not the one the coordinator resolved,
+    /// so a picked link is still seen as a link.
+    static func coordinatedRead<T>(_ url: URL, _ body: () throws -> T) throws -> T {
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent("claim-\(UUID().uuidString)")
+        guard symlink(url.path, link.path) == 0 else {
+            throw posix(errno, "the access to the picked item could not be prepared")
+        }
+        defer { unlink(link.path) }
         var outcome: Result<T, Error>?
         var coordinationError: NSError?
         withoutActuallyEscaping(body) { body in
-            NSFileCoordinator().coordinate(readingItemAt: url, options: [.withoutChanges],
-                                           error: &coordinationError) { readURL in
-                outcome = Result { try body(readURL) }
+            NSFileCoordinator().coordinate(readingItemAt: link, options: [.withoutChanges, .resolvesSymbolicLink],
+                                           error: &coordinationError) { _ in
+                outcome = Result { try body() }
             }
         }
-        return try coordinationOutcome(outcome, coordinationError)
-    }
-
-    /// Runs `body` under a coordinated write of `url`.
-    static func coordinatedWrite<T>(_ url: URL, _ body: (URL) throws -> T) throws -> T {
-        var outcome: Result<T, Error>?
-        var coordinationError: NSError?
-        withoutActuallyEscaping(body) { body in
-            NSFileCoordinator().coordinate(writingItemAt: url, options: [],
-                                           error: &coordinationError) { writeURL in
-                outcome = Result { try body(writeURL) }
-            }
+        guard let outcome else {
+            throw BridgeFailure.error("io_failure", "the Files provider refused the access")
         }
-        return try coordinationOutcome(outcome, coordinationError)
-    }
-
-    private static func coordinationOutcome<T>(_ outcome: Result<T, Error>?, _ error: NSError?) throws -> T {
-        if let outcome { return try outcome.get() }
-        throw BridgeFailure.error("io_failure", "the Files provider refused the access")
+        return try outcome.get()
     }
 
     static func hex(_ bytes: [UInt8]) -> String {
