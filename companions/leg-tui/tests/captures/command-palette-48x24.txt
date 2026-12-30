@@ -15,10 +15,10 @@
 │  Attach image file  [F2]                     │
 │  Paste image from clipboard  [F2]            │
 │× Remove draft image  [F2]                    │
+│  Provider settings  [F2]                     │
 │  Keyboard help  [F1]                         │
 │  Exit and save drafts  [Ctrl-C]              │
 │Enter invokes enabled · ↑/↓ select            │
 │Ctrl-U clear · Esc close                      │
-│                                              │
 │                                              │
 └──────────────────────────────────────────────┘

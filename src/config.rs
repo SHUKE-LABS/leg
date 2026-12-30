@@ -622,24 +622,9 @@ fn process_env_lookup(key: &str) -> Option<String> {
 fn provider_file_settings(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<ProviderSettings>> {
-    // A blank credential is still set, and is reported as such; everything
-    // else that is blank counts as unset.
-    let environment_decides = credential_env_vars().any(|name| {
-        let value = lookup(name);
-        if name == "LEG_FALLBACK_ROUTES" {
-            non_empty(value).is_some()
-        } else {
-            value.is_some()
-        }
-    }) || [
-        "LEG_PROVIDER",
-        "ANTHROPIC_BASE_URL",
-        "OPENAI_BASE_URL",
-        "OPENAI_RESPONSES_URL",
-    ]
-    .into_iter()
-    .any(|name| non_empty(lookup(name)).is_some());
-    if environment_decides {
+    // The rule lives in the per-user crate, so leg and its hosts read the file
+    // the same way.
+    if leg_user_config::environment_decides(lookup) {
         return Ok(None);
     }
     match provider_file_path(lookup) {
@@ -897,20 +882,6 @@ static ANTHROPIC_CREDENTIAL_CANDIDATES: [(&str, CredentialBuilder); 3] = [
     ("ANTHROPIC_AUTH_TOKEN", Credential::OAuth),
     ("CLAUDE_CODE_OAUTH_TOKEN", Credential::OAuth),
 ];
-
-static CREDENTIAL_ENV_VARS: [&str; 5] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "OPENAI_API_KEY",
-    // `LEG_FALLBACK_ROUTES` carries route credentials, so a tool child must
-    // never inherit it.
-    "LEG_FALLBACK_ROUTES",
-];
-
-pub(crate) fn credential_env_vars() -> impl Iterator<Item = &'static str> {
-    CREDENTIAL_ENV_VARS.iter().copied()
-}
 
 fn parse_provider(value: Option<String>) -> Result<Provider> {
     match value.as_deref() {

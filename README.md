@@ -5,8 +5,14 @@
 ## Quickstart
 
 ```
-export ANTHROPIC_API_KEY=sk-...
+leg-tui
+```
 
+The first start asks for the provider key on screen and keeps it in the
+[provider file](#provider-file), so nothing is exported. The same file serves
+the command line:
+
+```
 leg ask "hello"
 
 LEG_EVENT_LOG=trail.jsonl leg session
@@ -14,9 +20,6 @@ LEG_EVENT_LOG=trail.jsonl leg session
 
 leg session --resume trail.jsonl
 ```
-
-A key can also be kept in a [provider file](#provider-file) instead of the
-environment.
 
 See [Usage](#usage) and [Sessions](#sessions) below for the full flag set
 (model selection, alternate credential env vars, `--session <id>` when a
@@ -538,6 +541,12 @@ The provider, the key and the base URL always come from the same place:
 On Unix leg refuses a file that other users can access; `chmod 600` fixes it. A
 file that is not valid, or has a field not shown above, is an error too. These
 errors name the file and the fix, never the key.
+
+`leg-tui` writes the file from its **Provider settings** screen (F2), which
+asks for the provider, the base URL, the model and the API key. The screen
+shows the key as dots and never puts it on the screen, in a trail or in an
+export. It appears at the first start when neither the environment nor the
+file holds a credential.
 
 ### Context-window budgeting
 

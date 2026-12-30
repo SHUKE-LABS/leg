@@ -1,9 +1,11 @@
 //! Per-user configuration files shared by leg and its companion hosts.
 //!
 //! The crate owns the per-user folder rule and `provider.json`, which holds
-//! the provider settings a person saved instead of exporting them. Error
-//! texts name the file and the fix, and never quote a value from the file: any
-//! of them could be the API key.
+//! the provider settings a person saved instead of exporting them. It also
+//! owns the rule that says when the environment decides alone, so that leg
+//! and its hosts read the file the same way. Error texts name the file and
+//! the fix, and never quote a value from the file: any of them could be the
+//! API key.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -15,6 +17,51 @@ use serde_json::{Map, Value};
 
 /// The values `provider` accepts, which are those of `LEG_PROVIDER`.
 pub const PROVIDERS: [&str; 3] = ["anthropic", "openai-chat-completions", "openai-responses"];
+
+/// The variables that hold a credential, which are those leg reads and that a
+/// tool child must never inherit.
+pub const CREDENTIAL_ENV_VARS: [&str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    // `LEG_FALLBACK_ROUTES` carries route credentials, so a tool child must
+    // never inherit it.
+    "LEG_FALLBACK_ROUTES",
+];
+
+/// The variables that hold a credential, in the order leg reads them.
+pub fn credential_env_vars() -> impl Iterator<Item = &'static str> {
+    CREDENTIAL_ENV_VARS.iter().copied()
+}
+
+/// Whether the environment alone decides the provider settings, so that
+/// `provider.json` is not read at all.
+///
+/// The environment decides when it holds a credential, a provider or a URL. A
+/// blank credential variable is still set, and leg reports it as such; a blank
+/// `LEG_FALLBACK_ROUTES` carries no credential and counts as unset.
+pub fn environment_decides(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    let credential_is_set = credential_env_vars().any(|name| {
+        let value = lookup(name);
+        if name == "LEG_FALLBACK_ROUTES" {
+            non_empty(value).is_some()
+        } else {
+            value.is_some()
+        }
+    });
+    if credential_is_set {
+        return true;
+    }
+    [
+        "LEG_PROVIDER",
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL",
+        "OPENAI_RESPONSES_URL",
+    ]
+    .into_iter()
+    .any(|name| non_empty(lookup(name)).is_some())
+}
 
 const FIELDS: [&str; 5] = [
     "provider",
@@ -76,6 +123,12 @@ pub fn user_config_dir(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBu
 /// The path of the per-user `provider.json`.
 pub fn provider_file_path(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     user_config_dir(lookup).map(|folder| folder.join("provider.json"))
+}
+
+/// Treats a present-but-blank value as absent, so a defaulted variable that is
+/// exported empty still falls back to its default.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 /// Reads the provider settings at `path`; `None` means that there is no file.
@@ -287,6 +340,67 @@ mod tests {
             base_url: Some("https://proxy.example/v1".into()),
             model: Some("some-model".into()),
             context_window_tokens: Some(200_000),
+        }
+    }
+
+    /// A lookup over a map, so the rule is tested without the process
+    /// environment.
+    fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn an_empty_environment_leaves_the_file_in_charge() {
+        assert!(!environment_decides(lookup_from(&[])));
+    }
+
+    #[test]
+    fn a_credential_in_the_environment_decides_alone() {
+        for name in CREDENTIAL_ENV_VARS {
+            assert!(
+                environment_decides(lookup_from(&[(name, "sk-present")])),
+                "{name} should decide the provider settings"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_credential_is_set_but_a_blank_fallback_route_is_not() {
+        assert!(environment_decides(lookup_from(&[(
+            "ANTHROPIC_API_KEY",
+            ""
+        )])));
+        assert!(environment_decides(lookup_from(&[("OPENAI_API_KEY", " ")])));
+        assert!(!environment_decides(lookup_from(&[(
+            "LEG_FALLBACK_ROUTES",
+            ""
+        )])));
+        assert!(environment_decides(lookup_from(&[(
+            "LEG_FALLBACK_ROUTES",
+            "[]"
+        )])));
+    }
+
+    #[test]
+    fn a_provider_or_a_url_in_the_environment_decides_alone() {
+        for name in [
+            "LEG_PROVIDER",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "OPENAI_RESPONSES_URL",
+        ] {
+            assert!(
+                environment_decides(lookup_from(&[(name, "https://proxy.example")])),
+                "{name} should decide the provider settings"
+            );
+            assert!(
+                !environment_decides(lookup_from(&[(name, "  ")])),
+                "a blank {name} should leave the file in charge"
+            );
         }
     }
 
