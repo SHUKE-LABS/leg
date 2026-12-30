@@ -15,10 +15,49 @@ pub mod retry;
 pub mod routes;
 mod sse;
 
-use crate::error::Result;
+use crate::error::{LegError, Result};
 use crate::model::{AssistantReply, Message, Prompt};
 
 pub use retry::{RetryPolicy, RetryingHttpClient};
+
+/// Maps an error reply whose body is an HTML page, such as one from a proxy, to
+/// an error with the status code and the page title. `None` for any other body.
+pub(crate) fn html_error(status: u16, body: &str) -> Option<LegError> {
+    let page = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    // ASCII lowercasing keeps byte offsets, so they are valid in `page` too.
+    let lower = page.to_ascii_lowercase();
+    if !lower.starts_with('<') || !(lower.contains("<!doctype html") || lower.contains("<html")) {
+        return None;
+    }
+    let title =
+        html_title(page, &lower).unwrap_or_else(|| "HTML error page without a title".to_string());
+    Some(match status {
+        // These two variants print no status code of their own.
+        401 => LegError::Auth(format!("HTTP {status}: {title}")),
+        429 => LegError::RateLimited(format!("HTTP {status}: {title}")),
+        500..=599 => LegError::Server {
+            status,
+            error_type: None,
+            message: title,
+        },
+        _ => LegError::Api {
+            status,
+            error_type: None,
+            message: title,
+        },
+    })
+}
+
+fn html_title(page: &str, lower: &str) -> Option<String> {
+    let tag = lower.find("<title")?;
+    let start = tag + lower[tag..].find('>')? + 1;
+    let end = start + lower[start..].find("</title")?;
+    let title = page[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!title.is_empty()).then_some(title)
+}
 
 /// One provider event emitted while a response is streaming.
 ///
@@ -640,5 +679,67 @@ impl<T: Transport + ?Sized> Transport for &T {
         on_event: &mut dyn FnMut(StreamEvent) -> Result<()>,
     ) -> TransportCall<AssistantReply> {
         (**self).send_conversation_streaming_with_system_prompt(messages, system_prompt, on_event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_html_error_page_becomes_its_status_and_title() {
+        let page = "<!DOCTYPE HTML>\n<html lang=\"en\">\n<head>\n<title>\n  Not \n Implemented </title>\n</head><body><h1>x</h1></body></html>";
+        for body in [
+            page.to_string(),
+            format!("\r\n  {page}"),
+            format!("\u{feff}{page}"),
+            format!("\u{feff}\n{page}"),
+        ] {
+            let error = html_error(501, &body).expect("the body is HTML");
+            assert_eq!(
+                error.to_string(),
+                "provider server error (501): Not Implemented"
+            );
+        }
+    }
+
+    #[test]
+    fn an_html_error_names_the_status_for_every_kind() {
+        let page = "<html><head><TITLE class=\"t\">Denied</TITLE></head></html>";
+        for (status, expected) in [
+            (401, "authentication error: HTTP 401: Denied"),
+            (403, "provider error (403): Denied"),
+            (429, "rate limited: HTTP 429: Denied"),
+            (502, "provider server error (502): Denied"),
+        ] {
+            assert_eq!(html_error(status, page).unwrap().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn an_html_error_without_a_title_shows_no_markup() {
+        for page in [
+            "<html><body>é down</body></html>",
+            "<html><title> </title></html>",
+            "<html><title>cut off",
+        ] {
+            assert_eq!(
+                html_error(503, page).unwrap().to_string(),
+                "provider server error (503): HTML error page without a title"
+            );
+        }
+    }
+
+    #[test]
+    fn other_error_bodies_are_not_html() {
+        for body in [
+            "",
+            "upstream timeout",
+            "expected JSON, got <html>",
+            r#"{"error":{"message":"<html>"}}"#,
+            "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>",
+        ] {
+            assert!(html_error(500, body).is_none(), "{body}");
+        }
     }
 }

@@ -749,6 +749,9 @@ fn parse_response(status: u16, body: &str, max_tokens: u32) -> Result<AssistantR
         return parse_success(body, max_tokens);
     }
 
+    if let Some(error) = super::html_error(status, body) {
+        return Err(error);
+    }
     let (error_type, message) = extract_error_details(body);
     if error_type.as_deref() == Some("rate_limit_error") || status == 429 {
         return Err(LegError::RateLimited(error_message_with_type(
@@ -2532,6 +2535,21 @@ mod tests {
             }
             other => panic!("expected delivered error outcome, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_html_error_body_is_reduced_to_status_and_title() {
+        let client = ClaudeClient::with_http(
+            config_with("https://api.anthropic.com", "claude-sonnet-4-6"),
+            FakeHttp::new(
+                501,
+                "\n<!DOCTYPE html><html><head><title>Error response</title></head></html>",
+            ),
+        );
+        assert_eq!(
+            client.send(&Prompt::new("hi")).unwrap_err().to_string(),
+            "provider server error (501): Error response"
+        );
     }
 
     #[test]

@@ -77,6 +77,9 @@ pub(crate) fn image_data_url(source: &ImageSource) -> String {
 }
 
 pub(crate) fn api_error(status: u16, body: &str) -> LegError {
+    if let Some(error) = super::super::html_error(status, body) {
+        return error;
+    }
     let (error_type, message) = error_details(body);
     if status == 429 || is_rate_limit(error_type.as_deref()) {
         return LegError::RateLimited(error_message(error_type.as_deref(), message));
@@ -221,5 +224,22 @@ mod tests {
             r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
         );
         assert!(matches!(rate_error, LegError::RateLimited(_)));
+    }
+
+    #[test]
+    fn an_error_body_is_raw_text_unless_it_is_html() {
+        for (body, expected) in [
+            (
+                "\n<!DOCTYPE html><html><head><title>Error response</title></head></html>",
+                "provider server error (501): Error response",
+            ),
+            (" plain text ", "provider server error (501): plain text"),
+            (
+                r#"{"error":{"type":"api_error","message":"down"}}"#,
+                "provider server error (501, api_error): down",
+            ),
+        ] {
+            assert_eq!(api_error(501, body).to_string(), expected);
+        }
     }
 }

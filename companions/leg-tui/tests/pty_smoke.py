@@ -750,21 +750,12 @@ def start_prompt(
     assert "Path:" not in capture.text(), capture.text()
     if exercise_keyboard:
         drain_for(master_fd, capture, 0.1, child)
-        first_run_help = capture.text()
-        for hint in (
-            "Enter sends",
-            "Alt-Enter/Ctrl-J insert a newline",
-            "F1 help",
-            "F2/Ctrl-P actions",
-            "F3 sessions",
-            "Ctrl-F search",
-            "F4 inspect",
-            "F5 copy",
-            "F6 export",
-            "PageUp/PageDown move by transcript rows",
-        ):
-            assert hint in first_run_help, (
-                f"first-run help omitted {hint!r}: {first_run_help[-1800:]!r}"
+        first_screen = capture.text()
+        assert screen_contains(first_screen, f"Workspace: {workspace}"), first_screen
+        assert "Press Esc to choose another workspace." in first_screen, first_screen
+        for hint in ("Ctrl-", "Alt-Enter", "F1 ", "F2", "PageUp"):
+            assert hint not in first_screen, (
+                f"the first screen lists the key {hint!r}: {first_screen!r}"
             )
     before_ack = request_status(status_url)
     assert before_ack["requests"] == expected_requests, before_ack
@@ -4175,6 +4166,54 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 os.close(slave_fd)
             stop_fixture(fixture)
 
+def run_start_error_smoke(args: argparse.Namespace) -> None:
+    """Without a credential the whole start error is on screen, not only its start."""
+    expected = (
+        "Could not start the turn: error: configuration error: no Anthropic credential set: "
+        "set one of ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN"
+    )
+    for columns in (80, 48):
+        with tempfile.TemporaryDirectory(prefix="leg-tui-start-error-pty-") as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            env = os.environ.copy()
+            for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+                env.pop(name, None)
+            env.update(
+                {
+                    "HOME": str(root),
+                    "LEG_PROVIDER": "anthropic",
+                    "LEG_UI_STATE_DIR": str(root / "state"),
+                    "LEG_SESSION_DIR": str(root / "sessions"),
+                }
+            )
+            command = [
+                str(Path(args.tui_bin).resolve()),
+                "--leg-bin",
+                str(Path(args.leg_bin).resolve()),
+                "--supervisor-bin",
+                str(Path(args.supervisor_bin).resolve()),
+            ]
+            master_fd, slave_fd, child, _ = spawn_in_pty(
+                command, env, rows=24, columns=columns, cwd=workspace
+            )
+            output = TerminalCapture(rows=24, columns=columns)
+            try:
+                read_until(master_fd, child, output, "Press Enter to acknowledge")
+                os.write(master_fd, b"\r")
+                read_until(master_fd, child, output, "Type a message and press Enter to send it.")
+                os.write(master_fd, b"hello\r")
+                read_until(master_fd, child, output, "Turn not started; the reason is above.")
+                screen = output.text()
+                assert screen_contains(screen, expected), screen
+                assert "hello" in screen, screen
+            finally:
+                kill_owned_process_group(child)
+                os.close(master_fd)
+                os.close(slave_fd)
+
+
 def run_signal_smoke(args: argparse.Namespace) -> None:
     repository = Path(__file__).resolve().parents[2]
     fixture_path = repository / "trials" / "fake_provider.py"
@@ -4443,6 +4482,7 @@ def main() -> None:
     run_windowed_history_smoke(args)
     run_tool_summary_smoke(args)
     run_resize_and_non_tty_smoke(args)
+    run_start_error_smoke(args)
     run_signal_smoke(args)
     run_color_policy_smoke(args)
     print("leg-tui native Linux/macOS PTY smoke passed")
