@@ -1864,8 +1864,8 @@ async def run_startup_failure(
         state_dir = root / "state"
         workspace.mkdir()
         state_dir.mkdir()
-        # While this file exists, leg runs without the setting it requires.
-        broken = root / "setting-missing"
+        # While this file exists, leg runs with a context window it cannot parse.
+        broken = root / "window-invalid"
         # While this file exists, a turn waits before leg starts.
         held = root / "start-held"
         # The host requires a native leg binary, so the supervisor is wrapped.
@@ -1873,7 +1873,8 @@ async def run_startup_failure(
         supervisor_wrapper.write_text(
             "#!/bin/sh\n"
             f"while [ -e {shlex.quote(str(held))} ]; do sleep 0.05; done\n"
-            f"if [ -e {shlex.quote(str(broken))} ]; then unset LEG_CONTEXT_WINDOW_TOKENS; fi\n"
+            f"if [ -e {shlex.quote(str(broken))} ]; then "
+            "export LEG_CONTEXT_WINDOW_TOKENS=invalid; fi\n"
             f'exec {shlex.quote(str(supervisor_bin))} "$@"\n',
             encoding="utf-8",
         )

@@ -174,8 +174,8 @@ pub fn run() -> Result<()> {
             let stdout = std::io::stdout();
             match resume {
                 None => {
-                    let config = LegConfig::from_env()?;
-                    config.require_context_budget()?;
+                    let mut config = LegConfig::from_env()?;
+                    config.resolve_context_budget()?;
                     let base_system_prompt = config.system_prompt.clone();
                     let meta = exchange_meta(&config);
                     let fallback = !config.fallback_routes.is_empty();
@@ -193,8 +193,8 @@ pub fn run() -> Result<()> {
                     )
                 }
                 Some(args) => {
-                    let config = LegConfig::from_env()?;
-                    config.require_context_budget()?;
+                    let mut config = LegConfig::from_env()?;
+                    config.resolve_context_budget()?;
                     let base_system_prompt = config.system_prompt.clone();
                     let meta = exchange_meta(&config);
                     let fallback = !config.fallback_routes.is_empty();
@@ -998,8 +998,8 @@ fn execute_exchange_session(
 ) -> Result<()> {
     // The configuration is read before the session is opened: it decides
     // whether the resumed history keeps its per-model provenance.
-    let config = LegConfig::from_env()?;
-    config.require_context_budget()?;
+    let mut config = LegConfig::from_env()?;
+    config.resolve_context_budget()?;
     let fallback = !config.fallback_routes.is_empty();
     let store_dir = session_store_dir()?;
     let (mut resumed, session_path, create_new) = match session {

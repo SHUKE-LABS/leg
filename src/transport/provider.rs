@@ -371,6 +371,8 @@ mod tests {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: ThinkingConfig::disabled(),
             context_budget: None,
+            context_reserve_tokens: None,
+            context_keep_recent_tokens: None,
             context_policy: None,
             fallback_routes: vec![crate::config::FallbackRoute {
                 credential: Credential::ApiKey("fallback-key".to_string()),

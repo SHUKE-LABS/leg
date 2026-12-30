@@ -4443,7 +4443,9 @@ def main() -> None:
         args.first_chunk_delay_ms = (
             SLOW_FIRST_CHUNK_DELAY_MS if args.slow_first_chunk_only else 0
         )
-    os.environ["LEG_CONTEXT_WINDOW_TOKENS"] = "200000"
+    # The TUI's first turn runs without a context window: leg budgets the
+    # selected model's own window, so the smoke needs no explicit one.
+    os.environ.pop("LEG_CONTEXT_WINDOW_TOKENS", None)
     os.environ.pop("LEG_CONTEXT_RESERVE_TOKENS", None)
     os.environ.pop("LEG_CONTEXT_KEEP_RECENT_TOKENS", None)
     if args.slow_first_chunk_only:

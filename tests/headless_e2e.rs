@@ -1656,6 +1656,89 @@ fn ask_drives_read_edit_bash_and_records_the_tool_trail() {
 }
 
 #[test]
+fn a_session_starts_without_an_explicit_context_window() {
+    let (base_url, requests) = spawn_sequence_server(&ONE_TEXT_REPLY);
+    let cwd = fixture_dir("session-context-window");
+    let mut cmd = leg(&cwd, &base_url);
+    cmd.env_remove("LEG_CONTEXT_WINDOW_TOKENS")
+        .env_remove("LEG_MODEL")
+        .env("LEG_SESSION_DIR", cwd.join("sessions"))
+        .args(["exchange", "--new-session"]);
+    let request = serde_json::json!({
+        "schema": "baton.message/v1",
+        "message_id": "m-window-1",
+        "conversation_id": "c-window-1",
+        "from": "external",
+        "to": "leg",
+        "in_reply_to": null,
+        "kind": "request",
+        "body": "hello",
+        "ts_ms": 1_700_000_000_000_u64,
+        "exchange": null,
+    })
+    .to_string();
+    let output = run(cmd, Some(&request));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "leg exchange failed; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("LEG_CONTEXT_WINDOW_TOKENS"),
+        "a known model needs no window line; stderr: {stderr}"
+    );
+
+    let requests = requests.lock().unwrap();
+    assert!(!requests.is_empty(), "the request reached the provider");
+    let body: Value = serde_json::from_str(&requests[0]).expect("request body is JSON");
+    assert_eq!(body["model"], "claude-sonnet-5-6", "{body}");
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+#[test]
+fn an_unknown_model_warns_once_about_its_context_window() {
+    let (base_url, requests) = spawn_sequence_server(&ONE_TEXT_REPLY);
+    let cwd = fixture_dir("session-unknown-window");
+    let mut cmd = leg(&cwd, &base_url);
+    cmd.env_remove("LEG_CONTEXT_WINDOW_TOKENS")
+        .env("LEG_MODEL", "vendor-unknown-model")
+        .env("LEG_SESSION_DIR", cwd.join("sessions"))
+        .args(["exchange", "--new-session"]);
+    let request = serde_json::json!({
+        "schema": "baton.message/v1",
+        "message_id": "m-window-2",
+        "conversation_id": "c-window-2",
+        "from": "external",
+        "to": "leg",
+        "in_reply_to": null,
+        "kind": "request",
+        "body": "hello",
+        "ts_ms": 1_700_000_000_000_u64,
+        "exchange": null,
+    })
+    .to_string();
+    let output = run(cmd, Some(&request));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "leg exchange failed; stderr: {stderr}"
+    );
+    let window_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("LEG_CONTEXT_WINDOW_TOKENS"))
+        .collect();
+    assert_eq!(window_lines.len(), 1, "stderr: {stderr}");
+    assert!(
+        window_lines[0].contains("vendor-unknown-model"),
+        "the line names the model; stderr: {stderr}"
+    );
+
+    let requests = requests.lock().unwrap();
+    assert!(!requests.is_empty(), "the request reached the provider");
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+#[test]
 fn unknown_thinking_model_warns_once_and_omits_provider_parameter() {
     for model in ["vendor-unknown-model", "opus-foo"] {
         let (base_url, requests) = spawn_sequence_server(&ONE_TEXT_REPLY);

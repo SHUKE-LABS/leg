@@ -166,8 +166,9 @@ host restart leaves an incomplete receipt for snapshot and event recovery; the
 host never silently resubmits it.
 
 A startup failure means that leg ended before it sent its first event, for
-example because `LEG_CONTEXT_WINDOW_TOKENS` is not set. The receipt then has
-the reason `startup_failed` and a `message` with leg's own explanation. The
+example because `LEG_CONTEXT_WINDOW_TOKENS` holds a value leg cannot parse.
+The receipt then has the reason `startup_failed` and a `message` with leg's
+own explanation. The
 message puts leg's `error:` line before any warnings, hides credential values,
 and is limited to 600 characters. A run that you stop is not a startup
 failure, nor is one that ends after its first event.

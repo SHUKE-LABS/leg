@@ -9,7 +9,7 @@ export ANTHROPIC_API_KEY=sk-...
 
 leg ask "hello"
 
-LEG_CONTEXT_WINDOW_TOKENS=200000 LEG_EVENT_LOG=trail.jsonl leg session
+LEG_EVENT_LOG=trail.jsonl leg session
 # type a message, then Ctrl-D or /exit to end the session and create trail.jsonl
 
 leg session --resume trail.jsonl
@@ -542,18 +542,19 @@ errors name the file and the fix, never the key.
 ### Context-window budgeting
 
 `LEG_CONTEXT_WINDOW_TOKENS` is the primary route's context window, in tokens.
-Set it explicitly for `leg session` and session-backed `leg exchange`; leg does
-not infer model limits. A missing or invalid window fails before a provider
-call. `LEG_CONTEXT_RESERVE_TOKENS` defaults to `LEG_MAX_TOKENS`. The usable
-input budget is `window - reserve`, and reserve must be positive and smaller
-than the window. `LEG_CONTEXT_KEEP_RECENT_TOKENS` defaults to
-`min(8192, (window - reserve) / 2)` and must be positive and smaller than the
-usable input budget.
+`leg session` and session-backed `leg exchange` use the selected model's own
+window when the variable is unset, and 128000 for a model leg does not know,
+with one line on stderr naming the model and the variable. An invalid window
+fails before a provider call. `LEG_CONTEXT_RESERVE_TOKENS` defaults to
+`LEG_MAX_TOKENS`. The usable input budget is `window - reserve`, and reserve
+must be positive and smaller than the window. `LEG_CONTEXT_KEEP_RECENT_TOKENS`
+defaults to `min(8192, (window - reserve) / 2)` and must be positive and
+smaller than the usable input budget.
 
 Every [fallback route](#fallback-routes) carries its own window, and context
 budgeting follows the route that serves the next request: the primary route is
-budgeted against `LEG_CONTEXT_WINDOW_TOKENS`, and a fallback route against its
-own `context_window_tokens`. A route whose own window cannot carry the shared
+budgeted against its own window, and a fallback route against its own
+`context_window_tokens`. A route whose own window cannot carry the shared
 reserve or keep-recent policy stays loadable and is skipped before any request
 is sent to it. When the route that serves the request has a smaller window than
 the history needs, leg compacts the history to that route's budget before the
@@ -817,10 +818,10 @@ minutes otherwise. Every request uses the first route whose cooldown has
 passed, so a session returns to its primary route by itself.
 
 Each route budgets the request against its own context window: the primary
-route's is `LEG_CONTEXT_WINDOW_TOKENS`, and every fallback route's is its own
-`context_window_tokens`. A route whose own window cannot carry the request is
-skipped before any request is sent to it, and the next route is tried from the
-last committed history. When the route that serves the request has a smaller
+route's is the model's own window, unless `LEG_CONTEXT_WINDOW_TOKENS` names
+one, and every fallback route's is its own `context_window_tokens`. A route
+whose own window cannot carry the request is skipped before any request is
+sent to it, and the next route is tried from the last committed history. When the route that serves the request has a smaller
 window than the history needs, leg compacts the history to that route's budget
 before the request is sent; the compaction stays committed when a later request
 returns to a route with a larger window. When a request goes to a model other
@@ -917,7 +918,7 @@ keeps its default console-control behavior.
 ### Sessions
 
 ```
-LEG_CONTEXT_WINDOW_TOKENS=200000 LEG_EVENT_LOG=trail.jsonl ANTHROPIC_API_KEY=sk-... leg session
+LEG_EVENT_LOG=trail.jsonl ANTHROPIC_API_KEY=sk-... leg session
 ```
 
 Runs an interactive multi-turn REPL: each line typed is sent with the retained

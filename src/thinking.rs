@@ -284,6 +284,9 @@ struct ModelCapability {
     encoding: ThinkingEncoding,
     supported: &'static [ThinkingLevel],
     image_input: ImageInputCapability,
+    /// The model's own context window, in tokens, as its provider's model page
+    /// gives it. `None` where the page gives none.
+    context_window_tokens: Option<u64>,
 }
 
 const CLAUDE_EFFORT_LEVELS: &[ThinkingLevel] = &[
@@ -323,6 +326,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: CLAUDE_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 1M tokens: https://platform.claude.com/docs/en/models/opus-5-6/overview
+        context_window_tokens: Some(1_000_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -330,6 +335,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: CLAUDE_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 1M tokens: https://platform.claude.com/docs/en/models/sonnet-5-6/overview
+        context_window_tokens: Some(1_000_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -337,6 +344,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: CLAUDE_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 1M tokens: https://platform.claude.com/docs/en/models/haiku-5-5/overview
+        context_window_tokens: Some(1_000_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -344,6 +353,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: CLAUDE_4_6_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 1M tokens: https://platform.claude.com/docs/en/models/opus-4-6/overview
+        context_window_tokens: Some(1_000_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -351,6 +362,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: CLAUDE_4_6_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 1M tokens: https://platform.claude.com/docs/en/models/sonnet-4-6/overview
+        context_window_tokens: Some(1_000_000),
     },
     // Older Claude models use the extended-thinking budget shape.
     ModelCapability {
@@ -359,6 +372,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Budget,
         supported: BUDGET_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // the model page is gone and the models overview leaves it out: https://platform.claude.com/docs/en/models/sonnet-3-7/overview
+        context_window_tokens: None,
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -366,6 +381,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Budget,
         supported: BUDGET_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://platform.claude.com/docs/en/models/opus-4-5/overview
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -373,6 +390,28 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Budget,
         supported: BUDGET_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://platform.claude.com/docs/en/models/overview (the Sonnet 4.5 row)
+        context_window_tokens: Some(200_000),
+    },
+    // Opus 4.7 and Opus 4.8 keep the Opus 4 thinking shape and carry
+    // their own context window, so they need rows ahead of `claude-opus-4`.
+    ModelCapability {
+        provider: Provider::Anthropic,
+        prefix: "claude-opus-4-7",
+        encoding: ThinkingEncoding::Budget,
+        supported: BUDGET_LEVELS,
+        image_input: ImageInputCapability::Supported,
+        // 1M tokens: https://platform.claude.com/docs/en/models/opus-4-7/overview
+        context_window_tokens: Some(1_000_000),
+    },
+    ModelCapability {
+        provider: Provider::Anthropic,
+        prefix: "claude-opus-4-8",
+        encoding: ThinkingEncoding::Budget,
+        supported: BUDGET_LEVELS,
+        image_input: ImageInputCapability::Supported,
+        // 1M tokens: https://platform.claude.com/docs/en/models/opus-4-8/overview
+        context_window_tokens: Some(1_000_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -380,6 +419,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Budget,
         supported: BUDGET_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://platform.claude.com/docs/en/models/overview (the Opus 4 and Opus 4.1 rows)
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -387,6 +428,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Budget,
         supported: BUDGET_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://platform.claude.com/docs/en/models/overview (the Sonnet 4 row)
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::Anthropic,
@@ -394,6 +437,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Budget,
         supported: BUDGET_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://platform.claude.com/docs/en/models/overview (the Haiku 4.5 row)
+        context_window_tokens: Some(200_000),
     },
     // OpenAI reasoning models expose the effort string directly.
     // These reasoning variants are known text-only models. Keep their
@@ -404,6 +449,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Unsupported,
+        // 128K tokens: https://developers.openai.com/api/docs/models/o1-mini
+        context_window_tokens: Some(128_000),
     },
     ModelCapability {
         provider: Provider::OpenAiResponses,
@@ -411,6 +458,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Unsupported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o3-mini
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiChatCompletions,
@@ -418,6 +467,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Unsupported,
+        // 128K tokens: https://developers.openai.com/api/docs/models/o1-mini
+        context_window_tokens: Some(128_000),
     },
     ModelCapability {
         provider: Provider::OpenAiChatCompletions,
@@ -425,6 +476,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Unsupported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o3-mini
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiResponses,
@@ -432,6 +485,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o1
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiResponses,
@@ -439,6 +494,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o3
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiResponses,
@@ -446,6 +503,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o4-mini
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiResponses,
@@ -453,6 +512,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 400K tokens: https://developers.openai.com/api/docs/models/gpt-5
+        context_window_tokens: Some(400_000),
     },
     ModelCapability {
         provider: Provider::OpenAiChatCompletions,
@@ -460,6 +521,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o1
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiChatCompletions,
@@ -467,6 +530,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o3
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiChatCompletions,
@@ -474,6 +539,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 200K tokens: https://developers.openai.com/api/docs/models/o4-mini
+        context_window_tokens: Some(200_000),
     },
     ModelCapability {
         provider: Provider::OpenAiChatCompletions,
@@ -481,6 +548,8 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         encoding: ThinkingEncoding::Effort,
         supported: OPENAI_EFFORT_LEVELS,
         image_input: ImageInputCapability::Supported,
+        // 400K tokens: https://developers.openai.com/api/docs/models/gpt-5
+        context_window_tokens: Some(400_000),
     },
 ];
 
@@ -513,6 +582,13 @@ pub(crate) fn image_input_capability(
     model: &str,
 ) -> Option<ImageInputCapability> {
     capability_for(provider, model).map(|capability| capability.image_input)
+}
+
+/// Returns the model's own context window, in tokens.
+///
+/// `None` means the model is unknown, or its provider page gives no window.
+pub(crate) fn model_context_window(provider: Provider, model: &str) -> Option<u64> {
+    capability_for(provider, model).and_then(|capability| capability.context_window_tokens)
 }
 
 /// Applies the image capability check to a provider conversation without
@@ -748,6 +824,30 @@ mod tests {
             config.request(32_000),
             Some(ThinkingRequest::Effort("medium".to_string()))
         );
+    }
+
+    #[test]
+    fn model_context_windows_come_from_the_provider_pages() {
+        for (provider, model, window) in [
+            (Provider::Anthropic, "claude-opus-5-6", Some(1_000_000)),
+            (Provider::Anthropic, "claude-sonnet-5-6", Some(1_000_000)),
+            (Provider::Anthropic, "claude-haiku-5-5", Some(1_000_000)),
+            (Provider::Anthropic, "claude-opus-4-6", Some(1_000_000)),
+            (Provider::Anthropic, "claude-sonnet-4-6", Some(1_000_000)),
+            (Provider::Anthropic, "claude-opus-4-7", Some(1_000_000)),
+            (Provider::Anthropic, "claude-opus-4-8", Some(1_000_000)),
+            (Provider::Anthropic, "claude-opus-4", Some(200_000)),
+            (Provider::Anthropic, "claude-opus-4-5", Some(200_000)),
+            (Provider::Anthropic, "claude-sonnet-4-5", Some(200_000)),
+            (Provider::Anthropic, "claude-3-7-sonnet", None),
+            (Provider::Anthropic, "vendor-unknown-model", None),
+            (Provider::OpenAiResponses, "gpt-5", Some(400_000)),
+            (Provider::OpenAiResponses, "o1-mini", Some(128_000)),
+            (Provider::OpenAiResponses, "o3", Some(200_000)),
+            (Provider::OpenAiChatCompletions, "o3-mini", Some(200_000)),
+        ] {
+            assert_eq!(model_context_window(provider, model), window, "{model}");
+        }
     }
 
     #[test]
