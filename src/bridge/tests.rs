@@ -324,6 +324,16 @@ fn a_result_the_host_makes_too_large_is_refused() {
 }
 
 #[test]
+fn a_digest_does_not_depend_on_the_pieces() {
+    let data: Vec<u8> = (0..300u32).map(|at| at as u8).collect();
+    for size in 1..=data.len() {
+        let mut digest = protocol::Sha256::new();
+        data.chunks(size).for_each(|piece| digest.update(piece));
+        assert_eq!(protocol::hex(&digest.finish()), protocol::sha256_hex(&data));
+    }
+}
+
+#[test]
 fn sha256_matches_the_published_vectors() {
     assert_eq!(
         protocol::sha256_hex(b""),
@@ -1857,17 +1867,50 @@ fn reason(response: &BridgeResponse) -> String {
 }
 
 #[test]
-fn the_photos_and_files_capabilities_carry_their_approval_flags() {
+fn the_file_moving_capabilities_carry_their_approval_flags() {
     let flags = [
         ("photos.search", false),
         ("photos.export", true),
         ("files.import", false),
         ("files.export", true),
+        ("media.search", false),
+        ("media.export", true),
     ];
     for (name, requires_approval) in flags {
         let capability = protocol::capability(name).expect("the capability is known");
         assert_eq!(capability.requires_approval, requires_approval, "{name}");
     }
+}
+
+#[test]
+fn media_search_adds_the_size_to_every_asset() {
+    let input = json!({"filter": {"media_type": "video"}, "sort": "duration_desc", "limit": 2});
+    let check = |result: &Value| {
+        let schema = protocol::capability("media.search").unwrap().schema;
+        super::schema::validate_input(schema, &input).expect("the input is valid");
+        super::schema::validate_result(schema, &input, result)
+    };
+    let mut page = search_page(2, true);
+    assert!(check(&page).is_err(), "an asset without a size was taken");
+    for asset in page["assets"].as_array_mut().unwrap() {
+        asset["size_bytes"] = json!((1u64 << 53) - 1);
+    }
+    assert_eq!(check(&page), Ok(()));
+    for size in [json!(1u64 << 53), json!(-1), json!(1.5), Value::Null] {
+        page["assets"][0]["size_bytes"] = size;
+        assert!(check(&page).is_err(), "taken: {}", page["assets"][0]);
+    }
+    page["assets"][0]["size_bytes"] = json!(1);
+    page["assets"][0]["uri"] = json!("content://media/external/video/media/1");
+    assert!(check(&page).is_err(), "a host URI was taken");
+}
+
+#[test]
+fn media_export_writes_to_the_guest_workspace_only() {
+    let schema = protocol::capability("media.export").unwrap().schema;
+    let input = |destination: &str| json!({"asset_id": "a-1", "destination": destination});
+    assert!(super::schema::validate_input(schema, &input("guest_workspace")).is_ok());
+    assert!(super::schema::validate_input(schema, &input("files_picker")).is_err());
 }
 
 #[test]

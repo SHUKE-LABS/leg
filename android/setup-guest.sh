@@ -6,6 +6,8 @@
 #   setup-guest.sh install   create the guest, or finish an interrupted setup
 #   setup-guest.sh verify    check the guest against the pins below
 #   setup-guest.sh reset     remove the guest, and nothing else
+#   setup-guest.sh pair      take the pairing code of the LegHost app from stdin
+#   setup-guest.sh unpair    remove the pairing code from the guest
 #
 # Run it inside Termux, not inside the guest. android/README.md has the guide.
 
@@ -132,6 +134,31 @@ reset() {
     say "removed the guest; the downloads stay in ${CACHE_DIR}"
 }
 
+# The code is a secret: it is not an argument, not echoed, and in a file only
+# the guest user reads. A login shell of the guest finds it by its variable.
+pair() {
+    local code
+    guest_exists || die "the guest ${CONTAINER} is not installed; run '$0 install'"
+    [[ ! -t 0 ]] || printf 'Paste the pairing code of the LegHost app and press Enter: ' >&2
+    IFS= read -r -s code || true
+    [[ ! -t 0 ]] || say >&2
+    [[ "${code}" =~ ^leg1-[0-9]{1,5}-[0-9a-f]{64}$ ]] || die "this is not a pairing code of the LegHost app"
+    guest sh -c 'umask 077 && mkdir -p /root/.config/leg /etc/profile.d \
+        && cat >/root/.config/leg/bridge-pairing.new \
+        && mv /root/.config/leg/bridge-pairing.new /root/.config/leg/bridge-pairing \
+        && echo "export LEG_BRIDGE_HOST_PAIRING=/root/.config/leg/bridge-pairing" >/etc/profile.d/leg-bridge.sh' \
+        <<<"${code}"
+    say "paired; a new login of the guest uses the code"
+    guest sh -c 'command -v leg-bridge' >/dev/null </dev/null \
+        || say "warning: leg ${LEG_VERSION} has no leg-bridge; android/README.md says how to add it"
+}
+
+unpair() {
+    guest_exists || die "the guest ${CONTAINER} is not installed"
+    guest sh -c 'rm -f /root/.config/leg/bridge-pairing /etc/profile.d/leg-bridge.sh' </dev/null
+    say "the guest has no pairing code now; make a new code in the LegHost app to refuse the old one"
+}
+
 case "${1:-}" in
     install)
         require_termux
@@ -142,12 +169,12 @@ case "${1:-}" in
         install_bash
         verify
         ;;
-    verify | reset)
+    verify | reset | pair | unpair)
         require_termux
         "$1"
         ;;
     *)
-        say "usage: $0 install | verify | reset" >&2
+        say "usage: $0 install | verify | reset | pair | unpair" >&2
         exit 2
         ;;
 esac

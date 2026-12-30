@@ -315,7 +315,7 @@ pub enum FieldKind {
 ///
 /// The names are the contract the mobile slices implement; the bridge itself
 /// runs none of them.
-pub const CAPABILITIES: [Capability; 9] = [
+pub const CAPABILITIES: [Capability; 11] = [
     Capability {
         name: "photos.list",
         summary: "List the photo assets the host exposes.",
@@ -419,6 +419,20 @@ pub const CAPABILITIES: [Capability; 9] = [
         requires_approval: true,
         fields: &[],
         schema: InputSchema::FilesExport,
+    },
+    Capability {
+        name: "media.search",
+        summary: "Search the video metadata of the Android media library.",
+        requires_approval: false,
+        fields: &[],
+        schema: InputSchema::MediaSearch,
+    },
+    Capability {
+        name: "media.export",
+        summary: "Copy one video of the Android media library into the guest workspace.",
+        requires_approval: true,
+        fields: &[],
+        schema: InputSchema::MediaExport,
     },
 ];
 
@@ -896,43 +910,91 @@ const SHA256_H: [u32; 8] = [
 /// The bridge digests the request input so an approval can be bound to the
 /// exact input it was granted for, without keeping the input itself.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256(data);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
+    hex(&sha256(data))
+}
+
+/// Writes `bytes` as lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
     }
-    hex
+    text
 }
 
 /// Computes the SHA-256 digest of `data`.
-fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = SHA256_H;
-    let mut block = [0u8; 64];
-    let mut offset = 0;
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(data);
+    digest.finish()
+}
 
-    while offset + 64 <= data.len() {
-        block.copy_from_slice(&data[offset..offset + 64]);
-        sha256_compress(&mut state, &block);
-        offset += 64;
+/// A SHA-256 digest that takes its data in pieces.
+pub struct Sha256 {
+    /// The chaining state.
+    state: [u32; 8],
+    /// The bytes of the last, incomplete block.
+    block: [u8; 64],
+    /// How many bytes were taken in all.
+    length: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    /// Creates the digest of no data.
+    pub fn new() -> Self {
+        Self {
+            state: SHA256_H,
+            block: [0; 64],
+            length: 0,
+        }
     }
 
-    let remaining = data.len() - offset;
-    block = [0u8; 64];
-    block[..remaining].copy_from_slice(&data[offset..]);
-    block[remaining] = 0x80;
-    if remaining + 9 > 64 {
-        sha256_compress(&mut state, &block);
-        block = [0u8; 64];
+    /// Takes the next bytes of the data.
+    pub fn update(&mut self, mut data: &[u8]) {
+        let filled = (self.length % 64) as usize;
+        self.length = self.length.wrapping_add(data.len() as u64);
+        if filled > 0 {
+            let taken = data.len().min(64 - filled);
+            self.block[filled..filled + taken].copy_from_slice(&data[..taken]);
+            data = &data[taken..];
+            if filled + taken < 64 {
+                return;
+            }
+            sha256_compress(&mut self.state, &self.block);
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            sha256_compress(&mut self.state, block);
+        }
+        self.block[..rest.len()].copy_from_slice(rest);
     }
-    let bit_length = (data.len() as u64).wrapping_mul(8);
-    block[56..].copy_from_slice(&bit_length.to_be_bytes());
-    sha256_compress(&mut state, &block);
 
-    let mut digest = [0u8; 32];
-    for (index, word) in state.iter().enumerate() {
-        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    /// Ends the data and returns its digest.
+    pub fn finish(mut self) -> [u8; 32] {
+        let bit_length = self.length.wrapping_mul(8);
+        let filled = (self.length % 64) as usize;
+        let mut padding = [0u8; 72];
+        padding[0] = 0x80;
+        let zeros = if filled < 56 {
+            56 - filled
+        } else {
+            120 - filled
+        };
+        padding[zeros..zeros + 8].copy_from_slice(&bit_length.to_be_bytes());
+        self.update(&padding[..zeros + 8]);
+
+        let mut digest = [0u8; 32];
+        for (index, word) in self.state.iter().enumerate() {
+            digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
     }
-    digest
 }
 
 /// Runs one SHA-256 compression round over a 64-byte block.

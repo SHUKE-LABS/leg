@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LegHost</string>
+
+    <string name="bridge_stopped">The bridge is stopped. The guest cannot reach your videos or files.</string>
+    <string name="bridge_running">The bridge is running.\nFile bytes sent to the guest: %1$d</string>
+    <string name="bridge_failed">The bridge could not start: %1$s.\nIf another app uses the port, make a new pairing code.</string>
+    <string name="start">Start the bridge</string>
+    <string name="stop">Stop the bridge</string>
+
+    <string name="pairing_title">Pairing code</string>
+    <string name="pairing_help">Run \"setup-guest.sh pair\" in Termux and paste this code. It lets a program ask for your videos and files, so give it to your guest only.</string>
+    <string name="pairing_copy">Copy the code</string>
+    <string name="pairing_new">Make a new code</string>
+    <string name="pairing_new_help">The guest that has the old code can no longer connect.</string>
+
+    <string name="notifications_off">Notifications are off. A request that needs your answer fails while this app is not on the screen.</string>
+    <string name="notifications_silenced">Do Not Disturb is on. It can hide a request that needs your answer. To always see one, turn on \"Override Do Not Disturb\" for \"Requests of the guest\".</string>
+    <string name="notifications_settings">Open the notification settings</string>
+    <string name="log_title">Last requests</string>
+    <string name="log_empty">None since the app started.</string>
+
+    <string name="channel_status">Bridge is running</string>
+    <string name="channel_requests">Requests of the guest</string>
+    <string name="status_text">The guest can ask for videos and files.</string>
+    <string name="request_title">The guest needs your answer</string>
+    <string name="request_text">Tap to see the request. It ends in 30 seconds or less.</string>
+
+    <string name="review_file">File: %1$s</string>
+    <string name="review_size">Size: %1$s</string>
+    <string name="review_destination">To: %1$s</string>
+    <string name="allow">Allow</string>
+    <string name="deny">Deny</string>
+    <string name="cancel">Cancel</string>
+    <string name="waiting_permission">The guest wants to search your videos.</string>
+    <string name="waiting_file">Pick the file to copy to the guest.</string>
+    <string name="waiting_folder">Pick the folder for the file of the guest.</string>
+    <string name="copying">The file is being copied…</string>
+</resources>

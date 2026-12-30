@@ -5,7 +5,8 @@
 //! protocol, so it reaches the host through the [`HostAdapter`] trait: a
 //! later mobile slice implements that trait for its platform, and this slice
 //! ships the seam plus the one fixed transport the plan names — a Unix
-//! socket endpoint in `LEG_BRIDGE_HOST_SOCKET`.
+//! socket endpoint in `LEG_BRIDGE_HOST_SOCKET`. The Android host is reached
+//! over the `loopback` transport instead.
 //!
 //! The transport is a socket and nothing else: it never loads a
 //! request-selected command, plugin, native library, or endpoint. The
@@ -33,7 +34,7 @@ pub const MAX_HOST_FRAME_BYTES: usize = 64 * 1024;
 
 /// The longest the bridge waits for one read before it looks at the clock
 /// again.
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The longest the bridge waits for one write attempt before it looks at the
 /// clock and at the interrupt flag again.
@@ -246,7 +247,12 @@ impl HostAdapter for SocketHostAdapter {
     fn dispatch(&mut self, request: &HostRequest, deadline: Instant) -> HostExchange {
         #[cfg(unix)]
         {
-            let stream = match connect_within(&self.path, deadline) {
+            let target = self.path.clone();
+            let stream = match connect_within(
+                move || std::os::unix::net::UnixStream::connect(target),
+                format!("the host socket {}", self.path.display()),
+                deadline,
+            ) {
                 Ok(stream) => stream,
                 // Nothing was carried to the host, so the request id stays
                 // free: the caller may try again with the same id.
@@ -272,18 +278,19 @@ impl HostAdapter for SocketHostAdapter {
                     };
                 }
             };
-            let mut connection = match UnixHostConnection::new(stream) {
-                Ok(connection) => connection,
-                Err(error) => {
-                    return HostExchange {
-                        outcome: HostOutcome::Failed {
-                            reason: "transport_error".to_string(),
-                            message: transport_message(error),
-                        },
-                        reached: false,
-                    };
-                }
-            };
+            let mut connection =
+                match StreamConnection::<std::os::unix::net::UnixStream>::new(stream) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        return HostExchange {
+                            outcome: HostOutcome::Failed {
+                                reason: "transport_error".to_string(),
+                                message: transport_message(error),
+                            },
+                            reached: false,
+                        };
+                    }
+                };
             // The host is connected, so the request may have reached it. A
             // write that failed halfway is not proof that it did not, so the
             // request id is used.
@@ -310,7 +317,7 @@ impl HostAdapter for SocketHostAdapter {
 
 /// Why the transport could not reach the host.
 #[cfg(unix)]
-enum ConnectFailure {
+pub(super) enum ConnectFailure {
     /// The endpoint could not be reached.
     Unreachable(String),
     /// The deadline ran out before the endpoint answered.
@@ -319,31 +326,30 @@ enum ConnectFailure {
     Cancelled,
 }
 
-/// Connects to the host socket within the deadline.
+/// Connects to the host within the deadline.
 ///
 /// The connect is a call into the operating system that may block, so it
 /// runs beside the bridge rather than in it: the bridge waits for it within
 /// the request's deadline, and gives the connection up when the deadline is
 /// reached. A connect that finishes later closes its socket and is dropped.
 #[cfg(unix)]
-fn connect_within(
-    path: &Path,
+pub(super) fn connect_within<S: Send + 'static>(
+    connect: impl FnOnce() -> std::io::Result<S> + Send + 'static,
+    endpoint: String,
     deadline: Instant,
-) -> Result<std::os::unix::net::UnixStream, ConnectFailure> {
-    use std::os::unix::net::UnixStream;
+) -> Result<S, ConnectFailure> {
     use std::sync::mpsc;
 
-    let target = path.to_path_buf();
     let (sender, receiver) = mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("leg-bridge-connect".to_string())
         .spawn(move || {
-            let _ = sender.send(UnixStream::connect(&target));
+            let _ = sender.send(connect());
         });
     if worker.is_err() {
-        return Err(ConnectFailure::Unreachable(
-            "the bridge could not start a connection to the host socket".to_string(),
-        ));
+        return Err(ConnectFailure::Unreachable(format!(
+            "the bridge could not start a connection to {endpoint}"
+        )));
     }
 
     loop {
@@ -358,26 +364,24 @@ fn connect_within(
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => {
                 return Err(ConnectFailure::Unreachable(format!(
-                    "the host socket {} could not be reached: {error}",
-                    path.display()
+                    "{endpoint} could not be reached: {error}"
                 )));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(ConnectFailure::Unreachable(format!(
-                    "the host socket {} could not be reached",
-                    path.display()
+                    "{endpoint} could not be reached"
                 )));
             }
         }
     }
 }
 
-/// The connection to the host over its Unix socket.
+/// The connection to the host over a nonblocking socket.
 #[cfg(unix)]
-struct UnixHostConnection {
+pub(super) struct StreamConnection<S> {
     /// The socket the bridge talks to the host over.
-    stream: std::os::unix::net::UnixStream,
+    stream: S,
     /// The bytes of a frame that arrived in pieces.
     buffer: Vec<u8>,
 }
@@ -407,18 +411,14 @@ pub(crate) fn connect_over_a_socket(path: &Path) -> Result<impl HostConnection, 
 
     let stream =
         UnixStream::connect(path).map_err(|error| ConnectionError::Io(error.to_string()))?;
-    UnixHostConnection::new(stream)
+    StreamConnection::<std::os::unix::net::UnixStream>::new(stream)
 }
 
 #[cfg(unix)]
-impl UnixHostConnection {
-    /// Creates a connection over `stream`.
+impl StreamConnection<std::os::unix::net::UnixStream> {
+    /// Creates a connection over the Unix socket `stream`.
     fn new(stream: std::os::unix::net::UnixStream) -> Result<Self, ConnectionError> {
-        stream.set_nonblocking(true).map_err(|error| {
-            ConnectionError::Io(format!(
-                "the host socket could not be made nonblocking: {error}"
-            ))
-        })?;
+        stream.set_nonblocking(true).map_err(not_nonblocking)?;
         Ok(Self {
             stream,
             buffer: Vec::new(),
@@ -426,10 +426,32 @@ impl UnixHostConnection {
     }
 }
 
+#[cfg(unix)]
+impl StreamConnection<std::net::TcpStream> {
+    /// Creates a connection over the loopback socket `stream`.
+    pub(super) fn over_loopback(stream: std::net::TcpStream) -> Result<Self, ConnectionError> {
+        stream.set_nonblocking(true).map_err(not_nonblocking)?;
+        Ok(Self {
+            stream,
+            buffer: Vec::new(),
+        })
+    }
+}
+
+/// The failure of a socket that stays blocking.
+#[cfg(unix)]
+fn not_nonblocking(error: std::io::Error) -> ConnectionError {
+    ConnectionError::Io(format!(
+        "the host socket could not be made nonblocking: {error}"
+    ))
+}
+
 /// Waits until a nonblocking host socket is ready, or until `wait` elapses.
+///
+/// The socket is polled at least once, so a zero `wait` only looks.
 #[cfg(unix)]
 fn wait_for_socket(
-    stream: &std::os::unix::net::UnixStream,
+    stream: &impl AsRawFd,
     events: libc::c_short,
     wait: Duration,
 ) -> Result<bool, ConnectionError> {
@@ -439,9 +461,6 @@ fn wait_for_socket(
             return Err(ConnectionError::Cancelled);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
         let timeout = remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
         let mut descriptor = libc::pollfd {
             fd: stream.as_raw_fd(),
@@ -476,10 +495,36 @@ fn wait_for_socket(
 }
 
 #[cfg(unix)]
-impl HostConnection for UnixHostConnection {
+impl<S: std::io::Read + std::io::Write + AsRawFd> HostConnection for StreamConnection<S> {
     fn send(&mut self, frame: &str, deadline: Instant) -> Result<(), ConnectionError> {
-        use std::io::Write as _;
+        let mut bytes = frame.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.write_bytes(&bytes, deadline)
+    }
 
+    fn receive(&mut self, wait: Duration) -> Result<Option<Vec<u8>>, ConnectionError> {
+        if let Some(frame) = self.take_frame()? {
+            return Ok(Some(frame));
+        }
+        let mut chunk = [0u8; 4096];
+        match self.read_socket(&mut chunk, wait)? {
+            0 => Ok(None),
+            count => {
+                self.buffer.extend_from_slice(&chunk[..count]);
+                self.take_frame()
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<S: std::io::Read + std::io::Write + AsRawFd> StreamConnection<S> {
+    /// Writes all of `bytes` to the host, before `deadline`.
+    pub(super) fn write_bytes(
+        &mut self,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<(), ConnectionError> {
         // The write is bounded by the deadline: the nonblocking socket is
         // polled in short intervals, and the bridge gives the write up when
         // the deadline is reached rather than waiting for a host that stopped
@@ -490,8 +535,6 @@ impl HostConnection for UnixHostConnection {
         // clock and at the interrupt flag every few tens of milliseconds. A
         // host that stopped reading therefore cannot hold a cancelled request
         // until the deadline.
-        let mut bytes = frame.as_bytes().to_vec();
-        bytes.push(b'\n');
         let mut written = 0;
         while written < bytes.len() {
             if crate::interrupt::is_signaled() {
@@ -532,36 +575,50 @@ impl HostConnection for UnixHostConnection {
         Ok(())
     }
 
-    fn receive(&mut self, wait: Duration) -> Result<Option<Vec<u8>>, ConnectionError> {
-        use std::io::Read as _;
+    /// Whether the host sent something, or closed.
+    pub(super) fn has_input(&self) -> Result<bool, ConnectionError> {
+        Ok(!self.buffer.is_empty() || wait_for_socket(&self.stream, libc::POLLIN, Duration::ZERO)?)
+    }
 
-        if let Some(frame) = self.take_frame()? {
-            return Ok(Some(frame));
+    /// Reads the bytes that arrive within `wait` into `chunk`.
+    ///
+    /// Bytes that came with an earlier frame are first. The answer is 0 when
+    /// nothing arrived in time; a host that closed is an error.
+    pub(super) fn read_chunk(
+        &mut self,
+        chunk: &mut [u8],
+        wait: Duration,
+    ) -> Result<usize, ConnectionError> {
+        if !self.buffer.is_empty() {
+            let count = self.buffer.len().min(chunk.len());
+            chunk[..count].copy_from_slice(&self.buffer[..count]);
+            self.buffer.drain(..count);
+            return Ok(count);
         }
+        self.read_socket(chunk, wait)
+    }
+
+    /// Reads what the socket delivers within `wait` into `chunk`.
+    fn read_socket(&mut self, chunk: &mut [u8], wait: Duration) -> Result<usize, ConnectionError> {
         if !wait_for_socket(&self.stream, libc::POLLIN, wait)? {
-            return Ok(None);
+            return Ok(0);
         }
-
-        let mut chunk = [0u8; 4096];
-        match self.stream.read(&mut chunk) {
+        match self.stream.read(chunk) {
             Ok(0) => Err(ConnectionError::Closed),
-            Ok(count) => {
-                self.buffer.extend_from_slice(&chunk[..count]);
-                self.take_frame()
-            }
+            Ok(count) => Ok(count),
             Err(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                Ok(None)
+                Ok(0)
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                 if crate::interrupt::is_signaled() {
                     Err(ConnectionError::Cancelled)
                 } else {
-                    Ok(None)
+                    Ok(0)
                 }
             }
             Err(error) => Err(ConnectionError::Io(error.to_string())),
@@ -570,7 +627,7 @@ impl HostConnection for UnixHostConnection {
 }
 
 #[cfg(unix)]
-impl UnixHostConnection {
+impl<S> StreamConnection<S> {
     /// Takes the frame out of the buffer, when one arrived whole.
     ///
     /// The frame is measured before it is taken: a host that sends a frame

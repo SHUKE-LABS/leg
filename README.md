@@ -43,6 +43,8 @@ Unix, `.zip` on Windows) are attached to each
 [GitHub Release](https://github.com/SHUKE-LABS/leg/releases).
 Each desktop archive contains `leg`, `leg-tui`, `leg-web`, and `leg-ui-supervisor`
 (`.exe` on Windows); keep these binaries together when installing them.
+The `aarch64-unknown-linux-musl` archive also has `leg-bridge`, for the
+[Android guest](android/README.md).
 The i386 bundle for iSH hosts is described below.
 
 ### Install the native binaries
@@ -301,7 +303,8 @@ nothing until the Skill replays that token with a fresh request id, the same
 capability, and the same input.
 
 The bridge talks to the host over one fixed transport — a Unix socket named
-by `LEG_BRIDGE_HOST_SOCKET` — and answers `unavailable` when the host
+by `LEG_BRIDGE_HOST_SOCKET`, or on Android the paired loopback connection of
+`LEG_BRIDGE_HOST_PAIRING` — and answers `unavailable` when the host
 configured none. On iOS the host binds that socket per session below an
 app-owned socket root, sweeps the stale sockets of a killed host first, and
 tears it down at every stop, failed start, and background (see [the iOS
@@ -333,8 +336,9 @@ On an ARM64 Android device without root, the released
 `aarch64-unknown-linux-musl` binaries run in an Alpine guest under Termux and
 PRoot-Distro. [`android/README.md`](android/README.md) has the setup script, the
 limits and the device checklist. This path runs on the device's own CPU and is
-separate from the i386 iSH bundles above. It has no native bridge, so the guest
-cannot reach the photos, the file picker or the other apps of the device.
+separate from the i386 iSH bundles above. The LegHost app under
+[`android/host`](android/README.md#the-leghost-app) lets the guest search the
+videos of the device and copy files, each copy with the consent of the user.
 
 ## Native iOS host
 

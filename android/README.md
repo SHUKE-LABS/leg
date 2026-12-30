@@ -17,20 +17,16 @@ Other devices and Android versions are not tested.
 | Execution | the device's own CPU and kernel; PRoot translates paths and fakes root | an i386 emulator with its own kernel layer |
 | Terminal | the Termux app | the iSH app, or the [native iOS host](../ios/README.md) |
 | Guest setup | `android/setup-guest.sh` | `leg guest bootstrap` |
-| Native bridge | none yet | the iOS host answers [`leg-bridge`](../docs/capability-bridge.md) |
+| Native bridge | the [LegHost app](#the-leghost-app) answers `leg-bridge` | the iOS host answers [`leg-bridge`](../docs/capability-bridge.md) |
 
 `leg guest bootstrap` is pinned to the i386 guest and refuses this one. Use the
 script of this directory instead.
 
-### What needs the Android native bridge
+### What needs the LegHost app
 
-The guest sees its own files and the network. These need a native Android host
-that answers `leg-bridge`, which does not exist yet
-([#261](https://github.com/SHUKE-LABS/leg/issues/261)):
-
-- search and export of the photos and videos on the device;
-- import and export of files through the Android file picker;
-- the share sheet, and any action in another app.
+The guest sees its own files and the network. The [LegHost app](#the-leghost-app)
+adds the search and the copy of videos, and the import and export of files. It
+does not serve photos, music, the share sheet, or any action in another app.
 
 ## Install Termux
 
@@ -117,6 +113,105 @@ Then set the provider and start `leg` or `leg-tui` as the
   the font smaller, or hide the keyboard.
 - **Interrupt.** Tap `CTRL` in the extra keys row, then `c`.
 
+## The LegHost app
+
+LegHost is a small Android app that answers `leg-bridge` in the guest. The
+[contract](../docs/capability-bridge.md#android) has the requests, the results and
+the reasons. The app was run on Android 11 and Android 16; it installs on Android
+11 and later.
+
+### Build and install
+
+There is no release of the app. Build it with JDK 17 or 21 and the Android SDK:
+
+```bash
+cd android/host
+ANDROID_HOME=<sdk> ./gradlew :app:assembleDebug
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
+The first build downloads Gradle, checked by its SHA-256, and the Android Gradle
+plugin. The APK has the debug key of your computer. An APK from another computer
+cannot update it: uninstall the app first.
+
+### Pair the guest
+
+1. Open LegHost and tap **Start the bridge**. Allow the notifications.
+2. Tap **Copy the code**.
+3. In Termux, run `bash setup-guest.sh pair`, paste the code, and press Enter. The
+   code is not shown.
+4. Log in to the guest again. The variable `LEG_BRIDGE_HOST_PAIRING` is set in a
+   login shell only.
+
+The leg version that `setup-guest.sh` pins has no `leg-bridge` yet
+([#453](https://github.com/SHUKE-LABS/leg/issues/453)), and `pair` warns about it.
+Download `leg-<version>-aarch64-unknown-linux-musl.tar.gz` of a
+[release](https://github.com/SHUKE-LABS/leg/releases) after 0.57.0, and add it:
+
+```bash
+proot-distro login --isolated leg-alpine -- \
+  tar xzof - -C /usr/local/bin leg-bridge < leg-<version>-aarch64-unknown-linux-musl.tar.gz
+```
+
+Test it in the guest. The longest video of the device comes first:
+
+```bash
+echo '{"version":1,"request_id":"r-1","capability":"media.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"duration_desc","limit":1}}' | leg-bridge
+```
+
+`bash setup-guest.sh unpair` removes the code from the guest. **Make a new code** in
+the app refuses every guest that has the old one. Copy the code only into your
+guest: a program that has it can ask for your videos. It stays on the clipboard after
+the paste, so copy something else.
+
+### Permissions
+
+| Permission | What it is for |
+| --- | --- |
+| `INTERNET` | the socket on 127.0.0.1. The app opens no other connection |
+| `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` | the bridge goes on while Termux is on the screen |
+| `POST_NOTIFICATIONS`, Android 13 and later | a request can ask for your answer. The app asks when the bridge starts |
+| `READ_EXTERNAL_STORAGE`, up to Android 12 | the videos. The app asks at the first `media.search` |
+| `READ_MEDIA_VIDEO`, Android 13 and later | the same |
+| `READ_MEDIA_VISUAL_USER_SELECTED`, Android 14 and later | **Allow limited access**: only the videos you choose |
+
+Files need no permission: the app gets what you pick in the Android picker. The app
+does not ask for `MANAGE_EXTERNAL_STORAGE`, and it does not need root.
+
+### The endpoint
+
+The app listens on 127.0.0.1, on the port in the pairing code. The port is random
+and stays the same until you make a new code. Both sides prove the secret of the
+code, so another app on the device cannot send requests or pose as LegHost. The
+guest keeps the code in `/root/.config/leg/bridge-pairing` with the mode `0600`.
+
+### Limits
+
+- **A request has at most 30 seconds**, with your answer and the copy. Ask with
+  `"timeout_ms":30000`. A request that ends leaves no file, and the agent has to
+  ask again.
+- **A file has at most 256 MiB**, but a file of that size may not fit in the 30
+  seconds. On the Pixel 2 the copy of 256 MiB into the guest took about 11 seconds
+  after the pick. The copy to a folder took 9.5 and 12.3 seconds in two runs, and
+  longer in others, which then ended in `timeout`.
+- **LegHost can open a screen only while it is on the screen itself.** Else it posts
+  a notification, and you tap it. With the notifications or the channel "Requests
+  of the guest" off, such a request ends at once with `picker_unavailable`. This
+  reason also covers a confirmation and a permission request, not only a picker.
+- **Do Not Disturb** hides the notification, and Android does not tell the app. The
+  request then ends in `timeout`. The app warns while Do Not Disturb is on; turn on
+  **Override Do Not Disturb** for the channel to always see a request.
+- **The export folder** must be on the storage of the device. Android does not offer
+  its top level or the Download folder itself, but it offers folders inside
+  Download. An existing file is never replaced.
+- **The location in a video** is not copied: Android removes it, as the app does not
+  ask for the location permission.
+- **The bridge does not start by itself** after a restart of the device or a stop of
+  the app; until you start it, `leg-bridge` answers `host_unreachable`. The ids of a
+  search end with the app, so search again.
+- **Android can stop the app** at any time. During an export this can leave a file
+  `<name>.<random>.part` in the folder; delete it by hand.
+
 ## When Android stops Termux
 
 Termux shows a notification while a session is open: it is a foreground service.
@@ -174,3 +269,33 @@ Run this on a device to check a change of the script, of a pin or of Termux.
 
 `bash android/tests/setup-guest-test.sh` checks the same paths of the script with
 stand-ins for the Termux commands. It needs no device, and CI runs it.
+
+### The LegHost app
+
+Run this for a change of the app or of the transport. CI builds the app and runs
+its unit tests and lint, but no device test. `:testprovider:assembleDebug` builds
+an app with a file provider that misbehaves, for step 7; it is only for this test.
+
+1. **First permission request.** Run the search above and refuse: `user_refused`.
+   Run it again and allow: `ok`, `full`, the longest video first, and the app still
+   shows 0 file bytes sent.
+2. **Export a video.** Call `media.export` with an id, then again with the token.
+   Check the review, tap **Allow**, and compare the SHA-256 with the source. An
+   unknown id is `asset_not_found`.
+3. **Import and export a file.** The review of the export comes after the folder
+   picker and names the picked folder. Compare the digests. Export the same name
+   again: `duplicate_destination`.
+4. **Refuse and cancel.** Tap **Deny**, and go back from the review and from the
+   picker. No file is in the guest or in the folder.
+5. **The guest goes away.** Kill `leg-bridge` while a screen is open. The screen
+   closes and no file is left.
+6. **Too large, too late.** Import a file over 256 MiB: `size_limit`. Let a request
+   run out during an export: `timeout`, and no `.part` file is left.
+7. **A bad provider.** Pick the folder of the test provider: `invalid_selection`.
+   Pick its files `gone` and `stalled`: `io_failure` and `timeout`.
+8. **Relaunch.** Force stop the app: `host_unreachable`. Start it again and use the
+   old id: `asset_not_found`.
+9. **Android 14 or later.** Refuse the notifications and leave the app: a request
+   with a screen is `picker_unavailable` at once. Allow them, turn the channel off:
+   the same. Turn it on, tap the notification and allow. Choose
+   **Allow limited access** for the videos: `limited`.

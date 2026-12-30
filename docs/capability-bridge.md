@@ -6,9 +6,9 @@ native permission, and one answer back. The bridge is a *protocol* boundary,
 not a capability implementation: it validates the request, binds the approval,
 keeps the request id unique, bounds the time, and summarizes the exchange. The
 host owns the transport, the permission prompt, the dispatch, the
-cancellation, and the user confirmation. The iOS host implements the
-`shortcuts.invoke` adapter described below; the desktop bridge and its Skills
-registry remain unchanged.
+cancellation, and the user confirmation. The [iOS host](#the-ios-host) and the
+[Android host](#android) each serve a part of the capabilities; the desktop
+bridge and its Skills registry remain unchanged.
 
 This document defines the request and answer schemas, the capability names,
 the approval semantics, the size and time limits, the audit summary, and the
@@ -73,15 +73,18 @@ a request id, or carries a disallowed path.
 | `shortcuts.invoke` | needed | `name` (text), `input` (object, optional) |
 | `photos.search` | not needed | `filter`, `sort`, `limit` — see [Photos and Files](#photos-and-files) |
 | `photos.export` | required | `asset_id`, `destination`, `filename` |
+| `media.search` | not needed | as `photos.search` |
+| `media.export` | required | `asset_id`, `destination`, `filename` |
 | `files.import` | not needed | `destination` |
 | `files.export` | required | `copy_id`, `relative_path`, `destination`, `filename` |
 
 The names are the contract the mobile slices implement. The iOS host implements
-`shortcuts.invoke` and the Photos and Files rows in this slice; the other rows
-remain protocol names, not desktop tools. The *consent* column names the
-capabilities the host is expected to gate behind a user approval. The host owns
-the consent decision: it may ask for an approval for any capability, and the
-bridge honours that too. For `photos.export` and `files.export` the bridge
+`shortcuts.invoke` and the `photos.search`, `photos.export`, `files.import`, and
+`files.export` rows; the Android host implements the two `media` and the last
+two `files` rows. The other rows remain protocol names, not desktop tools. The
+*consent* column names the capabilities the host is expected to gate behind a
+user approval. The host owns the consent decision: it may ask for an approval for any capability, and the
+bridge honours that too. For the three `export` capabilities the bridge
 enforces the column as well: see [the preview rule](#the-preview-rule).
 
 ### iOS Shortcuts adapter
@@ -163,7 +166,7 @@ its own sandbox; the bridge never resolves it against the guest filesystem.
 
 ### Photos and Files
 
-These four capabilities have exact schemas: an input and a result carry exactly
+These capabilities have exact schemas: an input and a result carry exactly
 the fields below. The bridge refuses an input outside its schema before it
 reaches the host (`unknown_field`, `missing_field`, `invalid_input`, or
 `invalid_path` for a file name or a managed path). A host that answers `ok`
@@ -198,6 +201,14 @@ The result is exactly `authorization`, `copy_id`, `relative_path`, `name`,
 `media_type` (`"video"`), `size_bytes`, and `sha256`. `relative_path` is
 `copy_id/name` for `guest_workspace` and `null` for `files_picker`.
 
+**`media.search`** and **`media.export`** are the video library of Android. They
+have the schemas of `photos.search` and `photos.export`, with two differences:
+
+- an asset of `media.search` also has `size_bytes`. It is the size of the video,
+  so it can be over the transfer limit, up to 2^53 − 1;
+- `destination` of `media.export` is only `"guest_workspace"`. A copy leaves the
+  guest with `files.export`.
+
 **`files.import`** copies one file the user picks into the guest workspace.
 The input is exactly `{"destination":"guest_workspace"}`. The result is exactly
 `copy_id`, `relative_path` (`copy_id/name`), `name`, `content_type`,
@@ -215,7 +226,7 @@ exactly `export_id`, `name`, `content_type`, `size_bytes`, and `sha256`.
 | file name (`filename`, `name`) | 1–128 bytes; no `/`, `\`, `:`, or control character; no leading or trailing space or dot; not `.` or `..` |
 | `relative_path` | `copy_id/name`, at most 256 bytes, under the managed root `~/.local/share/leg/bridge` |
 | `content_type` | lowercase `type/subtype` without parameters, 3–128 bytes |
-| `size_bytes` | at most 268435456 (256 MiB) |
+| `size_bytes` of a copy | at most 268435456 (256 MiB) |
 | `sha256` | 64 lowercase hex digits |
 | date-time | `YYYY-MM-DDTHH:MM:SS[.fraction](Z\|±HH:MM)`, at most 64 bytes |
 | `duration_ms` | at most 604800000 (7 days) |
@@ -268,14 +279,14 @@ The reasons are grouped by the status they answer with:
 | `unavailable` | `no_host_transport`, `host_unreachable`, `host_transport_unsupported`, `permission_denied`, `permission_restricted`, `permission_revoked`, `authorization_failed`, `capability_unsupported`, `picker_unavailable`, `shortcut_not_found`, `shortcuts_unavailable` |
 | `error` | `invalid_request`, `malformed_request`, `request_too_large`, `unsupported_version`, `invalid_request_id`, `unknown_field`, `unknown_capability`, `invalid_input`, `input_too_large`, `missing_field`, `invalid_path`, `invalid_approval_token`, `invalid_timeout`, `duplicate_request_id`, `state_unavailable`, `timeout`, `host_crashed`, `host_protocol_violation`, `transport_error`, `result_too_large`, `missing_result`, `shortcut_failed`, `invalid_shortcut_url`, `pasteboard_failed`, `review_too_large`, `response_too_large`, `host_error`, `io_failure`, `insufficient_space`, `size_limit`, `asset_not_found` |
 
-The Photos and Files host answers with these reasons of its own:
+A host of the media and file capabilities answers with these reasons of its own:
 
 | Reason | Meaning |
 | --- | --- |
-| `user_refused` | The user refused the approval or the Photos permission. |
-| `permission_restricted` | The device restricts the Photos permission. |
+| `user_refused` | The user refused the approval or the media permission. |
+| `permission_restricted` | The device restricts the media permission. |
 | `permission_revoked` | A permission the host held is gone. |
-| `authorization_failed` | Photos answered no usable authorization. |
+| `authorization_failed` | The media library answered no usable authorization. |
 | `invalid_selection` | The picked item cannot be copied: a bad name, not a regular file, or outside the provider's scope. |
 | `duplicate_destination` | The destination already holds the name; nothing was replaced. |
 | `insufficient_space` | The device has no space for the copy. |
@@ -283,7 +294,7 @@ The Photos and Files host answers with these reasons of its own:
 | `size_limit` | The file is larger than 256 MiB. |
 | `capability_unsupported` | The host does not serve the capability. |
 | `asset_not_found` | The asset id names no asset the library still holds. |
-| `picker_unavailable` | The app has no window to show a picker in. |
+| `picker_unavailable` | The app cannot show a screen. The name says picker, but the reason also covers the confirmation and the media permission request. |
 
 ## Approval semantics
 
@@ -325,7 +336,7 @@ model can read, or the gate means nothing.
 
 ### The preview rule
 
-`photos.export` and `files.export` always need an approval. A request for one
+`photos.export`, `media.export`, and `files.export` always need an approval. A request for one
 of them without a token is a **preview**: the host answers it
 `approval_required` and performs nothing. A host that answers a preview `ok`
 broke the protocol: the bridge answers `error` with `host_protocol_violation`,
@@ -368,9 +379,11 @@ The guest bridge and the host share these vectors:
 
 ## The host transport
 
-The bridge talks to the host over **one fixed transport**: a Unix socket.
+The bridge talks to the host over **a fixed transport**: a Unix socket.
 The host listens on the socket and the guest connects to it; the socket is
-named by `LEG_BRIDGE_HOST_SOCKET`.
+named by `LEG_BRIDGE_HOST_SOCKET`. The Android host cannot share a socket file
+with the guest, so it has [a transport of its own](#android), named by
+`LEG_BRIDGE_HOST_PAIRING`. When both are set, the socket is used.
 
 The endpoint comes from the environment, so a request can never choose one.
 The bridge never loads a request-selected command, plugin, native library, or
@@ -382,8 +395,8 @@ pretending the request failed:
 
 | Situation | Status | Reason |
 | --- | --- | --- |
-| No socket configured | `unavailable` | `no_host_transport` |
-| The socket is configured, but nothing listens on it | `unavailable` | `host_unreachable` |
+| No socket and no pairing configured, or a pairing file without a valid code | `unavailable` | `no_host_transport` |
+| The transport is configured, but nothing listens on it | `unavailable` | `host_unreachable` |
 | The platform has no Unix sockets | `unavailable` | `host_transport_unsupported` |
 
 The guest is a Linux guest, so the Unix socket is the transport that matters;
@@ -463,9 +476,71 @@ still answer `timeout` first when it waited a long time for the state lock.
 
 ### Android
 
-No Android host exists yet. In the
-[Termux and PRoot-Distro guest](../android/README.md) there is no `leg-bridge`
-and nothing to answer it, so none of the capabilities work there.
+The LegHost app for Android (`android/host/`) serves `media.search`,
+`media.export`, `files.import`, and `files.export` for the
+[Termux and PRoot-Distro guest](../android/README.md). Every other capability is
+`unavailable/capability_unsupported`.
+
+**The transport.** The guest and the app are two Android users with no common
+directory. The app listens on a TCP port of 127.0.0.1, and the connection also
+carries the bytes of a copied file. `src/bridge/loopback.rs` describes the lines.
+
+**The pairing.** Every app on the device can connect to that port, or take it
+first. So the app and the guest share the secret of a pairing code,
+`leg1-<port>-<64 hex digits>`. The app opens with a random challenge, and every
+line after it carries an HMAC-SHA256 over its sender, its place, the challenge,
+and its body. The secret is never sent. A line without a valid proof closes the
+connection without an answer. The code is in the private storage of the app, and
+in a file that `LEG_BRIDGE_HOST_PAIRING` names in the guest. A new code in the
+app refuses the old one.
+
+The pairing proves which guest asks. It does not prove that a person agreed: the
+model runs in the guest and can read the code. The confirmation in the app is the
+guard of an export, and it is shown for every call with a token as well.
+
+| Request | Permission | What the app shows |
+| --- | --- | --- |
+| `media.search` | the videos of the device | the Android permission request, when nothing is granted yet |
+| `media.export`, the preview | as above | nothing |
+| `media.export` with a token | as above | the operation, the file, its size, and the destination, with Allow and Deny |
+| `files.import` | none | the Android file picker; the choice is the consent |
+| `files.export`, the preview | none | nothing |
+| `files.export` with a token | none | the Android folder picker, then the review as above with the path of the picked folder |
+
+**The screen.** Android does not let an app open a screen from the background.
+When LegHost is not on the screen, it posts a notification, and a tap opens the
+request. When it cannot do that either, because its notifications or the channel
+"Requests of the guest" are off, the request ends at once with
+`picker_unavailable`. A notification that nobody taps ends in `error/timeout`.
+Give a request that shows a screen `"timeout_ms":30000`: the time covers the
+user and the copy.
+
+**Media permission.** Everything granted is `authorization: "full"`. On Android 14
+and later the user can choose some videos, which is `"limited"`, and only those
+are found. A refusal is `denied/user_refused`; no usable answer of the system is
+`unavailable/authorization_failed`.
+
+**Asset ids.** They are random, live in the memory of the app, and end when it
+stops. An unknown id is `error/asset_not_found`. No answer carries a MediaStore
+URI, a document URI, or a path of the app.
+
+**Copies.** A download goes into a staging directory under the managed root. The
+guest commits it only after the app answered `ok` and its size and digest match.
+A copy is a regular file with the mode `0600`. For `files.export` the guest opens
+the managed copy itself, and refuses a link and anything but a regular file.
+
+**The export folder.** Only a folder of the device storage is accepted
+(`com.android.externalstorage.documents`), and it must let the app rename and
+delete a file; anything else is `denied/invalid_selection`. The review names the
+picked folder, and the guest never learns it. After **Allow** the app takes the
+whole file first, writes it as `<name>.<random>.part`, reads it back to check the
+digest, and then renames it. It never replaces a file
+(`denied/duplicate_destination`).
+
+**The end of a request.** A refusal, a cancellation, a failure, the deadline, and
+a guest that goes away all close the screen, remove what was written, and end the
+token. The exception is an app that Android kills during a `files.export`: a
+`.part` file can stay in the folder.
 
 ### The iOS host
 
@@ -704,7 +779,8 @@ cannot be replayed from it.
 
 | Variable | Meaning |
 | --- | --- |
-| `LEG_BRIDGE_HOST_SOCKET` | The Unix socket the host listens on. Without it the bridge answers `unavailable`. |
+| `LEG_BRIDGE_HOST_SOCKET` | The Unix socket the host listens on. Without it and without a pairing the bridge answers `unavailable`. |
+| `LEG_BRIDGE_HOST_PAIRING` | The file with the pairing code of the [Android host](#android). `setup-guest.sh pair` writes it with the mode `0600`. |
 | `LEG_BRIDGE_STATE_DIR` | The directory the ledger and the audit log live in. Else `XDG_STATE_HOME/leg/bridge`, else `~/.local/state/leg/bridge`. |
 | `LEG_BRIDGE_AUDIT_FILE` | The file the audit summary is appended to. |
 | `LEG_BRIDGE_AUDIT` | `off` turns the audit summary off. |

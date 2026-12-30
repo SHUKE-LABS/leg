@@ -25,6 +25,10 @@ use leg::bridge::state::{AuditLog, BridgeState};
 /// The environment variable that names the Unix socket the host listens on.
 const HOST_SOCKET_ENV: &str = "LEG_BRIDGE_HOST_SOCKET";
 
+/// The environment variable that names the file with the pairing code of the
+/// Android host app.
+const HOST_PAIRING_ENV: &str = "LEG_BRIDGE_HOST_PAIRING";
+
 /// The usage of the bridge command.
 const USAGE: &str = "\
 usage: leg-bridge [--version|-V] [--help|-h]
@@ -48,6 +52,8 @@ Environment:
                         connects to it, writes the request, and reads the
                         host's answer from it. Without it the bridge answers
                         \"unavailable\".
+  LEG_BRIDGE_HOST_PAIRING the file with the pairing code of the Android host
+                        app, used when LEG_BRIDGE_HOST_SOCKET is not set.
   LEG_BRIDGE_STATE_DIR  the directory the request records and the audit
                         summary live in. Else XDG_STATE_HOME/leg/bridge,
                         else ~/.local/state/leg/bridge.
@@ -167,10 +173,19 @@ fn build_bridge() -> Result<Bridge, String> {
     let state = BridgeState::load(&state_dir)?;
     let audit = AuditLog::from_env(&state_dir);
 
+    let setting = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty());
     let adapter: Box<dyn leg::bridge::adapter::HostAdapter> =
-        match std::env::var_os(HOST_SOCKET_ENV).filter(|path| !path.is_empty()) {
-            Some(path) => Box::new(SocketHostAdapter::new(path)),
-            None => Box::new(UnavailableAdapter),
+        match (setting(HOST_SOCKET_ENV), setting(HOST_PAIRING_ENV)) {
+            (Some(path), _) => Box::new(SocketHostAdapter::new(path)),
+            #[cfg(unix)]
+            (None, Some(path)) => Box::new(leg::bridge::loopback::LoopbackHostAdapter::new(
+                path,
+                setting("HOME").map(Into::into),
+            )),
+            // A guest is a Unix system. This adapter answers so elsewhere.
+            #[cfg(not(unix))]
+            (None, Some(path)) => Box::new(SocketHostAdapter::new(path)),
+            (None, None) => Box::new(UnavailableAdapter),
         };
 
     Ok(Bridge::new(adapter, state, audit))

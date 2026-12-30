@@ -206,10 +206,16 @@ jobs:
           staging="$(mktemp -d)"
           trap 'rm -rf "${staging}"' EXIT
           cp "target/${TARGET}/release/leg" "${staging}/leg"
+          names=(leg leg-tui leg-web leg-ui-supervisor)
           for name in leg-tui leg-web leg-ui-supervisor; do
             cp "companions/target/${TARGET}/release/${name}" "${staging}/${name}"
           done
-          tar -C "${staging}" -czf "${archive}" leg leg-tui leg-web leg-ui-supervisor
+          if [[ "${TARGET}" == aarch64-unknown-linux-musl ]]; then
+            # The Android guest runs this archive and asks the Android host with leg-bridge.
+            cp "target/${TARGET}/release/leg-bridge" "${staging}/leg-bridge"
+            names+=(leg-bridge)
+          fi
+          tar -C "${staging}" -czf "${archive}" "${names[@]}"
 
       - name: Archive the iSH bundles
         if: ${{ matrix.ish == true }}
@@ -389,8 +395,12 @@ jobs:
             fi
             case "${asset}" in
               *.tar.gz)
+                names=(leg leg-tui leg-web leg-ui-supervisor)
+                if [[ "${asset}" == *-aarch64-unknown-linux-musl.tar.gz ]]; then
+                  names+=(leg-bridge)
+                fi
                 test "$(tar -tzf "dist/${asset}" | LC_ALL=C sort)" = \
-                  "$(printf '%s\n' leg leg-tui leg-web leg-ui-supervisor | LC_ALL=C sort)"
+                  "$(printf '%s\n' "${names[@]}" | LC_ALL=C sort)"
                 ;;
               *.zip)
                 test "$(unzip -Z1 "dist/${asset}" | LC_ALL=C sort)" = \

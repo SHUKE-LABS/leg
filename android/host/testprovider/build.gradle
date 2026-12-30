@@ -1,0 +1,21 @@
+plugins {
+    id 'com.android.application'
+}
+
+// A document provider for the device tests of the host. It is an app of its own, so nothing of it
+// is in the host app.
+android {
+    namespace = 'com.shukelabs.leghost.testprovider'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = 'com.shukelabs.leghost.testprovider'
+        minSdk = 30
+        targetSdk = 36
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
