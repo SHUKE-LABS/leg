@@ -22,7 +22,7 @@ public final class HostApp extends Application {
     private static final String CODE = "code";
 
     private final Deque<String> log = new ArrayDeque<>();
-    private final Set<Activity> startedActivities = new CopyOnWriteArraySet<>();
+    private final Set<Activity> resumedActivities = new CopyOnWriteArraySet<>();
 
     @Override
     public void onCreate() {
@@ -34,23 +34,23 @@ public final class HostApp extends Application {
                 getString(R.string.channel_requests), NotificationManager.IMPORTANCE_HIGH));
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             @Override
-            public void onActivityStarted(Activity activity) {
-                startedActivities.add(activity);
+            public void onActivityResumed(Activity activity) {
+                resumedActivities.add(activity);
             }
 
             @Override
-            public void onActivityStopped(Activity activity) {
-                startedActivities.remove(activity);
+            public void onActivityPaused(Activity activity) {
+                resumedActivities.remove(activity);
             }
 
             @Override
             public void onActivityCreated(Activity activity, Bundle state) {}
 
             @Override
-            public void onActivityResumed(Activity activity) {}
+            public void onActivityStarted(Activity activity) {}
 
             @Override
-            public void onActivityPaused(Activity activity) {}
+            public void onActivityStopped(Activity activity) {}
 
             @Override
             public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
@@ -60,9 +60,14 @@ public final class HostApp extends Application {
         });
     }
 
-    /** Whether Android lets this app open a screen by itself. */
+    /**
+     * Whether Android lets this app open a screen by itself.
+     *
+     * <p>A screen that the user leaves is paused at once. It stops later, and Android already
+     * blocks a new screen in between.
+     */
     boolean isVisible() {
-        return startedActivities.stream().anyMatch(activity -> !activity.isFinishing());
+        return resumedActivities.stream().anyMatch(activity -> !activity.isFinishing());
     }
 
     /** Whether the notification that opens a request reaches the user. */
@@ -71,6 +76,14 @@ public final class HostApp extends Application {
         NotificationChannel channel = notifications.getNotificationChannel(CHANNEL_REQUESTS);
         return notifications.areNotificationsEnabled() && channel != null
                 && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
+    }
+
+    /** Whether Do Not Disturb may hide that notification. Android does not say if it does. */
+    boolean mayBeSilenced() {
+        NotificationManager notifications = getSystemService(NotificationManager.class);
+        return notifications.getCurrentInterruptionFilter()
+                        != NotificationManager.INTERRUPTION_FILTER_ALL
+                && !notifications.getNotificationChannel(CHANNEL_REQUESTS).canBypassDnd();
     }
 
     Pairing pairing() {

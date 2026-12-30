@@ -37,10 +37,9 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         app = (HostApp) getApplication();
         Views views = new Views(this);
-        views.title(getString(R.string.app_name));
         status = views.text("");
         toggle = views.button(R.string.start, this::toggle);
-        notificationsText = views.text(getString(R.string.notifications_off));
+        notificationsText = views.text("");
         notificationsButton = views.button(R.string.notifications_settings, () ->
                 startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())));
@@ -70,19 +69,28 @@ public final class MainActivity extends Activity {
     private void refresh() {
         Listener listener = BridgeService.listener();
         if (listener != null) {
-            status.setText(getString(R.string.bridge_running, listener.fileBytesSent()));
+            update(status, getString(R.string.bridge_running, listener.fileBytesSent()));
         } else if (BridgeService.error() != null) {
-            status.setText(getString(R.string.bridge_failed, BridgeService.error()));
+            update(status, getString(R.string.bridge_failed, BridgeService.error()));
         } else {
-            status.setText(R.string.bridge_stopped);
+            update(status, getString(R.string.bridge_stopped));
         }
-        toggle.setText(listener == null ? R.string.start : R.string.stop);
-        int notifications = app.canNotify() ? View.GONE : View.VISIBLE;
+        update(toggle, getString(listener == null ? R.string.start : R.string.stop));
+        int notifications = app.canNotify() && !app.mayBeSilenced() ? View.GONE : View.VISIBLE;
+        update(notificationsText, getString(app.canNotify() ? R.string.notifications_silenced
+                : R.string.notifications_off));
         notificationsText.setVisibility(notifications);
         notificationsButton.setVisibility(notifications);
-        log.setText(app.log());
+        update(log, app.log());
         handler.removeCallbacks(refresh);
         handler.postDelayed(refresh, REFRESH_MS);
+    }
+
+    /** Sets a text that changed. The same text again would disturb a screen reader. */
+    private static void update(TextView view, String text) {
+        if (!text.contentEquals(view.getText())) {
+            view.setText(text);
+        }
     }
 
     private void toggle() {

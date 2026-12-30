@@ -222,6 +222,45 @@ public class ListenerTest {
     }
 
     @Test
+    public void aVideoThatEndsEarlyIsDroppedWithTheReason() {
+        String input = mediaExport();
+        platform.content = new byte[1_000];
+        platform.stream = new java.io.ByteArrayInputStream(new byte[400]);
+        assertFailure("error", "io_failure", approve("media.export", input, 5_000));
+        assertNull(file);
+
+        // The deadline comes while the video is on its way.
+        platform.stream = new java.io.InputStream() {
+            @Override
+            public int read() {
+                return 0;
+            }
+
+            @Override
+            public int read(byte[] bytes, int start, int length) throws IOException {
+                java.util.concurrent.locks.LockSupport.parkNanos(20_000_000);
+                return 1;
+            }
+        };
+        assertFailure("error", "timeout", approve("media.export", input, 1_000));
+        assertNull(file);
+    }
+
+    /** The guest is still sending when the host answers. */
+    @Test
+    public void anAnswerBeforeTheEndOfAnUploadIsNotLost() throws IOException {
+        String token = token("files.export", EXPORT);
+        platform.stagingFails = true;
+        byte[] large = new byte[32 << 20];
+        try (Guest guest = new Guest(listener.port(), secret)) {
+            guest.request(Guest.frame("files.export", EXPORT, token, 5_000), large.length);
+            Map<?, ?> reply = guest.reply(large);
+            line = guest.line;
+            assertFailure("error", "insufficient_space", reply);
+        }
+    }
+
+    @Test
     public void aPickedFileReachesTheGuest() {
         for (boolean piped : new boolean[] {false, true}) {
             platform.piped = piped;

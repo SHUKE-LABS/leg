@@ -83,8 +83,13 @@ final class Guest implements Closeable {
         while (true) {
             Map<?, ?> message = message();
             if (message.get("download") instanceof Map<?, ?> download) {
-                file = new byte[((Long) download.get("size_bytes")).intValue()];
-                in.readFully(file);
+                byte[] bytes = new byte[((Long) download.get("size_bytes")).intValue()];
+                int filled = 0;
+                for (int length; filled < bytes.length && (length = in.readInt()) > 0; ) {
+                    in.readFully(bytes, filled, length);
+                    filled += length;
+                }
+                file = filled == bytes.length ? bytes : null;
             } else if (message.containsKey("upload")) {
                 socket.getOutputStream().write(upload);
                 send(Map.of("sha256", Digests.hex(Digests.sha256().digest(upload))));

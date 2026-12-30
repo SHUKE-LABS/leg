@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Listener implements Closeable {
     private static final int MAX_CONNECTIONS = 8;
     private static final long GREETING_MS = 5_000;
+    /** How long the host waits for the guest to close after the answer. */
+    private static final long GOODBYE_MS = 2_000;
     /** The part of the deadline the host keeps for its answer. */
     private static final long ANSWER_MS = 500;
 
@@ -127,6 +129,7 @@ public final class Listener implements Closeable {
             Map<String, Object> answer = answer(wire, Json.parse(line), arrived);
             if (answer != null) {
                 wire.send(Map.of("reply", answer));
+                wire.finish(GOODBYE_MS);
             }
         } catch (IOException | RuntimeException error) {
             // The guest went away, or what it sent is not a request: there is no answer.

@@ -136,10 +136,16 @@ final class Documents {
         }
     }
 
+    /** The value of a column. A provider may answer with other columns than it was asked for. */
+    private static String text(Cursor cursor, String column) {
+        int index = cursor.getColumnIndex(column);
+        return index < 0 ? null : cursor.getString(index);
+    }
+
     private String queryText(Uri uri, String column) throws Failure {
         return call(() -> {
             try (Cursor cursor = resolver.query(uri, new String[] {column}, null, null, null)) {
-                return cursor != null && cursor.moveToFirst() ? cursor.getString(0) : null;
+                return cursor != null && cursor.moveToFirst() ? text(cursor, column) : null;
             }
         });
     }
@@ -191,7 +197,7 @@ final class Documents {
                         }
                         while (cursor.moveToNext()) {
                             // Shared storage does not tell names apart by case.
-                            if (name.equalsIgnoreCase(cursor.getString(0))) {
+                            if (name.equalsIgnoreCase(text(cursor, Document.COLUMN_DISPLAY_NAME))) {
                                 return true;
                             }
                         }

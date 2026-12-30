@@ -19,9 +19,14 @@
 //! guest  <the bytes>
 //! guest  <hmac> {"sha256":"<64 hex>"}
 //! host   <hmac> {"download":{"copy_id":…,"name":…,"size_bytes":…}}
-//! host   <the bytes>                           media.export, files.import
+//! host   <the pieces>                          media.export, files.import
 //! host   <hmac> {"reply":<the host's answer>}
 //! ```
+//!
+//! A piece of a download is a length in four big-endian bytes and that many
+//! bytes. The length 0 ends a download early, and the reply says why. The
+//! host may also reply before it took all bytes of an upload; it then reads
+//! on until the guest closes, so the reply is not lost.
 //!
 //! A download is staged beside its destination and committed after the host
 //! answered `ok` with the size and the digest the guest counted itself.
@@ -373,15 +378,24 @@ impl LoopbackConnection<'_> {
         let mut chunk = vec![0u8; CHUNK_BYTES];
         let mut left = size;
         while left > 0 {
-            self.check_time()?;
-            let wanted = usize::try_from(left).map_or(CHUNK_BYTES, |left| left.min(CHUNK_BYTES));
-            let count = self
-                .stream
-                .read_chunk(&mut chunk[..wanted], POLL_INTERVAL)?;
-            digest.update(&chunk[..count]);
-            file.write_all(&chunk[..count])
+            let mut length = [0u8; 4];
+            self.read_exact(&mut length)?;
+            let length = u32::from_be_bytes(length) as usize;
+            if length == 0 {
+                // The reply follows. The staged copy ends here.
+                return Ok(());
+            }
+            if length > CHUNK_BYTES || length as u64 > left {
+                return Err(self.fail(failed(
+                    "host_protocol_violation",
+                    "the host sent more bytes than it announced",
+                )));
+            }
+            self.read_exact(&mut chunk[..length])?;
+            digest.update(&chunk[..length]);
+            file.write_all(&chunk[..length])
                 .map_err(|error| self.fail_io("the copy could not be written", &error))?;
-            left -= count as u64;
+            left -= length as u64;
         }
         file.sync_all()
             .map_err(|error| self.fail_io("the copy could not be written", &error))?;
@@ -391,7 +405,21 @@ impl LoopbackConnection<'_> {
         Ok(())
     }
 
+    /// Fills `bytes` from the host.
+    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), ConnectionError> {
+        let mut filled = 0;
+        while filled < bytes.len() {
+            self.check_time()?;
+            filled += self
+                .stream
+                .read_chunk(&mut bytes[filled..], POLL_INTERVAL)?;
+        }
+        Ok(())
+    }
+
     /// Sends the bytes of the guest's file and their digest.
+    ///
+    /// The upload ends early when the host replies before it took every byte.
     fn upload(&mut self) -> Result<(), ConnectionError> {
         let Some((mut file, size)) = self.upload.take() else {
             return Err(ConnectionError::Closed);
@@ -401,6 +429,9 @@ impl LoopbackConnection<'_> {
         let mut left = size;
         while left > 0 {
             self.check_time()?;
+            if self.stream.has_input()? {
+                return Ok(());
+            }
             let wanted = usize::try_from(left).map_or(CHUNK_BYTES, |left| left.min(CHUNK_BYTES));
             let count = file
                 .read(&mut chunk[..wanted])

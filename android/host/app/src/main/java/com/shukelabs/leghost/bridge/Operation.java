@@ -105,8 +105,8 @@ public final class Operation {
     /**
      * Sends a file to the guest.
      *
-     * <p>A source that ends early still fills the announced size, so the guest gets the reason
-     * and drops the file, as no {@code ok} follows.
+     * <p>Each piece follows its length. The length 0 ends the file early, so the guest drops it
+     * and reads the reason.
      */
     Moved sendFile(String copyId, String name, InputStream source, long size) throws Failure {
         Map<String, Object> header = new LinkedHashMap<>();
@@ -115,28 +115,22 @@ public final class Operation {
         header.put("size_bytes", size);
         MessageDigest digest = Digests.sha256();
         byte[] chunk = new byte[CHUNK_BYTES];
-        Failure broken = null;
         try {
             wire.send(Map.of("download", header));
-            long left = size;
-            while (left > 0) {
-                check();
-                int wanted = (int) Math.min(left, chunk.length);
-                int count = wanted;
-                if (broken == null) {
-                    try {
-                        count = source.read(chunk, 0, wanted);
-                    } catch (IOException error) {
-                        count = -1;
-                    }
-                    if (count < 0) {
-                        broken = Failure.ioFailure("the file could not be read to its end");
-                        chunk = new byte[CHUNK_BYTES];
-                        count = wanted;
-                    }
+            for (long left = size; left > 0; ) {
+                int count;
+                try {
+                    check();
+                    count = read(source, chunk, (int) Math.min(left, chunk.length));
+                } catch (Failure failure) {
+                    wire.writePiece(chunk, 0);
+                    throw failure;
+                }
+                if (count == 0) {
+                    continue;
                 }
                 digest.update(chunk, 0, count);
-                wire.write(chunk, count);
+                wire.writePiece(chunk, count);
                 fileBytesSent.addAndGet(count);
                 left -= count;
             }
@@ -144,23 +138,27 @@ public final class Operation {
             check();
             throw Failure.cancelled();
         }
-        if (broken != null) {
-            throw broken;
-        }
         return new Moved(size, Digests.hex(digest.digest()));
     }
 
-    /**
-     * Takes the file of the guest and checks it against the digest the guest sends.
-     *
-     * <p>A copy that cannot be written still takes every byte, as the guest reads no answer
-     * before it sent them.
-     */
+    private static int read(InputStream source, byte[] chunk, int length) throws Failure {
+        int count;
+        try {
+            count = source.read(chunk, 0, length);
+        } catch (IOException error) {
+            count = -1;
+        }
+        if (count < 0) {
+            throw Failure.ioFailure("the file could not be read to its end");
+        }
+        return count;
+    }
+
+    /** Takes the file of the guest and checks it against the digest the guest sends. */
     Moved receiveFile(OutputStream target, long size) throws Failure {
         MessageDigest digest = Digests.sha256();
         byte[] chunk = new byte[CHUNK_BYTES];
         String sha256;
-        Failure broken = null;
         try {
             wire.send(Map.of("upload", Map.of()));
             // A read ends often enough to see the deadline.
@@ -175,11 +173,9 @@ public final class Operation {
                 }
                 digest.update(chunk, 0, count);
                 try {
-                    if (broken == null) {
-                        target.write(chunk, 0, count);
-                    }
+                    target.write(chunk, 0, count);
                 } catch (IOException error) {
-                    broken = writeFailure(error);
+                    throw writeFailure(error);
                 }
                 left -= count;
             }
@@ -192,9 +188,6 @@ public final class Operation {
         } catch (IOException | IllegalArgumentException error) {
             checkTime();
             throw Failure.cancelled();
-        }
-        if (broken != null) {
-            throw broken;
         }
         return new Moved(size, sha256);
     }

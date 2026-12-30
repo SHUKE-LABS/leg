@@ -15,6 +15,7 @@
     <string name="pairing_new_help">The guest that has the old code can no longer connect.</string>
 
     <string name="notifications_off">Notifications are off. A request that needs your answer fails while this app is not on the screen.</string>
+    <string name="notifications_silenced">Do Not Disturb is on. It can hide a request that needs your answer. To always see one, turn on \"Override Do Not Disturb\" for \"Requests of the guest\".</string>
     <string name="notifications_settings">Open the notification settings</string>
     <string name="log_title">Last requests</string>
     <string name="log_empty">None since the app started.</string>

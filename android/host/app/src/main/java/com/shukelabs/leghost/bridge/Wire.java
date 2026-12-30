@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * One connection of the guest.
@@ -110,8 +111,28 @@ final class Wire implements Closeable {
         return count;
     }
 
-    void write(byte[] chunk, int length) throws IOException {
+    /** Sends the length of a piece of a file and the piece. */
+    void writePiece(byte[] chunk, int length) throws IOException {
+        out.write(ByteBuffer.allocate(4).putInt(length).array());
         out.write(chunk, 0, length);
+    }
+
+    /**
+     * Reads and drops what the guest still sends, until it closes or {@code millis} pass.
+     *
+     * <p>A socket that is closed with unread bytes is reset, and the guest loses the answer.
+     */
+    void finish(long millis) throws IOException {
+        socket.shutdownOutput();
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        byte[] dropped = new byte[MAX_LINE_BYTES];
+        do {
+            long left = TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime());
+            if (left <= 0) {
+                return;
+            }
+            socket.setSoTimeout((int) left);
+        } while (in.read(dropped) >= 0);
     }
 
     /** How long a read waits. */

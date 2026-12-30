@@ -19,11 +19,15 @@ final class FakePlatform implements Platform {
     volatile Access accessAfterRequest = Access.NONE;
     volatile List<Video> videos = new ArrayList<>();
     volatile byte[] content = "a video".getBytes();
+    /** What a file holds, when it is not {@link #content}. */
+    volatile InputStream stream;
     volatile String pickedName = "notes.txt";
     volatile boolean piped;
     volatile boolean screenAvailable = true;
     volatile boolean folderSupported = true;
     volatile boolean writeFails;
+    /** The device has no space for the copy the host stages. */
+    volatile boolean stagingFails;
     volatile boolean deleteFails;
     /** What the user does when a review is shown; it can fail, or wait on the operation. */
     volatile Answer confirm = operation -> {};
@@ -62,7 +66,7 @@ final class FakePlatform implements Platform {
 
     private Source source() {
         calls.add("open");
-        InputStream stream = new ByteArrayInputStream(content);
+        InputStream bytes = stream != null ? stream : new ByteArrayInputStream(content);
         long size = piped ? -1 : content.length;
         return new Source() {
             @Override
@@ -72,7 +76,7 @@ final class FakePlatform implements Platform {
 
             @Override
             public InputStream stream() {
-                return stream;
+                return bytes;
             }
 
             @Override
@@ -103,7 +107,12 @@ final class FakePlatform implements Platform {
         return new Staging() {
             @Override
             public OutputStream write() {
-                return bytes;
+                return stagingFails ? new OutputStream() {
+                    @Override
+                    public void write(int value) throws IOException {
+                        throw new IOException("write failed: ENOSPC (No space left on device)");
+                    }
+                } : bytes;
             }
 
             @Override

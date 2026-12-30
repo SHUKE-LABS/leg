@@ -73,9 +73,25 @@ impl Connection {
         }}));
     }
 
-    /// Announces a file and sends `bytes` of it.
+    /// Answers the request of `frame` with a failure.
+    fn fail(&mut self, frame: &Value, status: &str, reason: &str) {
+        self.send(&json!({"reply": {
+            "version": 1, "nonce": frame["nonce"], "request_id": frame["request_id"],
+            "status": status, "result": null, "error": {"reason": reason, "message": "gone"},
+        }}));
+    }
+
+    /// Announces a file and sends `bytes` of it, in pieces.
     fn download(&mut self, name: &str, size: u64, bytes: &[u8]) {
         self.send(&json!({"download": {"copy_id": COPY_ID, "name": name, "size_bytes": size}}));
+        for piece in bytes.chunks(100_000) {
+            self.piece(piece.len() as u32, piece);
+        }
+    }
+
+    /// Sends a piece of a file behind the length `length`.
+    fn piece(&mut self, length: u32, bytes: &[u8]) {
+        let _ = self.writer.write_all(&length.to_be_bytes());
         let _ = self.writer.write_all(bytes);
     }
 
@@ -310,7 +326,7 @@ fn an_approved_export_is_committed_whole() {
 #[test]
 fn a_transfer_that_breaks_leaves_nothing() {
     type Serve = fn(&mut Connection, &Value);
-    let cases: [(&str, Serve, &str, &str); 8] = [
+    let cases: [(&str, Serve, &str, &str); 10] = [
         (
             "truncated",
             |connection, _| connection.download("clip.mp4", 1000, &[1; 400]),
@@ -368,14 +384,29 @@ fn a_transfer_that_breaks_leaves_nothing() {
             "refused after the bytes",
             |connection, frame| {
                 connection.download("clip.mp4", 4, b"1234");
-                let failure = json!({"reason": "permission_revoked", "message": "gone"});
-                connection.send(&json!({"reply": {
-                    "version": 1, "nonce": frame["nonce"], "request_id": frame["request_id"],
-                    "status": "unavailable", "result": null, "error": failure,
-                }}));
+                connection.fail(frame, "unavailable", "permission_revoked");
             },
             "unavailable",
             "permission_revoked",
+        ),
+        (
+            "ended by the host in the middle",
+            |connection, frame| {
+                connection.download("clip.mp4", 1000, &[1; 400]);
+                connection.piece(0, &[]);
+                connection.fail(frame, "error", "timeout");
+            },
+            "error",
+            "timeout",
+        ),
+        (
+            "a piece past the end",
+            |connection, _| {
+                connection.download("clip.mp4", 1000, &[1; 400]);
+                connection.piece(601, &[1; 601]);
+            },
+            "error",
+            "host_protocol_violation",
         ),
     ];
     for (name, serve, status, reason) in cases {
@@ -482,6 +513,23 @@ fn an_exported_copy_reaches_the_host_whole() {
     let (bytes, trailer) = received.recv().unwrap();
     assert_eq!(bytes, content());
     assert_eq!(trailer["sha256"], sha256_hex(&content()));
+}
+
+#[test]
+fn an_answer_in_the_middle_of_an_upload_is_read() {
+    let guest = Guest::new(approved(|connection, frame| {
+        connection.send(&json!({"upload": {}}));
+        connection.reader.read_exact(&mut [0; 1000]).unwrap();
+        connection.fail(frame, "error", "timeout");
+        connection.closed();
+    }));
+    // More than the socket holds, so the guest is still sending.
+    guest.put("clip.mp4", &vec![7; 32 << 20]);
+    let token = guest.approve("files.export", &file_export());
+    let answer = guest.ask("files.export", &file_export(), Some(&token));
+    assert_failure(&answer, "error", "timeout");
+    // The bridge says "gone" only when it read the answer of the host.
+    assert_eq!(answer["error"]["message"], "gone", "{answer}");
 }
 
 #[test]

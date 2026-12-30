@@ -447,6 +447,8 @@ fn not_nonblocking(error: std::io::Error) -> ConnectionError {
 }
 
 /// Waits until a nonblocking host socket is ready, or until `wait` elapses.
+///
+/// The socket is polled at least once, so a zero `wait` only looks.
 #[cfg(unix)]
 fn wait_for_socket(
     stream: &impl AsRawFd,
@@ -459,9 +461,6 @@ fn wait_for_socket(
             return Err(ConnectionError::Cancelled);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
         let timeout = remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
         let mut descriptor = libc::pollfd {
             fd: stream.as_raw_fd(),
@@ -574,6 +573,11 @@ impl<S: std::io::Read + std::io::Write + AsRawFd> StreamConnection<S> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the host sent something, or closed.
+    pub(super) fn has_input(&self) -> Result<bool, ConnectionError> {
+        Ok(!self.buffer.is_empty() || wait_for_socket(&self.stream, libc::POLLIN, Duration::ZERO)?)
     }
 
     /// Reads the bytes that arrive within `wait` into `chunk`.
