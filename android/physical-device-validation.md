@@ -74,6 +74,28 @@ Before the uninstall, the script also ran in the Play build
 5.1.107.80. The setup passed in 34 s and the repeat in 6 s, with no workaround,
 and one turn with the `write` tool completed. The other items were not run there.
 
+## The update to leg 0.58.0
+
+The sections above are from the run with leg 0.56.13. 0.58.0 is the first release
+with `leg-bridge` in the arm64 archive. This run covers the new pin only.
+
+| What | Value |
+| --- | --- |
+| Date | 2026-12-30 (UTC) |
+| Phone | the Pixel 2 above, with the same Termux, and the guest of that run with leg 0.56.13 and one session |
+| leg | v0.58.0 `aarch64-unknown-linux-musl`, 6262990 bytes, `4d86e7e3e19838b4ee413eb442dc8808a48381a3e95b653b616a048dc4e6997c` |
+| App | a debug build of `android/host` |
+
+| Item | Result | The evidence of the run |
+| --- | --- | --- |
+| `pair` with the old pin | pass | exit 0, with the warning that the guest has no `leg-bridge` |
+| `install` with the old pin | pass | exit 0 in 12 s with the download: `leg 0.58.0`, five binaries `OK`. The digests of the 7 files in the guest home, the session included, were the same before and after, and the pairing file was still there |
+| `reset`, then `install` | pass | exit 0 in 13 s with both archives in the cache: `leg 0.58.0`, five binaries `OK` |
+| `verify` | pass | exit 0, `leg-bridge: OK` |
+| Repeat | pass | exit 0 in 7 s, no step done again |
+| `pair` in the new guest | pass | exit 0, no warning |
+| `media.search` from the new guest | pass | `ok`, `full`; with `limit` 1 the longest of three videos, 42 s |
+
 ## The LegHost app
 
 | What | Value |

@@ -70,6 +70,11 @@ upgrades. When an upgraded package has a new configuration file, yours stays.
 interrupted setup and ends with `verify`, which checks the architecture, the
 Alpine release, both digests, the binaries, `leg --version` and bash.
 
+When a newer script pins another leg version, download the script again and run
+`install`: it updates leg in the guest and keeps your sessions. A guest from the
+script with leg 0.56.13 has no `leg-bridge`, and `pair` warns about it; this update
+adds it.
+
 ### Offline
 
 The two downloads stay in `~/.cache/leg-android`. Without the network, a complete
@@ -142,16 +147,6 @@ cannot update it: uninstall the app first.
    code is not shown.
 4. Log in to the guest again. The variable `LEG_BRIDGE_HOST_PAIRING` is set in a
    login shell only.
-
-The leg version that `setup-guest.sh` pins has no `leg-bridge` yet
-([#453](https://github.com/SHUKE-LABS/leg/issues/453)), and `pair` warns about it.
-Download `leg-<version>-aarch64-unknown-linux-musl.tar.gz` of a
-[release](https://github.com/SHUKE-LABS/leg/releases) after 0.57.0, and add it:
-
-```bash
-proot-distro login --isolated leg-alpine -- \
-  tar xzof - -C /usr/local/bin leg-bridge < leg-<version>-aarch64-unknown-linux-musl.tar.gz
-```
 
 Test it in the guest. The longest video of the device comes first:
 
