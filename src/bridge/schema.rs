@@ -8,7 +8,7 @@
 //! at any depth.
 //!
 //! The host checks the same rules again (`ios/LegHost/BridgeListener.swift`,
-//! `android/host/app/src/main/java/com/shukelabs/leghost/bridge/Requests.java`),
+//! `android/host/app/src/main/java/com/shukelabs/leghost/bridge/Capabilities.java`),
 //! with one addition the guest cannot make without Unicode tables: a file
 //! name must already be NFC.
 
