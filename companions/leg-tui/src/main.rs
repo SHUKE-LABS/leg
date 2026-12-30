@@ -54,6 +54,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const WARNING: &str = "Leg can run shell commands and modify files as your OS user. The workspace is its working directory, not a sandbox.";
+/// Footer for a failed start; the conversation area shows the whole reason.
+const START_ERROR_STATUS: &str = "Turn not started; the reason is above.";
 const WARNING_ACK_KEY: &str = "tui_first_run_warning_acknowledged";
 const MIN_TERMINAL_COLUMNS: u16 = 48;
 const MIN_TERMINAL_ROWS: u16 = 24;
@@ -612,6 +614,9 @@ struct ConversationState {
     status: String,
     /// Copy of `status` when it was set as a blocked reason; any plain reassignment de-blocks.
     blocking_status: Option<String>,
+    /// Why the latest send did not start a turn, shown after the transcript
+    /// until the next send.
+    start_error: Option<String>,
     active_tool: Option<String>,
     turn_status: TurnStatus,
     started_at: Option<Instant>,
@@ -713,6 +718,7 @@ impl ConversationState {
             transcript_rows_cache: TranscriptRowsCache::default(),
             status: "Choose a workspace".to_string(),
             blocking_status: None,
+            start_error: None,
             active_tool: None,
             turn_status: TurnStatus::Idle,
             started_at: None,
@@ -2941,10 +2947,7 @@ impl App {
             {
                 self.retry_selected_turn();
             }
-            KeyCode::Char('w' | 'W')
-                if self.workspace.is_none()
-                    || !self.workspace.as_ref().is_some_and(|path| path.is_dir()) =>
-            {
+            KeyCode::Char('w' | 'W') if !self.has_workspace() => {
                 let id = self.session_id.clone().or_else(|| self.draft_id.clone());
                 if let Some(id) = id {
                     self.begin_workspace_replacement(&id);
@@ -3270,7 +3273,7 @@ impl App {
             );
             return;
         }
-        if !self.workspace.as_ref().is_some_and(|path| path.is_dir()) {
+        if !self.has_workspace() {
             self.set_blocking_status(
                 "Recorded workspace is unavailable. Press W to choose a replacement.",
             );
@@ -3397,6 +3400,7 @@ impl App {
             .session_id
             .clone()
             .unwrap_or_else(|| draft_id.to_string());
+        self.start_error = None;
         let is_retry = retry.is_some();
         let (started, display_prompt) = match retry {
             Some(intent) => (
@@ -3410,7 +3414,7 @@ impl App {
                     SessionInterface::Tui,
                     blocks.clone(),
                 ) {
-                    self.set_blocking_status(format!("Could not save the prompt draft: {error}"));
+                    self.fail_start(format!("Could not save the prompt draft: {error}"));
                     return;
                 }
                 if !self.claim_submission(&record_id, &blocks) {
@@ -3428,7 +3432,7 @@ impl App {
         let turn = match started {
             Ok(turn) => turn,
             Err(error) => {
-                self.set_blocking_status(format!("Could not start the turn: {error}"));
+                self.fail_start(format!("Could not start the turn: {error}"));
                 return;
             }
         };
@@ -3460,9 +3464,22 @@ impl App {
             Err(error) => {
                 let _ = stop_handle.stop();
                 self.settle_submission();
-                self.set_blocking_status(format!("Could not observe the turn: {error}"));
+                self.fail_start(format!("Could not observe the turn: {error}"));
             }
         }
+    }
+
+    /// Reports a send that started no turn: the whole reason goes after the
+    /// transcript, and the footer points at it.
+    fn fail_start(&mut self, reason: String) {
+        self.start_error = Some(reason);
+        self.scroll_to_newest();
+        self.set_blocking_status(START_ERROR_STATUS);
+    }
+
+    /// Whether the view has a workspace directory that still exists.
+    fn has_workspace(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|path| path.is_dir())
     }
 
     /// Records this draft send under a request identity. The identity is
@@ -3496,7 +3513,7 @@ impl App {
             }
             Err(error) => {
                 self.submission = None;
-                self.set_blocking_status(format!("Could not record the send: {error}"));
+                self.fail_start(format!("Could not record the send: {error}"));
                 false
             }
         }
@@ -4746,7 +4763,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     match app.screen {
         Screen::Workspace => draw_workspace(frame, app),
-        Screen::Warning => draw_warning(frame, app.use_color),
+        Screen::Warning => draw_warning(frame, app),
         Screen::Conversation => draw_conversation(frame, app),
         Screen::SessionPicker => draw_session_picker(frame, app),
         Screen::Search => draw_search(frame, app),
@@ -4799,31 +4816,16 @@ fn draw_workspace(frame: &mut Frame<'_>, app: &App) {
     ));
 }
 
-fn draw_warning(frame: &mut Frame<'_>, use_color: bool) {
-    let terminal_area = frame.area();
-    let area = if terminal_area.height < 32 {
-        dialog_rect(96, 92, terminal_area)
-    } else {
-        dialog_rect(96, 46, terminal_area)
-    };
-    let lines = vec![
-        warning_line(use_color),
+fn draw_warning(frame: &mut Frame<'_>, app: &App) {
+    let area = dialog_rect(96, 46, frame.area());
+    let width = area.width.saturating_sub(2) as usize;
+    let mut lines = vec![warning_line(app.use_color), Line::from("")];
+    lines.extend(warning_workspace_rows(app, width));
+    lines.extend([
         Line::from(""),
         Line::from("Press Enter to acknowledge and open the composer."),
         Line::from("Press Esc to choose another workspace."),
-        Line::from(""),
-        Line::from(
-            "Composer: Enter sends; Alt-Enter/Ctrl-J insert a newline; arrows, Home/End, Backspace/Delete edit.",
-        ),
-        Line::from("Ctrl-Z undo; Ctrl-Y redo. Ctrl-C stops a turn or exits when idle."),
-        Line::from(
-            "F1 help; F2/Ctrl-P actions; F3 sessions; Ctrl-F search; F4 inspect; F5 copy; F6 export.",
-        ),
-        Line::from("PageUp/PageDown move by transcript rows; Ctrl-End follows new text."),
-        Line::from(
-            "Bracketed paste preserves Unicode and lines; other control characters are removed.",
-        ),
-    ];
+    ]);
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(Text::from(lines))
@@ -4835,6 +4837,19 @@ fn draw_warning(frame: &mut Frame<'_>, use_color: bool) {
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// The workspace on at most two rows. A longer path keeps its end.
+fn warning_workspace_rows(app: &App, width: usize) -> Vec<Line<'static>> {
+    let label = "Workspace: ";
+    let path = app
+        .workspace
+        .as_deref()
+        .map(|path| sanitize::terminal_safe_text(&path.display().to_string()))
+        .unwrap_or_else(|| "(not set)".to_string());
+    // A row of wide characters can leave one column unused.
+    let room = (width.saturating_sub(1) * 2).saturating_sub(label.len());
+    wrap_transcript(&format!("{label}{}", tail_to_width(&path, room)), width)
 }
 
 fn warning_line(use_color: bool) -> Line<'static> {
@@ -5323,6 +5338,17 @@ fn narrow_header_rows(
     ]
 }
 
+fn start_error_rows(app: &App, width: usize) -> Vec<Line<'static>> {
+    let Some(reason) = &app.start_error else {
+        return Vec::new();
+    };
+    let style = transcript_style(TranscriptBlockKind::Error, app.use_color);
+    wrap_phrases(&sanitize::terminal_safe_text(reason), width)
+        .into_iter()
+        .map(|row| Line::styled(row, style))
+        .collect()
+}
+
 fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     let frame_area = frame.area();
     let composer_width = frame_area.width.saturating_sub(2).max(1) as usize;
@@ -5502,9 +5528,9 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
 
     let transcript_area = body[transcript_index];
     let transcript_height = transcript_area.height.saturating_sub(2).max(1) as usize;
-    let transcript_len = app.transcript.len();
     let transcript_width = transcript_area.width.saturating_sub(2).max(1) as usize;
-    let (rebuilt_turns, built_rows, total_rows) = {
+    let error_rows = start_error_rows(app, transcript_width);
+    let (rebuilt_turns, built_rows, cached_rows) = {
         let view = &mut app.view;
         let transcript = &view.transcript;
         let (rebuilt_turns, built_rows) =
@@ -5524,6 +5550,8 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         .render_counters
         .transcript_rows_built
         .saturating_add(built_rows as u64);
+    // The start error scrolls with the transcript, as its last rows.
+    let total_rows = cached_rows + error_rows.len();
     let max_scroll = total_rows.saturating_sub(transcript_height);
     app.transcript_max_scroll = max_scroll;
     app.transcript_page_rows = transcript_height;
@@ -5553,12 +5581,16 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         .inspector_turn
         .min(app.transcript.len().saturating_sub(1));
     let end_row = (start_row + transcript_height).min(total_rows);
-    let wrapped_transcript = if transcript_len == 0 {
-        wrap_transcript(
-            "Choose a workspace, acknowledge the warning, then send a prompt with Enter.",
-            transcript_width,
-        )
+    let wrapped_transcript = if total_rows == 0 {
+        let hint = if app.has_workspace() {
+            "Type a message and press Enter to send it."
+        } else {
+            "Press W to choose a workspace."
+        };
+        vec![Line::from(hint)]
     } else {
+        let visible_errors =
+            start_row.saturating_sub(cached_rows)..end_row.saturating_sub(cached_rows);
         app.view
             .transcript_rows_cache
             .rows_in_range(start_row, end_row)
@@ -5571,9 +5603,10 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
                     app.use_color,
                 )
             })
+            .chain(error_rows[visible_errors].iter().cloned())
             .collect()
     };
-    let transcript_title = if transcript_len == 0 {
+    let transcript_title = if total_rows == 0 {
         "Conversation".to_string()
     } else if app.transcript_new_content && narrow {
         format!(
@@ -8644,7 +8677,11 @@ mod narrow_layout_tests {
 
     /// The 48x24 screen as one string: borders dropped, wrapped rows joined.
     fn flat(app: &mut App) -> String {
-        rows(app, 48, 24)
+        flat_at(app, 48)
+    }
+
+    fn flat_at(app: &mut App, columns: u16) -> String {
+        rows(app, columns, 24)
             .join(" ")
             .replace(['│', '─', '┌', '┐', '└', '┘'], " ")
             .split_whitespace()
@@ -8674,6 +8711,139 @@ mod narrow_layout_tests {
             text: answer.to_string(),
         });
         turn
+    }
+
+    const CREDENTIAL_ERROR: &str = "Could not start the turn: error: configuration error: no Anthropic credential set: set one of ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN";
+
+    #[test]
+    fn the_first_screen_is_the_warning_the_workspace_and_two_choices() {
+        let mut fixture = fixture("first-screen");
+        let long = fixture.workspace.join("deep/".repeat(60)).join("the-end");
+        let app = &mut fixture.app;
+        app.screen = Screen::Warning;
+        for columns in [80, 48] {
+            app.workspace = Some("/work/project".into());
+            let screen = flat_at(app, columns);
+            assert_shows(
+                &screen,
+                &[
+                    "Before your first turn",
+                    WARNING,
+                    "Workspace: /work/project",
+                    "Press Enter to acknowledge and open the composer.",
+                    "Press Esc to choose another workspace.",
+                ],
+            );
+            for key in ["Ctrl", "Alt", "F1", "F2", "PageUp", "Composer"] {
+                assert!(!screen.contains(key), "{key} in {screen}");
+            }
+
+            app.workspace = Some(long.clone());
+            let screen = flat_at(app, columns);
+            assert_shows(
+                &screen,
+                &[
+                    "Workspace: …",
+                    "the-end",
+                    "Press Esc to choose another workspace.",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_conversation_says_what_to_do_now() {
+        let mut fixture = fixture("empty-hint");
+        let app = &mut fixture.app;
+        let workspace = app.workspace.clone();
+        for columns in [80, 48] {
+            app.workspace = workspace.clone();
+            let screen = flat_at(app, columns);
+            assert_shows(&screen, &["Type a message and press Enter to send it."]);
+            assert!(!screen.contains("acknowledge"), "{screen}");
+            assert!(!screen.contains("Choose a workspace"), "{screen}");
+            for missing in [None, Some("/no/such/workspace".into())] {
+                app.workspace = missing;
+                let screen = flat_at(app, columns);
+                assert_shows(&screen, &["Press W to choose a workspace."]);
+                assert!(!screen.contains("Type a message"), "{screen}");
+            }
+        }
+        app.handle_key(key(KeyCode::Char('w')));
+        assert!(app.screen == Screen::Workspace);
+    }
+
+    #[test]
+    fn a_start_error_is_shown_whole_until_the_next_send() {
+        let mut fixture = fixture("start-error");
+        let app = &mut fixture.app;
+        type_text(app, "hello");
+        app.fail_start(CREDENTIAL_ERROR.to_string());
+        for columns in [80, 48] {
+            let screen = flat_at(app, columns);
+            assert_shows(
+                &screen,
+                &[
+                    CREDENTIAL_ERROR,
+                    "hello",
+                    "Turn not started; the reason is above.",
+                ],
+            );
+            assert!(!screen.contains("Type a message"), "{screen}");
+        }
+
+        app.transcript.push(answered_turn("earlier", "an answer"));
+        app.transcript_follow_tail = false;
+        app.fail_start(CREDENTIAL_ERROR.to_string());
+        for columns in [80, 48] {
+            assert_shows(
+                &flat_at(app, columns),
+                &["You: earlier", "an answer", CREDENTIAL_ERROR],
+            );
+        }
+
+        // The next send replaces the reason; an unknown record fails before leg starts.
+        app.draft_id = Some("draft-unknown".to_string());
+        app.start_prompt("hello".to_string(), None);
+        let screen = flat(app);
+        assert_shows(&screen, &["Could not save the prompt draft: "]);
+        assert!(!screen.contains(CREDENTIAL_ERROR), "{screen}");
+    }
+
+    #[test]
+    fn paging_reaches_every_word_of_a_long_start_error() {
+        let mut fixture = fixture("start-error-paging");
+        let app = &mut fixture.app;
+        app.transcript.push(answered_turn("earlier", "an answer"));
+        for line in ["one", "two", "three", "four"] {
+            type_text(app, line);
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        }
+        let words = (0..120)
+            .map(|number| format!("w{number:03}"))
+            .collect::<Vec<_>>();
+        app.fail_start(words.join(" "));
+
+        let tail = flat(app);
+        assert_shows(&tail, &["w119"]);
+        assert!(!tail.contains("w000"), "the error needs paging: {tail}");
+        let mut seen = tail;
+        while app.transcript_scroll > 0 {
+            let before = app.transcript_scroll;
+            app.handle_key(key(KeyCode::PageUp));
+            seen.push_str(&flat(app));
+            assert!(app.transcript_scroll < before, "PageUp did not move");
+        }
+        assert_shows(&seen, &["You: earlier", "an answer"]);
+        for word in &words {
+            assert!(seen.contains(word), "{word} was never on screen");
+        }
+
+        while !app.transcript_follow_tail {
+            app.handle_key(key(KeyCode::PageDown));
+            rows(app, 48, 24);
+        }
+        assert_shows(&flat(app), &["w119"]);
     }
 
     #[test]
@@ -8732,7 +8902,6 @@ mod narrow_layout_tests {
                 WARNING,
                 "Press Enter to acknowledge and open the composer.",
                 "Press Esc to choose another workspace.",
-                "other control characters are removed.",
             ],
         );
         app.handle_key(key(KeyCode::Enter));

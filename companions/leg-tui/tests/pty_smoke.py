@@ -42,6 +42,7 @@ PROMPT = "?typed line\nfirst line: 中文\nsecond: 👩‍👩‍👧‍👦 e\u
 NEXT_DRAFT = "next draft"
 EXCHANGE_SCHEMA = "baton.exchange/v1"
 WARNING_ACK_KEY = "tui_first_run_warning_acknowledged"
+FIRST_SCREEN_LAST_LINE = "Press Esc to choose another workspace."
 LIVE_TEXT = "The first live text is visible."
 STOP_LIVE_TEXT = "Request 2: The first live text is visible."
 NEGATIVE_LIVE_TEXT = "Request 3: The first live text is visible."
@@ -235,6 +236,16 @@ def read_until_not_contains(
             continue
         if chunk:
             capture.feed(chunk)
+
+
+def read_until_first_screen(
+    master_fd: int, child: subprocess.Popen[bytes], capture: TerminalCapture
+) -> None:
+    """Waits for the whole first screen. A read can end inside a frame, so text
+    below the warning may arrive after it."""
+    read_until(master_fd, child, capture, WARNING)
+    read_until(master_fd, child, capture, FIRST_SCREEN_LAST_LINE)
+    assert "Press Enter to acknowledge" in capture.text(), capture.text()
 
 
 def read_until_rows_change(
@@ -746,25 +757,16 @@ def start_prompt(
     exercise_keyboard: bool = False,
 ) -> None:
     # The TUI was launched from `workspace`; a first run skips the workspace form.
-    read_until(master_fd, child, capture, WARNING)
+    read_until_first_screen(master_fd, child, capture)
     assert "Path:" not in capture.text(), capture.text()
     if exercise_keyboard:
-        drain_for(master_fd, capture, 0.1, child)
-        first_run_help = capture.text()
-        for hint in (
-            "Enter sends",
-            "Alt-Enter/Ctrl-J insert a newline",
-            "F1 help",
-            "F2/Ctrl-P actions",
-            "F3 sessions",
-            "Ctrl-F search",
-            "F4 inspect",
-            "F5 copy",
-            "F6 export",
-            "PageUp/PageDown move by transcript rows",
-        ):
-            assert hint in first_run_help, (
-                f"first-run help omitted {hint!r}: {first_run_help[-1800:]!r}"
+        first_screen = capture.text()
+        # A long path wraps inside a word, so the rows are joined without spaces.
+        joined = "".join(first_screen.replace("│", " ").split())
+        assert f"Workspace:{workspace.resolve()}" in joined, first_screen
+        for hint in ("Ctrl-", "Alt-Enter", "F1 ", "F2", "PageUp"):
+            assert hint not in first_screen, (
+                f"the first screen lists the key {hint!r}: {first_screen!r}"
             )
     before_ack = request_status(status_url)
     assert before_ack["requests"] == expected_requests, before_ack
@@ -1270,7 +1272,7 @@ def launch_conversation(
     master_fd, slave_fd, child, initial_termios = spawn_in_pty(command, env, cwd=workspace)
     capture = TerminalCapture(rows=DEFAULT_ROWS, columns=DEFAULT_COLUMNS)
     try:
-        read_until(master_fd, child, capture, WARNING)
+        read_until_first_screen(master_fd, child, capture)
         os.write(master_fd, b"\r")
         read_until(master_fd, child, capture, "Idle")
         return master_fd, slave_fd, child, initial_termios, capture
@@ -2587,8 +2589,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
             assert workspace_path_text(output) == str(missing_workspace), output.text()
             os.write(master_fd, b"\x7f" * (len(str(missing_workspace)) + 2))
             os.write(master_fd, str(replacement_workspace).encode() + b"\r")
-            read_until(master_fd, child, output, WARNING)
-            assert "Press Enter to acknowledge" in output.text(), output.text()
+            read_until_first_screen(master_fd, child, output)
             os.write(master_fd, b"\x1b")
             read_until_not_contains(master_fd, child, output, WARNING)
             read_until(master_fd, child, output, "Choose a workspace")
@@ -2609,8 +2610,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
             )
             assert workspace_path_text(output) == str(second_replacement_workspace), output.text()
             os.write(master_fd, b"\r")
-            read_until(master_fd, child, output, WARNING)
-            assert "Press Enter to acknowledge" in output.text(), output.text()
+            read_until_first_screen(master_fd, child, output)
             os.write(master_fd, b"\r")
             read_until_not_contains(master_fd, child, output, WARNING)
             read_until(master_fd, child, output, "Beta  |  model:")
@@ -2731,8 +2731,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
             )
             # A picker-created session starts in the launch directory.
             os.write(master_fd, b"n")
-            read_until(master_fd, child, output, WARNING)
-            assert "Press Enter to acknowledge" in output.text(), output.text()
+            read_until_first_screen(master_fd, child, output)
             blocked_prompt = "This must not be sent before warning acknowledgement"
             os.write(master_fd, blocked_prompt.encode() + b"\x13")
             drain_for(master_fd, output, 0.15, child)
@@ -3865,7 +3864,11 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             while True:
                 drain_for(master_fd, output, 0.1, child)
                 warning_screen = terminal_screen_text(bytes(output), 24, 80)
-                if screen_contains(warning_screen, WARNING) or time.monotonic() >= deadline:
+                complete = (
+                    screen_contains(warning_screen, WARNING)
+                    and FIRST_SCREEN_LAST_LINE in warning_screen
+                )
+                if complete or time.monotonic() >= deadline:
                     break
             assert screen_contains(warning_screen, WARNING), (
                 f"first-run warning clipped at 80x24: {warning_screen!r}"
@@ -4175,6 +4178,54 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 os.close(slave_fd)
             stop_fixture(fixture)
 
+def run_start_error_smoke(args: argparse.Namespace) -> None:
+    """Without a credential the whole start error is on screen, not only its start."""
+    expected = (
+        "Could not start the turn: error: configuration error: no Anthropic credential set: "
+        "set one of ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN"
+    )
+    for columns in (80, 48):
+        with tempfile.TemporaryDirectory(prefix="leg-tui-start-error-pty-") as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            env = os.environ.copy()
+            for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+                env.pop(name, None)
+            env.update(
+                {
+                    "HOME": str(root),
+                    "LEG_PROVIDER": "anthropic",
+                    "LEG_UI_STATE_DIR": str(root / "state"),
+                    "LEG_SESSION_DIR": str(root / "sessions"),
+                }
+            )
+            command = [
+                str(Path(args.tui_bin).resolve()),
+                "--leg-bin",
+                str(Path(args.leg_bin).resolve()),
+                "--supervisor-bin",
+                str(Path(args.supervisor_bin).resolve()),
+            ]
+            master_fd, slave_fd, child, _ = spawn_in_pty(
+                command, env, rows=24, columns=columns, cwd=workspace
+            )
+            output = TerminalCapture(rows=24, columns=columns)
+            try:
+                read_until_first_screen(master_fd, child, output)
+                os.write(master_fd, b"\r")
+                read_until(master_fd, child, output, "Type a message and press Enter to send it.")
+                os.write(master_fd, b"hello\r")
+                read_until(master_fd, child, output, "Turn not started; the reason is above.")
+                screen = output.text()
+                assert screen_contains(screen, expected), screen
+                assert "hello" in screen, screen
+            finally:
+                kill_owned_process_group(child)
+                os.close(master_fd)
+                os.close(slave_fd)
+
+
 def run_signal_smoke(args: argparse.Namespace) -> None:
     repository = Path(__file__).resolve().parents[2]
     fixture_path = repository / "trials" / "fake_provider.py"
@@ -4443,6 +4494,7 @@ def main() -> None:
     run_windowed_history_smoke(args)
     run_tool_summary_smoke(args)
     run_resize_and_non_tty_smoke(args)
+    run_start_error_smoke(args)
     run_signal_smoke(args)
     run_color_policy_smoke(args)
     print("leg-tui native Linux/macOS PTY smoke passed")
