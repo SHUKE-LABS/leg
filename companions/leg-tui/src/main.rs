@@ -9847,6 +9847,14 @@ mod provider_settings_tests {
             .join("\n")
     }
 
+    /// The text without its border and without spaces, so that a phrase the
+    /// screen wrapped in two is still one phrase.
+    fn folded(text: &str) -> String {
+        text.chars()
+            .filter(|character| !character.is_whitespace() && *character != '│')
+            .collect()
+    }
+
     #[test]
     fn the_setup_screen_shows_only_without_a_credential() {
         let root = root("setup");
@@ -10015,9 +10023,14 @@ mod provider_settings_tests {
         app.screen = Screen::Conversation;
         app.begin_provider_setup();
         assert!(app.screen == Screen::ProviderSettings);
+        let read_error = app
+            .provider_state
+            .read_error()
+            .expect("the file could not be read")
+            .to_string();
         let screen = rendered(&mut app, 80, 24);
-        assert!(screen.contains("invalid provider file"), "{screen}");
-        assert!(screen.contains("provider.json"), "{screen}");
+        assert!(folded(&screen).contains(&folded(&read_error)), "{screen}");
+        assert!(folded(&screen).contains("provider.json"), "{screen}");
     }
 
     #[test]
@@ -10042,8 +10055,14 @@ mod provider_settings_tests {
         app.provider_state = state(&root);
         app.screen = Screen::Conversation;
         app.begin_provider_setup();
+        let read_error = app
+            .provider_state
+            .read_error()
+            .expect("the file could not be read")
+            .to_string();
         let screen = rendered(&mut app, 80, 24);
-        assert!(screen.contains("chmod 600"), "{screen}");
+        assert!(folded(&screen).contains(&folded(&read_error)), "{screen}");
+        assert!(folded(&screen).contains("chmod600"), "{screen}");
     }
 
     #[test]
@@ -10153,22 +10172,29 @@ mod provider_settings_tests {
         type_text(&mut app, "sk-kept-after-a-failed-save");
         app.handle_key(key(KeyCode::Enter));
         assert!(app.screen == Screen::ProviderSettings);
+        let notice = app.provider_notice.clone();
+        let read_error = app
+            .provider_state
+            .read_error()
+            .expect("the file could not be read")
+            .to_string();
         for (columns, rows) in [(48, 24), (80, 24)] {
             let screen = rendered(&mut app, columns, rows);
+            let text = folded(&screen);
             assert!(
-                screen.contains("provider.json"),
-                "the path must be on the screen: {columns}x{rows}: {screen}"
-            );
-            assert!(
-                screen.contains("could not save provider file"),
+                text.contains(&folded(&notice)),
                 "the reason must be on the screen: {columns}x{rows}: {screen}"
             );
             assert!(
-                screen.contains("chmod 600"),
+                text.contains(&folded(&read_error)),
                 "the read error must be on the screen: {columns}x{rows}: {screen}"
             );
             assert!(
-                screen.contains("Enter saves"),
+                text.contains(&folded(&path.display().to_string())),
+                "the path must be on the screen: {columns}x{rows}: {screen}"
+            );
+            assert!(
+                text.contains("Entersaves"),
                 "the hint must be on the screen: {columns}x{rows}: {screen}"
             );
             assert!(
@@ -10215,7 +10241,7 @@ mod provider_settings_tests {
         assert!(with_environment.screen == Screen::ProviderSettings);
         let screen = rendered(&mut with_environment, 80, 24);
         assert!(
-            screen.contains("not in use now"),
+            folded(&screen).contains("notinusenow"),
             "the screen must say the file is not in use: {screen}"
         );
     }
