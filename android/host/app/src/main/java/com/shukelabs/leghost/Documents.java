@@ -29,6 +29,8 @@ final class Documents {
      * rename a file, so no partial file has the final name or is left behind.
      */
     private static final String STORAGE_AUTHORITY = "com.android.externalstorage.documents";
+    /** The storage of the device, as the picker names it. */
+    static final Uri STORAGE_ROOT = DocumentsContract.buildRootUri(STORAGE_AUTHORITY, "primary");
 
     private final ContentResolver resolver;
 

@@ -67,7 +67,9 @@ case "$1" in
             "bash -lc printf ready") [[ -f "${root}/bash" ]] && printf ready ;;
             "tar "*) tar xzf - -C "${root}/usr/local/bin" ;;
             "sh -c command -v bash") [[ -f "${root}/bash" ]] ;;
-            "sh -c "*) sh -c "$(sed "s#/etc/leg-android#${root}/etc/leg-android#g; s#/usr/local/bin#${root}/usr/local/bin#g" <<<"$3")" ;;
+            "sh -c command -v leg-bridge") [[ -f "${root}/usr/local/bin/leg-bridge" ]] ;;
+            "sh -c "*) sh -c "$(sed "s#/etc/leg-android#${root}/etc/leg-android#g; s#/usr/local/bin#${root}/usr/local/bin#g
+                s#/root/.config#${root}/root/.config#g; s#/etc/profile.d#${root}/etc/profile.d#g" <<<"$3")" ;;
             *) echo "unexpected guest command: $*" >&2; exit 91 ;;
         esac ;;
     *) exit 92 ;;
@@ -113,8 +115,32 @@ echo changed >"${STATE}/containers/leg-alpine/usr/local/bin/leg-tui"
 setup 1 verify
 prints "a leg binary changed"
 
+CASE=pair
+guest="${STATE}/containers/leg-alpine"
+code="leg1-40123-$(printf 'ab%.0s' {1..32})"
+: >"${STATE}/calls"
+for wrong in "" "leg1-40123-abcd" "${code}0" "leg2${code#leg1}" "${code};reboot"; do
+    setup 1 pair <<<"${wrong}"
+    prints "not a pairing code"
+done
+[[ ! -e "${guest}/root" ]] || fail "a wrong code was written"
+setup 0 pair <<<"${code}"
+prints "has no leg-bridge"
+[[ "$(cat "${guest}/root/.config/leg/bridge-pairing")" == "${code}" ]] || fail "the code is not in the guest"
+[[ "$(stat -c %a "${guest}/root/.config/leg/bridge-pairing")" == 600 ]] || fail "others can read the code"
+grep -Fq "LEG_BRIDGE_HOST_PAIRING=" "${guest}/etc/profile.d/leg-bridge.sh" || fail "a login does not find the code"
+! grep -Fq "${code}" "${WORK}/out" "${STATE}/calls" || fail "the code is in the output or in an argument"
+touch "${guest}/usr/local/bin/leg-bridge"
+setup 0 pair <<<"${code/40123/40124}"
+! grep -Fq "has no leg-bridge" "${WORK}/out" || fail "a warning without a reason"
+grep -Fq 40124 "${guest}/root/.config/leg/bridge-pairing" || fail "the new code did not replace the old one"
+setup 0 unpair
+[[ -z "$(find "${guest}/root" "${guest}/etc/profile.d" -type f)" ]] || fail "unpair left the code"
+
 CASE=reset
 setup 0 reset
+setup 1 pair <<<"${code}"
+prints "is not installed"
 [[ ! -e "${STATE}/containers/leg-alpine" ]] || fail "reset left the guest"
 [[ -d "${STATE}/containers/user-guest" ]] || fail "reset removed another guest"
 [[ "$(cat "${STATE}/home/user-file")" == keep ]] || fail "reset changed the Termux home"

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
 import android.text.format.Formatter;
 import android.widget.ProgressBar;
 import com.shukelabs.leghost.bridge.Platform;
@@ -76,7 +77,10 @@ public final class RequestActivity extends Activity {
             }
             case PICK_FOLDER -> {
                 views.title(getString(R.string.waiting_folder));
-                pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE));
+                // The picker would open the last folder again, and Android 11 shows no button to
+                // use it there. It starts at the top of the storage of the device instead.
+                pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(
+                        DocumentsContract.EXTRA_INITIAL_URI, Documents.STORAGE_ROOT));
             }
             case COPY -> {
                 views.title(getString(R.string.copying));
