@@ -1,7 +1,8 @@
 # Physical device validation
 
-The record of one run of the [Android guide](README.md) on a physical phone. It
-names no serial number, no account and no local path.
+The record of the runs of the [Android guide](README.md) on a physical phone: the
+guest first, then [the LegHost app](#the-leghost-app). It names no serial number, no
+account and no local path.
 
 ## The device and the versions
 
@@ -72,3 +73,52 @@ Before the uninstall, the script also ran in the Play build
 `googleplay.2026.10.09` on the same phone, with PRoot-Distro 5.3.0 and proot
 5.1.107.80. The setup passed in 34 s and the repeat in 6 s, with no workaround,
 and one turn with the `write` tool completed. The other items were not run there.
+
+## The LegHost app
+
+| What | Value |
+| --- | --- |
+| Date | 2026-12-30 (UTC+13) |
+| Phone | the Pixel 2 above, Android 11 (API 30), with the same Termux and guest |
+| Emulator | the `android-36` Google APIs `arm64-v8a` image, Android 16, for what Android 11 does not have |
+| App | the debug build of `android/host` of this change |
+| Guest | `leg-bridge` of this change, built for `aarch64-unknown-linux-musl` |
+| Library | three made videos of 5, 17 and 42 seconds; the phone had no other video |
+
+"Guest" in the third column is the Alpine guest in Termux, paired with
+`setup-guest.sh pair`. "adb" is the same `leg-bridge` binary, started from the adb
+shell of the device, so that a script could also drive the screen.
+
+| Case | Result | Where | Evidence |
+| --- | --- | --- | --- |
+| Pairing | pass | phone, guest | `pair` warned about the missing `leg-bridge`, and not after it was added; the code is in a file of mode 600, and the guest sees no `/sdcard` |
+| First permission request | pass | phone, adb | the Android question; refused: `denied/user_refused`; asked again and allowed: `ok`, `full` |
+| Limited permission | pass | emulator, adb | two of three videos chosen: `ok`, `limited`, and only these two |
+| Longest video | pass | phone, both | 42 s, 17 s, 5 s, with all fields; with `limit` 1 `truncated`; the app showed 0 file bytes sent |
+| Media export | pass | phone, guest | review, **Allow**, `ok`; the digest in the guest is the digest of the source |
+| Unknown id | pass | phone, adb | `asset_not_found` |
+| Import | pass | phone, both | equal digests, also for a file of 256 MiB; the call took 18.9 s, about 8 s of them to pick the file |
+| Export | pass | phone, both | a video that was exported from the library to the guest and then to a folder kept its digest |
+| Export of 256 MiB | limit | phone, adb | `ok` 9.5 s after the folder was picked, with an equal digest; in other runs 12 and 13 s were too short: `timeout`, and no file was left |
+| Same name again | pass | phone, adb | `duplicate_destination`; the first file did not change |
+| Over 256 MiB | pass | phone, adb | `size_limit` |
+| Deny, back, **Cancel** | pass | phone, adb | `user_refused` and `cancelled`; no file in the guest or in the folder, also when a copy of 256 MiB was cancelled in the middle |
+| The deadline | pass | phone, adb | `timeout` while the guest still sent its file; no file was left, and the token was `approval_unknown` |
+| The guest goes away | pass | phone, both | after SIGTERM `cancelled`; after SIGKILL the screen and the notification were gone and no file was left |
+| A refused export provider | pass | phone, adb | the test provider without delete: `invalid_selection`, and it was never asked to create a file |
+| A bad import provider | pass | phone, adb | pipe: `ok`; endless: `size_limit`; deleted: `io_failure`; stalled: `timeout` |
+| Relaunch | pass | phone, adb | a forced stop ends a running request with `host_crashed`, then `host_unreachable`; after the start the old id is `asset_not_found`, and a new search works |
+| Service type | pass | emulator | in the foreground with the type `0x40000000`, `specialUse` |
+| First notification request | pass | emulator | shown when the bridge starts the first time |
+| Notifications refused | pass | emulator, adb | with the app closed, an export, an import and the first `media.search` were each `picker_unavailable` at once |
+| Channel off | pass | emulator, adb | the same for an export and an import, 0.0 s |
+| Notification tap | pass | phone, guest; emulator | tap, review, **Allow**, `ok` |
+
+The 103 answers of the adb runs have no `content:`, `file:`, `/data/`, `/storage/` or
+`/sdcard` in them.
+
+**Do Not Disturb** was on on the phone and hid the notifications: the request ended in
+`timeout`. With **Override Do Not Disturb** for the channel they were shown.
+
+Not shown by these runs: Android 12 to 15, a phone with a large library, and the app in
+the background for hours.

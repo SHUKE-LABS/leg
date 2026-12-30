@@ -94,10 +94,10 @@ registry are unchanged.
 - The host owns the transport, the permission prompt, the dispatch, the
   cancellation, and the user confirmation; the bridge reaches it through the
   `HostAdapter` seam (`src/bridge/adapter.rs`). The desktop crate ships the
-  seam and the one fixed transport the contract names — a Unix socket. The
-  native iOS host implements `shortcuts.invoke` behind that transport; it does
-  not add a desktop tool or change Skills discovery. Without a host the bridge
-  answers `unavailable`.
+  seam and the two transports the contract names — a Unix socket, and for
+  Android a paired loopback connection (`src/bridge/loopback.rs`). A mobile host
+  does not add a desktop tool or change Skills discovery. Without a host the
+  bridge answers `unavailable`.
 - The iOS host (`ios/LegHost/BridgeListener.swift`) listens on a private
   per-generation socket that the vendored iSH maps to the guest endpoint
   `/run/leghost-bridge.sock`, checks every request again — including the
@@ -105,6 +105,9 @@ registry are unchanged.
   Photos and Files through `PhotosAdapter` and `FilesAdapter`. It installs
   the bundled `mobile-media-files` Skill into the guest's `~/.agents/skills`
   before the guest starts.
+- The Android host (`android/host/`) is an app of its own beside Termux. It
+  listens on 127.0.0.1, accepts only a guest that proves the pairing secret, and
+  serves `media.search`, `media.export`, `files.import`, and `files.export`.
 - An approval is bound to the capability and the digest of the input
   (`src/bridge/state.rs`). A capability that needs consent performs no side
   effect until the Skill replays the matching token with a fresh request id,
