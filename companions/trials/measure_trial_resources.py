@@ -143,6 +143,10 @@ def start_tui(
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
     env["LEG_UI_STATE_DIR"] = str(state_dir)
+    # The TUI asks for the provider key on screen when no credential is in the
+    # environment. This launcher measures the first-run warning, so it carries
+    # a credential like the other launchers do.
+    env["ANTHROPIC_API_KEY"] = "trial-only-not-a-secret"
     started = time.monotonic()
     process = subprocess.Popen(
         [str(tui_bin), "--leg-bin", str(leg_bin), "--supervisor-bin", str(supervisor_bin)],

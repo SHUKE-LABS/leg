@@ -14,6 +14,7 @@ import re
 import select
 import signal
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -60,6 +61,19 @@ SCREEN_EVENT_TIMEOUT_SECONDS = 30.0
 # The delay the fake provider applies before its first chunk in the slow-runner
 # reproduction. The screen-event budget has to outlast it.
 SLOW_FIRST_CHUNK_DELAY_MS = 10_000
+# The TUI asks for the provider key on screen when neither the environment nor
+# the per-user provider file holds one. The smokes that do not test that screen
+# carry a credential from this one place, so it stays away.
+TRIAL_CREDENTIAL_ENV = {"ANTHROPIC_API_KEY": "trial-only-not-a-secret"}
+# The key the provider setup smoke enters; it must never reach the screen, the
+# catalog, a trail or an export.
+PROVIDER_SETUP_KEY = "tui-provider-setup-key-sentinel"
+
+
+def with_trial_credential(env: dict[str, str]) -> dict[str, str]:
+    """Gives the environment a credential, so the setup screen stays away."""
+    env.update(TRIAL_CREDENTIAL_ENV)
+    return env
 
 
 class TerminalCapture:
@@ -2083,6 +2097,10 @@ def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Failed")
             auth_status = request_status(status_url)
             assert auth_status["input_checks"].get("auth_error_sent") is True, auth_status
+            # A rejected key names the screen where the key is kept.
+            read_until(master_fd, child, output, "authentication error")
+            failed = output.text()
+            assert "Provider settings" in " ".join(failed.split()), failed
 
             os.write(master_fd, b"TRIAL-DENIED: exercise the pretool hook\r")
             read_until(master_fd, child, output, "The tool was denied and its error result was returned.")
@@ -2555,6 +2573,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
                 "LEG_UI_SUPERVISOR_BIN": str(Path(args.supervisor_bin).resolve()),
             }
         )
+        with_trial_credential(env)
         master_fd = slave_fd = None
         child = None
         output = TerminalCapture()
@@ -2707,6 +2726,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
                 "LEG_UI_SUPERVISOR_BIN": str(Path(args.supervisor_bin).resolve()),
             }
         )
+        with_trial_credential(env)
         master_fd = slave_fd = None
         child = None
         output = TerminalCapture()
@@ -3150,6 +3170,7 @@ def run_windowed_history_smoke(args: argparse.Namespace) -> None:
                 "LEG_UI_SUPERVISOR_BIN": str(Path(args.supervisor_bin).resolve()),
             }
         )
+        with_trial_credential(env)
         command = [
             str(Path(args.tui_bin).resolve()),
             "--leg-bin",
@@ -3535,6 +3556,7 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
                 "LEG_UI_SUPERVISOR_BIN": str(Path(args.supervisor_bin).resolve()),
             }
         )
+        with_trial_credential(env)
         command = [
             str(Path(args.tui_bin).resolve()),
             "--leg-bin",
@@ -4178,6 +4200,147 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 os.close(slave_fd)
             stop_fixture(fixture)
 
+def run_provider_setup_smoke(args: argparse.Namespace) -> None:
+    """The first start asks for the provider key and keeps it in the file."""
+    repository = Path(__file__).resolve().parents[2]
+    fixture_path = repository / "trials" / "fake_provider.py"
+    with tempfile.TemporaryDirectory(prefix="leg-tui-provider-setup-pty-") as temporary:
+        root = Path(temporary)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        fixture, status_url = start_fixture(fixture_path, "first-answer", workspace)
+        base_url = status_url.removesuffix("/__trial/status")
+        event_log = root / "events.jsonl"
+        # The environment names no provider settings, so the file is where the
+        # key can live and the setup screen must show.
+        env = os.environ.copy()
+        for name in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "LEG_FALLBACK_ROUTES",
+            "LEG_PROVIDER",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "OPENAI_RESPONSES_URL",
+            "LEG_MODEL",
+        ):
+            env.pop(name, None)
+        env.update(
+            {
+                "TERM": "xterm-256color",
+                "HOME": str(root),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "LEG_UI_STATE_DIR": str(root / "state"),
+                "LEG_UI_SUPERVISOR_BIN": str(Path(args.supervisor_bin).resolve()),
+                "LEG_EVENT_LOG": str(event_log),
+            }
+        )
+        command = [
+            str(Path(args.tui_bin).resolve()),
+            "--leg-bin",
+            str(Path(args.leg_bin).resolve()),
+            "--supervisor-bin",
+            str(Path(args.supervisor_bin).resolve()),
+        ]
+        output = TerminalCapture(rows=24, columns=80)
+        try:
+            master_fd, slave_fd, child, _ = spawn_in_pty(
+                command, env, rows=24, columns=80, cwd=workspace
+            )
+            try:
+                read_until(master_fd, child, output, "Provider settings")
+                assert output.contains("API key"), output.text()
+                assert output.contains("Key file:"), output.text()
+                # The cursor starts on the key; the base URL and the model are
+                # two rows further on.
+                os.write(master_fd, b"\t")
+                os.write(master_fd, b"\t")
+                os.write(master_fd, base_url.encode())
+                os.write(master_fd, b"\t")
+                os.write(master_fd, b"trial-fixture")
+                os.write(master_fd, b"\t")
+                # The key arrives as a paste with a line end around it.
+                os.write(
+                    master_fd,
+                    b"\x1b[200~" + (PROVIDER_SETUP_KEY + "\n").encode() + b"\x1b[201~",
+                )
+                read_until(master_fd, child, output, "••")
+                os.write(master_fd, b"\r")
+                read_until(master_fd, child, output, WARNING)
+                screen = output.text()
+                assert PROVIDER_SETUP_KEY not in screen, screen
+                assert PROVIDER_SETUP_KEY.encode() not in bytes(output.raw), "the raw bytes"
+                os.write(master_fd, b"\r")
+                read_until(
+                    master_fd, child, output, "Type a message and press Enter to send it."
+                )
+                os.write(master_fd, b"hello\r")
+                read_until(master_fd, child, output, "Succeeded")
+                status = wait_for_status(
+                    status_url,
+                    lambda value: value.get("requests") == 1,
+                    "one answered request",
+                )
+                assert status["requests"] == 1, status
+                # The export holds the transcript, and never the key.
+                os.write(master_fd, b"\x1b[17~")
+                read_until(master_fd, child, output, "Export transcript")
+                os.write(master_fd, b"\r")
+                read_until(master_fd, child, output, "Saved")
+            finally:
+                kill_owned_process_group(child)
+                os.close(master_fd)
+                os.close(slave_fd)
+
+            # The file holds the key, and nothing else does.
+            provider_file = root / "config" / "leg" / "provider.json"
+            assert provider_file.exists(), "the provider file was not written"
+            saved = json.loads(provider_file.read_text())
+            assert saved["api_key"] == PROVIDER_SETUP_KEY, saved
+            assert saved["provider"] == "anthropic", saved
+            assert saved["base_url"] == base_url, saved
+            assert saved["model"] == "trial-fixture", saved
+            if os.name != "nt":
+                mode = stat.S_IMODE(provider_file.stat().st_mode)
+                assert mode == 0o600, oct(mode)
+            # Every file that could hold the key is there, and holds no key.
+            export_file = workspace / "leg-transcript.json"
+            trails = sorted((root / "state" / "sessions").glob("*.jsonl"))
+            assert trails, "the session trail was not written"
+            expected = [
+                event_log,
+                root / "state" / "catalog.json",
+                *trails,
+                export_file,
+            ]
+            for path in expected:
+                assert path.exists(), f"{path} was not written"
+            leaked = [
+                str(path)
+                for path in expected
+                if PROVIDER_SETUP_KEY in path.read_text(errors="replace")
+            ]
+            assert not leaked, leaked
+
+            # The second start finds the key in the file, so the setup screen
+            # stays away.
+            second = TerminalCapture(rows=24, columns=80)
+            master_fd, slave_fd, child, _ = spawn_in_pty(
+                command, env, rows=24, columns=80, cwd=workspace
+            )
+            try:
+                read_until(master_fd, child, second, "Filter:")
+                assert not second.contains("Provider settings"), second.text()
+            finally:
+                kill_owned_process_group(child)
+                os.close(master_fd)
+                os.close(slave_fd)
+        finally:
+            stop_fixture(fixture)
+
+
 def run_start_error_smoke(args: argparse.Namespace) -> None:
     """Without a credential the whole start error is on screen, not only its start."""
     expected = (
@@ -4346,6 +4509,7 @@ def run_color_policy_smoke(args: argparse.Namespace) -> None:
             state_dir = root / label.replace("=", "-")
             env = os.environ.copy()
             env.update({"TERM": term, "LEG_UI_STATE_DIR": str(state_dir)})
+            with_trial_credential(env)
             if no_color is None:
                 env.pop("NO_COLOR", None)
             else:
@@ -4436,6 +4600,11 @@ def main() -> None:
         action="store_true",
         help="run only the background session smoke against a slow first provider chunk",
     )
+    parser.add_argument(
+        "--provider-setup-only",
+        action="store_true",
+        help="run only the first-start provider setup smoke",
+    )
     args = parser.parse_args()
     if args.first_chunk_delay_ms is not None and args.first_chunk_delay_ms < 0:
         parser.error("--first-chunk-delay-ms cannot be negative")
@@ -4455,6 +4624,10 @@ def main() -> None:
         print(
             "leg-tui background session PTY checks passed with a slow first provider chunk"
         )
+        return
+    if args.provider_setup_only:
+        run_provider_setup_smoke(args)
+        print("leg-tui first-start provider setup PTY checks passed")
         return
     if args.tool_summary_only:
         run_tool_summary_smoke(args)
@@ -4496,6 +4669,7 @@ def main() -> None:
     run_windowed_history_smoke(args)
     run_tool_summary_smoke(args)
     run_resize_and_non_tty_smoke(args)
+    run_provider_setup_smoke(args)
     run_start_error_smoke(args)
     run_signal_smoke(args)
     run_color_policy_smoke(args)

@@ -33,6 +33,9 @@ class PausedStart:
         workspace.mkdir()
         env = os.environ.copy()
         env.update({"TERM": "xterm-256color", "LEG_UI_STATE_DIR": str(root / "state")})
+        # The setup screen asks for the provider key; this smoke tests the
+        # start, so it carries a credential and stays away from that screen.
+        pty_smoke.with_trial_credential(env)
         command = [
             str(Path(args.tui_bin).resolve()),
             "--leg-bin",

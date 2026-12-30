@@ -641,6 +641,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "leg-ui-client",
+ "leg-user-config",
  "ratatui",
  "serde_json",
  "signal-hook",

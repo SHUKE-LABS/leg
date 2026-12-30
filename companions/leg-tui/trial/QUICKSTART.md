@@ -63,6 +63,11 @@ tasks and safety gates in `docs/ui-experiments.md`. The fixture uses only its
 fake-only key, reports deterministic workspace checks, and makes no paid API
 request.
 
+The printed settings give the TUI a credential, so the provider setup screen
+stays away. Without a credential in the environment the TUI asks for the key
+on its first start and keeps it in the per-user provider file; the trial sets
+its credential in the environment instead.
+
 ## Keyboard guide
 
 Enter sends; Alt-Enter or Ctrl-J inserts a newline. F3 opens session actions at
