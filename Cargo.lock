@@ -125,12 +125,13 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "leg"
-version = "0.58.1"
+version = "0.59.0"
 dependencies = [
  "base64",
  "flate2",
  "httpdate",
  "leg-image-contract",
+ "leg-user-config",
  "libc",
  "serde",
  "serde_json",
@@ -143,6 +144,13 @@ dependencies = [
 [[package]]
 name = "leg-image-contract"
 version = "0.1.0"
+
+[[package]]
+name = "leg-user-config"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "libc"

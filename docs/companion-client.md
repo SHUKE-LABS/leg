@@ -309,7 +309,8 @@ disagreement is incomplete. The client never retries or replays the prompt.
 Provider credentials are never included in client metadata, and stderr/error
 diagnostics redact inherited credential values, including every credential in
 `LEG_FALLBACK_ROUTES`. If that variable is not valid JSON, its whole value is
-redacted.
+redacted. The key in the per-user `provider.json` is redacted too, and a key
+replaced while the UI runs stays redacted.
 
 CI runs the companion suite on native Linux and macOS hosts. Its Stop and
 abrupt-controller cleanup tests check for an interrupted session trail and
@@ -349,7 +350,9 @@ cargo run --locked --manifest-path companions/Cargo.toml -p leg-tui -- \
   --supervisor-bin "$PWD/companions/target/debug/leg-ui-supervisor"
 ```
 
-The UI inherits provider configuration from its launching environment. It
+The UI inherits provider configuration from its launching environment. If that
+names none, leg uses the per-user
+[provider file](../README.md#provider-file). The UI
 requires terminals on both stdin and stdout; `leg-tui --help` and `--version` work with
 redirected streams. New sessions use the canonical directory leg-tui was
 started from as their workspace. On first use, it opens a draft there and shows
