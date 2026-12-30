@@ -15,6 +15,9 @@ LEG_EVENT_LOG=trail.jsonl leg session
 leg session --resume trail.jsonl
 ```
 
+A key can also be kept in a [provider file](#provider-file) instead of the
+environment.
+
 See [Usage](#usage) and [Sessions](#sessions) below for the full flag set
 (model selection, alternate credential env vars, `--session <id>` when a
 trail holds more than one session, etc).
@@ -507,6 +510,34 @@ no usable override omits the thinking parameter and emits one warning naming
 the model and `LEG_THINKING_MAP`. For budget-style models, non-null values must
 be decimal budgets of at least 1,024; invalid values fail configuration
 loading.
+
+### Provider file
+
+`provider.json` keeps the provider settings for every shell. It is optional and
+lies in leg's per-user configuration folder, beside the per-user `hooks.json`:
+`$XDG_CONFIG_HOME/leg/`, or `$HOME/.config/leg/` when that variable is unset or
+blank; `%APPDATA%\leg\` on Windows.
+
+```json
+{"provider":"anthropic","api_key":"sk-...","base_url":"https://api.anthropic.com","model":"claude-sonnet-5-6","context_window_tokens":200000}
+```
+
+`provider` takes the values of `LEG_PROVIDER`. It and `api_key` are required;
+the other three have the same defaults as their environment variables.
+
+The provider, the key and the base URL always come from the same place:
+
+1. The environment, if it has a credential (`ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY` or
+   `LEG_FALLBACK_ROUTES`), `LEG_PROVIDER`, or a URL (`ANTHROPIC_BASE_URL`,
+   `OPENAI_BASE_URL` or `OPENAI_RESPONSES_URL`). leg then does not open the
+   file, so its model and window are not used either.
+2. Otherwise the file. `LEG_MODEL` and `LEG_CONTEXT_WINDOW_TOKENS` still win
+   over its `model` and `context_window_tokens`.
+
+On Unix leg refuses a file that other users can access; `chmod 600` fixes it. A
+file that is not valid, or has a field not shown above, is an error too. These
+errors name the file and the fix, never the key.
 
 ### Context-window budgeting
 

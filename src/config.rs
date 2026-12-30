@@ -9,11 +9,17 @@
 //! API-key/OAuth precedence, while both OpenAI wire protocols share
 //! `OPENAI_API_KEY` and `OPENAI_BASE_URL`. The Responses protocol may also
 //! take a full `OPENAI_RESPONSES_URL` and a `LEG_OPENAI_FLAVOR` request shape.
+//!
+//! When the environment names no credential, provider or URL, all three come
+//! from the per-user `provider.json`, if there is one. They are never mixed, so
+//! a key cannot go to a server it was not meant for.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use leg_user_config::{ProviderSettings, provider_file_path, read_provider_file};
 
 use crate::error::{LegError, Result};
 use crate::hooks::{HookEvent, HookSet, SelectedHook, discover_hook_config_paths, load_hook_set};
@@ -344,9 +350,10 @@ impl LegConfig {
         Ok(budget)
     }
 
-    /// Loads configuration from the process environment.
+    /// Loads configuration from the process environment and the per-user
+    /// configuration files.
     pub fn from_env() -> Result<Self> {
-        let mut config = Self::from_lookup(process_env_lookup)?;
+        let mut config = Self::from_lookup_or_provider_file(process_env_lookup)?;
         let cwd = std::env::current_dir().map_err(|error| {
             LegError::Config(format!(
                 "could not determine current directory for hooks config: {error}"
@@ -355,6 +362,28 @@ impl LegConfig {
         let paths = discover_hook_config_paths(&cwd, process_env_lookup);
         config.hooks = load_hook_set(&paths, read_hook_config_file)?;
         Ok(config)
+    }
+
+    /// Loads configuration from `lookup`, taking the provider settings from
+    /// the per-user `provider.json` when `lookup` names none.
+    fn from_lookup_or_provider_file(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let Some(file) = provider_file_settings(&lookup)? else {
+            return Self::from_lookup(lookup);
+        };
+        let (key_var, url_var) = if file.provider == Provider::Anthropic.as_str() {
+            ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")
+        } else {
+            ("OPENAI_API_KEY", "OPENAI_BASE_URL")
+        };
+        Self::from_lookup(|name| match name {
+            "LEG_PROVIDER" => Some(file.provider.clone()),
+            "LEG_MODEL" => non_empty(lookup(name)).or_else(|| file.model.clone()),
+            "LEG_CONTEXT_WINDOW_TOKENS" => non_empty(lookup(name))
+                .or_else(|| file.context_window_tokens.map(|tokens| tokens.to_string())),
+            _ if name == key_var => Some(file.api_key.clone()),
+            _ if name == url_var => file.base_url.clone(),
+            _ => lookup(name),
+        })
     }
 
     /// Loads configuration from an arbitrary key lookup.
@@ -586,6 +615,37 @@ impl LegConfig {
 
 fn process_env_lookup(key: &str) -> Option<String> {
     std::env::var(key).ok()
+}
+
+/// The settings of the per-user `provider.json`, unless the environment names
+/// a credential, a provider or a URL of its own. The file is not opened then.
+fn provider_file_settings(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<ProviderSettings>> {
+    // A blank credential is still set, and is reported as such; everything
+    // else that is blank counts as unset.
+    let environment_decides = credential_env_vars().any(|name| {
+        let value = lookup(name);
+        if name == "LEG_FALLBACK_ROUTES" {
+            non_empty(value).is_some()
+        } else {
+            value.is_some()
+        }
+    }) || [
+        "LEG_PROVIDER",
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL",
+        "OPENAI_RESPONSES_URL",
+    ]
+    .into_iter()
+    .any(|name| non_empty(lookup(name)).is_some());
+    if environment_decides {
+        return Ok(None);
+    }
+    match provider_file_path(lookup) {
+        Some(path) => read_provider_file(&path).map_err(LegError::Config),
+        None => Ok(None),
+    }
 }
 
 fn read_hook_config_file(path: &Path) -> std::io::Result<String> {
@@ -934,6 +994,152 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |key: &str| map.get(key).cloned()
+    }
+
+    /// A per-user configuration folder that holds `provider.json`.
+    struct ProviderFile(PathBuf);
+
+    impl ProviderFile {
+        fn new(tag: &str, provider: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "leg-config-provider-{tag}-{provider}-{}",
+                std::process::id()
+            ));
+            let file = Self(root);
+            leg_user_config::write_provider_file(
+                &file.path(),
+                &ProviderSettings {
+                    provider: provider.to_string(),
+                    api_key: "file-key".to_string(),
+                    base_url: Some("https://file.example".to_string()),
+                    model: Some("file-model".to_string()),
+                    context_window_tokens: Some(150_000),
+                },
+            )
+            .expect("write provider file");
+            file
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("leg").join("provider.json")
+        }
+
+        /// Loads with this folder as the per-user one and `pairs` as the rest
+        /// of the environment.
+        fn load(&self, pairs: &[(&str, &str)]) -> Result<LegConfig> {
+            let root = self.0.display().to_string();
+            let folder_var = if cfg!(windows) {
+                "APPDATA"
+            } else {
+                "XDG_CONFIG_HOME"
+            };
+            let mut pairs = pairs.to_vec();
+            pairs.push((folder_var, &root));
+            LegConfig::from_lookup_or_provider_file(lookup_from(&pairs))
+        }
+    }
+
+    impl Drop for ProviderFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn provider_file_supplies_every_provider_when_the_environment_names_none() {
+        for (name, provider) in leg_user_config::PROVIDERS.into_iter().zip([
+            Provider::Anthropic,
+            Provider::OpenAiChatCompletions,
+            Provider::OpenAiResponses,
+        ]) {
+            let file = ProviderFile::new("supplies", name);
+            // Blank settings count as unset.
+            let config = file
+                .load(&[("LEG_PROVIDER", ""), ("LEG_FALLBACK_ROUTES", " ")])
+                .expect("file config loads");
+            assert_eq!(config.provider, provider);
+            assert_eq!(
+                config.credential,
+                if provider == Provider::Anthropic {
+                    Credential::ApiKey("file-key".to_string())
+                } else {
+                    Credential::Bearer("file-key".to_string())
+                }
+            );
+            assert_eq!(config.base_url, "https://file.example");
+            assert_eq!(config.model, "file-model");
+            assert_eq!(config.context_budget.unwrap().window_tokens, 150_000);
+        }
+    }
+
+    #[test]
+    fn environment_model_and_window_win_over_a_provider_file_in_use() {
+        let file = ProviderFile::new("override", "anthropic");
+        let config = file
+            .load(&[
+                ("LEG_MODEL", "env-model"),
+                ("LEG_CONTEXT_WINDOW_TOKENS", "90000"),
+            ])
+            .expect("config loads");
+        assert_eq!(
+            config.credential,
+            Credential::ApiKey("file-key".to_string())
+        );
+        assert_eq!(config.model, "env-model");
+        assert_eq!(config.context_budget.unwrap().window_tokens, 90_000);
+    }
+
+    #[test]
+    fn environment_provider_settings_never_mix_with_the_provider_file() {
+        let file = ProviderFile::new("mix", "anthropic");
+        let config = file
+            .load(&[("ANTHROPIC_API_KEY", "env-key")])
+            .expect("config loads");
+        assert_eq!(config.credential, Credential::ApiKey("env-key".to_string()));
+        assert_eq!(config.base_url, DEFAULT_BASE_URL);
+        assert_eq!(config.model, DEFAULT_MODEL);
+        assert_eq!(config.context_budget, None);
+
+        // Each of these leaves the environment without a usable Anthropic
+        // credential, so an error proves that the file's key was not used.
+        for (name, value) in [
+            ("ANTHROPIC_API_KEY", ""),
+            ("ANTHROPIC_AUTH_TOKEN", ""),
+            ("CLAUDE_CODE_OAUTH_TOKEN", ""),
+            ("OPENAI_API_KEY", "other-key"),
+            ("LEG_FALLBACK_ROUTES", "[]"),
+            ("LEG_PROVIDER", "anthropic"),
+            ("ANTHROPIC_BASE_URL", "https://env.example"),
+            ("OPENAI_BASE_URL", "https://env.example"),
+            ("OPENAI_RESPONSES_URL", "https://env.example"),
+        ] {
+            let with_file = file.load(&[(name, value)]).unwrap_err().to_string();
+            let without_file = LegConfig::from_lookup(lookup_from(&[(name, value)]))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(with_file, without_file, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_broken_provider_file_fails_only_when_it_would_be_used() {
+        let file = ProviderFile::new("broken", "anthropic");
+        // Overwriting keeps the private mode of the file.
+        std::fs::write(file.path(), r#"{"api_key":"file-key""#).expect("break the file");
+        let error = file.load(&[]).unwrap_err().to_string();
+        assert!(
+            error.contains(&file.path().display().to_string()),
+            "{error}"
+        );
+        assert!(!error.contains("file-key"), "{error}");
+        file.load(&[("ANTHROPIC_API_KEY", "env-key")])
+            .expect("the environment does not need the file");
+
+        std::fs::remove_file(file.path()).expect("remove the file");
+        assert_eq!(
+            file.load(&[]).unwrap_err().to_string(),
+            LegConfig::from_lookup(|_| None).unwrap_err().to_string()
+        );
     }
 
     #[test]

@@ -603,7 +603,7 @@ jobs:
 
       - name: Test (locked)
         shell: bash
-        run: cargo test --locked --verbose --target "${TARGET}"
+        run: cargo test --locked --verbose --target "${TARGET}" -p leg -p leg-user-config
 
       - name: Test release helpers
         if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}

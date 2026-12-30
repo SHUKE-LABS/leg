@@ -655,6 +655,7 @@ dependencies = [
  "base64",
  "fs2",
  "leg-image-contract",
+ "leg-user-config",
  "libc",
  "serde",
  "serde_json",
@@ -663,6 +664,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "leg-user-config"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
