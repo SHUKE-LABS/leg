@@ -200,7 +200,7 @@ public class ListenerTest {
         assertFailure("cancelled", "cancelled", approve("files.export", EXPORT, 5_000));
         assertNull(file);
         assertTrue(platform.folder.isEmpty());
-        assertFalse(platform.calls.contains("open") || platform.calls.contains("pick folder"));
+        assertFalse(platform.calls.contains("open") || platform.calls.contains("create"));
     }
 
     @Test
@@ -295,10 +295,27 @@ public class ListenerTest {
     }
 
     @Test
+    public void theReviewOfAnExportNamesThePickedFolder() {
+        platform.confirm = operation -> assertTrue(platform.folder.isEmpty());
+        String token = token("files.export", EXPORT);
+        assertFalse("the guest does not learn the folder", line.contains("picked"));
+        result(ask("files.export", EXPORT, token, 5_000));
+        assertFalse("the guest does not learn the folder", line.contains("picked"));
+        assertEquals(List.of("screen", "pick folder", "confirm " + new Platform.Review(
+                "Copy a file out of the guest", "notes.txt", NOTES.length, "Movies/picked"),
+                "create", "closed"), platform.calls);
+
+        platform.calls.clear();
+        assertFailure("denied", "duplicate_destination", approve("files.export", EXPORT, 5_000));
+        assertEquals("nothing to allow", List.of("screen", "pick folder", "closed"),
+                platform.calls);
+    }
+
+    @Test
     public void anUnsupportedFolderGetsNoFile() {
         platform.folderSupported = false;
         assertFailure("denied", "invalid_selection", approve("files.export", EXPORT, 5_000));
-        assertFalse(platform.calls.contains("create"));
+        assertEquals(List.of("screen", "pick folder", "closed"), platform.calls);
     }
 
     @Test

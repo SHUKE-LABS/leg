@@ -49,6 +49,9 @@ public interface Platform {
         /** Whether its provider can delete and rename what this app creates. */
         boolean isSupported();
 
+        /** Where the folder is, for the user to read. The guest never gets it. */
+        String path();
+
         boolean contains(String name) throws Failure;
 
         NewDocument create(String name) throws Failure;

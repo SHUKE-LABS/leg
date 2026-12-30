@@ -99,8 +99,9 @@ shell of the device, so that a script could also drive the screen.
 | Unknown id | pass | phone, adb | `asset_not_found` |
 | Import | pass | phone, both | equal digests, also for a file of 256 MiB; the call took 18.9 s, about 8 s of them to pick the file |
 | Export | pass | phone, both | a video that was exported from the library to the guest and then to a folder kept its digest |
-| Export of 256 MiB | limit | phone, adb | `ok` 9.5 s after the folder was picked, with an equal digest; in other runs 12 and 13 s were too short: `timeout`, and no file was left |
-| Same name again | pass | phone, adb | `duplicate_destination`; the first file did not change |
+| The review of an export | pass | phone, adb | shown after the folder was picked, with its path (`0-leg-out/inner`); until **Allow** nothing was in the folder |
+| Export of 256 MiB | limit | phone, adb | `ok` 9.5 and 12.3 s after the last tap, with an equal digest; in other runs 12 and 13 s were too short: `timeout`, and no file was left |
+| Same name again | pass | phone, adb | `duplicate_destination`, without a review; the first file did not change |
 | Over 256 MiB | pass | phone, adb | `size_limit` |
 | Deny, back, **Cancel** | pass | phone, adb | `user_refused` and `cancelled`; no file in the guest or in the folder, also when a copy of 256 MiB was cancelled in the middle |
 | The deadline | pass | phone, adb | `timeout` while the guest still sent its file; no file was left, and the token was `approval_unknown` |
@@ -114,7 +115,12 @@ shell of the device, so that a script could also drive the screen.
 | Channel off | pass | emulator, adb | the same for an export and an import, 0.0 s |
 | Notification tap | pass | phone, guest; emulator | tap, review, **Allow**, `ok` |
 
-The 103 answers of the adb runs have no `content:`, `file:`, `/data/`, `/storage/` or
+The app showed the review of `files.export` before the folder picker at first. After
+that was turned around, these cases ran again on the phone from adb: allow, the same
+name, deny, back from the review and from the picker, the test provider, 256 MiB, and
+the deadline. The export runs from the guest and on the emulator are from before.
+
+The 122 answers of the adb runs have no `content:`, `file:`, `/data/`, `/storage/` or
 `/sdcard` in them.
 
 **Do Not Disturb** was on on the phone and hid the notifications: the request ended in

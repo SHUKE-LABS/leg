@@ -82,7 +82,8 @@ final class Capabilities {
                         .review(video(request, screens, operation));
             }
         } else {
-            review = FileExport.read(request.input(), uploadBytes).review();
+            review = FileExport.read(request.input(), uploadBytes)
+                    .review("a folder that the user picks");
         }
         platform.checkScreen();
         Map<String, Object> answer = new LinkedHashMap<>();
@@ -228,9 +229,8 @@ final class Capabilities {
             return new FileExport(name, size);
         }
 
-        Review review() {
-            return new Review("Copy a file out of the guest", name, size,
-                    "a folder that you pick next");
+        Review review(String destination) {
+            return new Review("Copy a file out of the guest", name, size, destination);
         }
     }
 
@@ -390,9 +390,8 @@ final class Capabilities {
     private Map<String, Object> exportFile(FileExport export, Screens screens,
             Operation operation) throws Failure {
         Screen screen = screens.open();
-        screen.confirm(export.review());
+        // The folder comes first, so the user allows the copy to a place the review names.
         Folder folder = screen.pickFolder();
-        screen.showProgress();
         if (!folder.isSupported()) {
             throw Failure.denied("invalid_selection",
                     "the folder belongs to a provider that is not supported; pick one of the"
@@ -401,6 +400,8 @@ final class Capabilities {
         if (folder.contains(export.name())) {
             throw duplicate();
         }
+        screen.confirm(export.review(folder.path()));
+        screen.showProgress();
         Operation.Moved moved;
         try (Staging staging = platform.stage()) {
             try (OutputStream out = staging.write()) {

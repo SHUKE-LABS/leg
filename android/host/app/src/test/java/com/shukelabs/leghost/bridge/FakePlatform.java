@@ -187,6 +187,11 @@ final class FakePlatform implements Platform {
         }
 
         @Override
+        public String path() {
+            return "Movies/picked";
+        }
+
+        @Override
         public boolean contains(String name) {
             return folder.containsKey(name);
         }

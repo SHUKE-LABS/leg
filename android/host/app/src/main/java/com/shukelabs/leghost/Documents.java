@@ -189,6 +189,12 @@ final class Documents {
             }
 
             @Override
+            public String path() {
+                // The id is "<volume>:<path>", and "primary" is the storage of the device itself.
+                return folderId.startsWith("primary:") ? folderId.substring(8) : folderId;
+            }
+
+            @Override
             public boolean contains(String name) throws Failure {
                 Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folderId);
                 return call(() -> {

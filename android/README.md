@@ -192,8 +192,8 @@ guest keeps the code in `/root/.config/leg/bridge-pairing` with the mode `0600`.
   ask again.
 - **A file has at most 256 MiB**, but a file of that size may not fit in the 30
   seconds. On the Pixel 2 the copy of 256 MiB into the guest took about 11 seconds
-  after the pick. The copy to a folder took 9.5 seconds in one run, and more than
-  12 seconds in others, which then ended in `timeout`.
+  after the pick. The copy to a folder took 9.5 and 12.3 seconds in two runs, and
+  longer in others, which then ended in `timeout`.
 - **LegHost can open a screen only while it is on the screen itself.** Else it posts
   a notification, and you tap it. With the notifications or the channel "Requests
   of the guest" off, such a request ends at once with `picker_unavailable`. This
@@ -282,8 +282,9 @@ an app with a file provider that misbehaves, for step 7; it is only for this tes
 2. **Export a video.** Call `media.export` with an id, then again with the token.
    Check the review, tap **Allow**, and compare the SHA-256 with the source. An
    unknown id is `asset_not_found`.
-3. **Import and export a file.** Compare the digests. Export the same name again:
-   `duplicate_destination`.
+3. **Import and export a file.** The review of the export comes after the folder
+   picker and names the picked folder. Compare the digests. Export the same name
+   again: `duplicate_destination`.
 4. **Refuse and cancel.** Tap **Deny**, and go back from the review and from the
    picker. No file is in the guest or in the folder.
 5. **The guest goes away.** Kill `leg-bridge` while a screen is open. The screen

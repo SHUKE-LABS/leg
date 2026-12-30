@@ -505,7 +505,7 @@ guard of an export, and it is shown for every call with a token as well.
 | `media.export` with a token | as above | the operation, the file, its size, and the destination, with Allow and Deny |
 | `files.import` | none | the Android file picker; the choice is the consent |
 | `files.export`, the preview | none | nothing |
-| `files.export` with a token | none | the review as above, then the Android folder picker |
+| `files.export` with a token | none | the Android folder picker, then the review as above with the path of the picked folder |
 
 **The screen.** Android does not let an app open a screen from the background.
 When LegHost is not on the screen, it posts a notification, and a tap opens the
@@ -531,7 +531,8 @@ the managed copy itself, and refuses a link and anything but a regular file.
 
 **The export folder.** Only a folder of the device storage is accepted
 (`com.android.externalstorage.documents`), and it must let the app rename and
-delete a file; anything else is `denied/invalid_selection`. The app takes the
+delete a file; anything else is `denied/invalid_selection`. The review names the
+picked folder, and the guest never learns it. After **Allow** the app takes the
 whole file first, writes it as `<name>.<random>.part`, reads it back to check the
 digest, and then renames it. It never replaces a file
 (`denied/duplicate_destination`).

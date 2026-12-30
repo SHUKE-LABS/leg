@@ -59,7 +59,8 @@ public final class RequestActivity extends Activity {
                 views.text(getString(R.string.review_file, visible(review.file())));
                 views.text(getString(R.string.review_size,
                         Formatter.formatFileSize(this, review.size())));
-                views.text(getString(R.string.review_destination, review.destination()));
+                views.text(getString(R.string.review_destination,
+                        visible(review.destination())));
                 views.button(R.string.allow, () -> {
                     views.clear();
                     screen.answer(true);
@@ -95,11 +96,13 @@ public final class RequestActivity extends Activity {
         startActivityForResult(picker, CODE);
     }
 
-    /** The name with every invisible formatting character spelled out. */
+    /** The text with every character spelled out that is invisible or breaks the line. */
     private static String visible(String name) {
         StringBuilder out = new StringBuilder();
         name.codePoints().forEach(c -> {
-            if (Character.getType(c) == Character.FORMAT) {
+            int type = Character.getType(c);
+            if (type == Character.FORMAT || type == Character.CONTROL
+                    || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR) {
                 out.append(String.format("<U+%04X>", c));
             } else {
                 out.appendCodePoint(c);
