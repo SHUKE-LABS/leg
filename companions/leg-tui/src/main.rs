@@ -496,6 +496,9 @@ struct App {
     provider_return: Screen,
     /// The last refusal or note the provider settings screen shows.
     provider_notice: String,
+    /// The status the provider settings screen replaced, so that the reason it
+    /// opened is not lost.
+    provider_previous_status: String,
     terminal_columns: u16,
     terminal_rows: u16,
     rail_requested_visible: bool,
@@ -1002,9 +1005,10 @@ impl App {
             copy_text: None,
             provider_state: ProviderState::current(),
             provider_draft: ProviderDraft::default(),
-            provider_field: ProviderField::Provider,
+            provider_field: ProviderField::ApiKey,
             provider_return: Screen::Conversation,
             provider_notice: String::new(),
+            provider_previous_status: String::new(),
             terminal_columns: MIN_TERMINAL_COLUMNS,
             terminal_rows: MIN_TERMINAL_ROWS,
             rail_requested_visible: true,
@@ -1605,16 +1609,20 @@ impl App {
 
     /// Opens the provider settings screen with the saved values.
     fn begin_provider_settings(&mut self) {
+        // The file may have changed since the program started.
+        self.provider_state.refresh();
         self.provider_draft = self
             .provider_state
             .saved_settings()
             .map(ProviderDraft::from_saved)
             .unwrap_or_default();
-        self.provider_field = ProviderField::Provider;
+        // The key is the one thing a newcomer has, so the cursor starts there.
+        self.provider_field = ProviderField::ApiKey;
         self.provider_notice = String::new();
         self.provider_return = self.screen;
+        self.provider_previous_status =
+            std::mem::replace(&mut self.status, "Provider settings".to_string());
         self.screen = Screen::ProviderSettings;
-        self.status = "Provider settings".to_string();
     }
 
     /// Shows the provider settings screen before the first turn, when nothing
@@ -1624,18 +1632,33 @@ impl App {
             return;
         }
         self.provider_draft = ProviderDraft::default();
-        self.provider_field = ProviderField::Provider;
+        // The key is the one thing a newcomer has, so the cursor starts there.
+        self.provider_field = ProviderField::ApiKey;
         self.provider_notice = String::new();
         self.provider_return = self.screen;
+        self.provider_previous_status = std::mem::replace(
+            &mut self.status,
+            "Set the provider key to start".to_string(),
+        );
         self.screen = Screen::ProviderSettings;
-        self.status = "Set the provider key to start".to_string();
+    }
+
+    /// The status the provider settings screen replaced, with the new one in
+    /// front of it.
+    fn take_previous_status(&mut self, message: &str) -> String {
+        let previous = std::mem::take(&mut self.provider_previous_status);
+        if previous.is_empty() {
+            message.to_string()
+        } else {
+            format!("{previous} · {message}")
+        }
     }
 
     /// Leaves the provider settings screen without saving.
     fn close_provider_settings(&mut self) {
         self.screen = self.provider_return;
         self.provider_notice.clear();
-        self.status = "Provider settings were not saved".to_string();
+        self.status = self.take_previous_status("Provider settings were not saved");
     }
 
     /// Saves the provider settings in the per-user file.
@@ -1644,10 +1667,13 @@ impl App {
         let path = self.provider_state.path.clone();
         match provider_settings::save(&self.provider_draft, saved.as_ref(), path.as_deref()) {
             Ok((path, settings)) => {
-                self.provider_state.saved = Ok(Some(settings));
+                self.provider_state.saved = Ok(Some(settings.clone()));
+                // The typed key leaves the draft with the screen.
+                self.provider_draft = ProviderDraft::from_saved(&settings);
                 self.screen = self.provider_return;
                 self.provider_notice.clear();
-                self.status = format!("Provider settings saved to {}", path.display());
+                let message = format!("Provider settings saved to {}", path.display());
+                self.status = self.take_previous_status(&message);
             }
             Err(error) => {
                 self.provider_notice = error;
@@ -5401,8 +5427,16 @@ fn draw_text_dialog(frame: &mut Frame<'_>, app: &App, title: &str, prompt: &str)
 /// the API key, which is shown as dots and never as text.
 fn draw_provider_settings(frame: &mut Frame<'_>, app: &App) {
     const LABEL: usize = 11;
-    let area = dialog_rect(90, 70, frame.area());
-    let width = area.width.saturating_sub(2) as usize;
+    let frame_area = frame.area();
+    let narrow = is_narrow(frame_area.width);
+    // The width does not depend on the height, so the lines can be built
+    // before the box that holds them is known.
+    let box_width = if narrow {
+        frame_area.width
+    } else {
+        frame_area.width * 90 / 100
+    };
+    let width = box_width.saturating_sub(2) as usize;
     let value_width = width.saturating_sub(LABEL).max(1);
     let mut lines = Vec::new();
     for (field, label) in [
@@ -5412,6 +5446,15 @@ fn draw_provider_settings(frame: &mut Frame<'_>, app: &App) {
         (ProviderField::ApiKey, "API key"),
     ] {
         let raw = match field {
+            ProviderField::ApiKey if app.provider_draft.api_key.is_empty() => {
+                // The saved key is never held in the draft, so the row says
+                // that one is there.
+                if app.provider_state.saved_settings().is_some() {
+                    "(saved)".to_string()
+                } else {
+                    String::new()
+                }
+            }
             ProviderField::ApiKey => app.provider_draft.masked_key(),
             _ => app.provider_draft.field(field).to_string(),
         };
@@ -5427,22 +5470,60 @@ fn draw_provider_settings(frame: &mut Frame<'_>, app: &App) {
             width = LABEL
         )));
     }
-    lines.push(Line::from(""));
+    // The groups come in the order they matter, so that a short frame drops
+    // the standing notes before it drops the reason for a refusal.
+    let mut groups: Vec<Vec<Line<'static>>> = Vec::new();
+    if !app.provider_notice.is_empty() {
+        groups.push(wrapped_lines(&app.provider_notice, width));
+    }
+    if let Some(error) = app.provider_state.read_error() {
+        groups.push(wrapped_lines(error, width));
+    }
     if let Some(path) = app.provider_state.path.as_ref() {
         let text = sanitize::terminal_safe_text(&path.display().to_string());
         let label = "Key file: ";
         let room = width.saturating_sub(label.len()).max(1);
-        lines.push(Line::from(format!("{label}{}", tail_to_width(&text, room))));
+        groups.push(vec![Line::from(format!(
+            "{label}{}",
+            tail_to_width(&text, room)
+        ))]);
     }
     for note in provider_notices(app) {
-        lines.extend(wrap_phrases(&note, width).into_iter().map(Line::from));
+        groups.push(wrapped_lines(&note, width));
     }
-    let hint = if is_narrow(frame.area().width) {
+    let hint = if narrow {
         "Enter saves · Esc leaves · Tab next field"
     } else {
         "Enter saves · Esc leaves · Tab next field · ↑/↓ provider"
     };
-    lines.push(Line::from(truncate_to_width(hint, width)));
+    let hint_line = Line::from(truncate_to_width(hint, width));
+    // The fields and the hint always fit; the groups fill what is left of
+    // the frame.
+    let room = frame_area.height.saturating_sub(2) as usize;
+    let mut used = lines.len();
+    let mut separated = false;
+    for group in groups {
+        let need = group.len() + usize::from(separated);
+        if used + need + 1 > room {
+            continue;
+        }
+        if !separated {
+            lines.push(Line::from(""));
+            used += 1;
+            separated = true;
+        }
+        lines.extend(group);
+        used += need;
+    }
+    lines.push(hint_line);
+    // The box is as tall as the lines it holds.
+    let box_height = ((lines.len() + 2) as u16).min(frame_area.height);
+    let area = Rect {
+        x: frame_area.x + (frame_area.width - box_width) / 2,
+        y: frame_area.y + (frame_area.height - box_height) / 2,
+        width: box_width,
+        height: box_height,
+    };
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
@@ -5452,28 +5533,31 @@ fn draw_provider_settings(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
+/// The lines of a note, wrapped to the width of the screen.
+fn wrapped_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    wrap_phrases(text, width)
+        .into_iter()
+        .map(Line::from)
+        .collect()
+}
+
 /// The notes the provider settings screen shows under the fields: what is
-/// wrong with the file, what the environment decides, and the last refusal.
+/// wrong with the file and what the environment decides.
 fn provider_notices(app: &App) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Some(error) = app.provider_state.read_error() {
-        notes.push(error.to_string());
-    }
     if app.provider_state.path.is_none() {
-        notes.push("No per-user configuration folder: set XDG_CONFIG_HOME or HOME.".to_string());
+        notes.push(provider_settings::NO_CONFIG_FOLDER.to_string());
     }
     if app.provider_state.environment_decides {
         notes.push("The environment decides; this file is not in use now.".to_string());
+    } else {
+        notes.push("A key in the environment wins over this file.".to_string());
     }
-    notes.push("A key in the environment wins over this file.".to_string());
     if app.provider_draft.base_url.trim().is_empty() {
         notes.push(format!(
             "A blank base URL is {}.",
             app.provider_draft.provider.default_base_url()
         ));
-    }
-    if !app.provider_notice.is_empty() {
-        notes.push(app.provider_notice.clone());
     }
     notes
 }
@@ -9731,15 +9815,20 @@ mod provider_settings_tests {
         }
     }
 
-    /// Moves the focus to the API key row.
-    fn focus_key(app: &mut App) {
-        for _ in 0..4 {
-            if app.provider_field == ProviderField::ApiKey {
+    /// Moves the focus to the row the person is typing in.
+    fn focus_field(app: &mut App, field: ProviderField) {
+        for _ in 0..8 {
+            if app.provider_field == field {
                 return;
             }
             app.handle_key(key(KeyCode::Tab));
         }
-        assert!(app.provider_field == ProviderField::ApiKey);
+        assert!(app.provider_field == field);
+    }
+
+    /// Moves the focus to the API key row.
+    fn focus_key(app: &mut App) {
+        focus_field(app, ProviderField::ApiKey);
     }
 
     fn rendered(app: &mut App, columns: u16, rows: u16) -> String {
@@ -9835,7 +9924,7 @@ mod provider_settings_tests {
         let mut app = open_app(&root);
         app.screen = Screen::Conversation;
         app.begin_provider_setup();
-        app.handle_key(key(KeyCode::Tab));
+        focus_field(&mut app, ProviderField::BaseUrl);
         type_text(&mut app, "https:///v1");
         focus_key(&mut app);
         type_text(&mut app, "sk-refused");
@@ -9852,6 +9941,30 @@ mod provider_settings_tests {
             .clone()
             .expect("the file has a path");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_key_pasted_right_after_the_start_is_saved() {
+        let root = root("paste-first");
+        let mut app = open_app(&root);
+        app.screen = Screen::Conversation;
+        app.begin_provider_setup();
+        // The cursor starts on the key, so a key pasted at once is kept.
+        assert!(app.provider_field == ProviderField::ApiKey);
+        app.handle_paste("sk-pasted-first\n");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            app.screen == Screen::Conversation,
+            "{}",
+            app.provider_notice
+        );
+        let path = app
+            .provider_state
+            .path
+            .clone()
+            .expect("the file has a path");
+        let text = std::fs::read_to_string(&path).expect("the file was written");
+        assert!(text.contains("\"api_key\": \"sk-pasted-first\""), "{text}");
     }
 
     #[test]
@@ -9908,6 +10021,7 @@ mod provider_settings_tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_provider_file_other_users_can_read_shows_its_error() {
         let root = root("shared-file");
         let mut app = open_app(&root);
@@ -9962,14 +10076,20 @@ mod provider_settings_tests {
         let mut app = open_app(&root);
         app.screen = Screen::Conversation;
         app.begin_provider_setup();
-        app.handle_key(key(KeyCode::Tab));
+        focus_field(&mut app, ProviderField::BaseUrl);
         type_text(&mut app, "https://proxy.example");
-        app.handle_key(key(KeyCode::Tab));
+        focus_field(&mut app, ProviderField::Model);
         type_text(&mut app, "some-model");
         focus_key(&mut app);
         type_text(&mut app, "sk-saved-value");
         app.handle_key(key(KeyCode::Enter));
-        assert!(app.screen == Screen::Conversation, "{}", app.provider_notice);
+        assert!(
+            app.screen == Screen::Conversation,
+            "{}",
+            app.provider_notice
+        );
+        // The typed key leaves the draft with the screen.
+        assert!(app.provider_draft.api_key.is_empty());
 
         let mut second = open_app(&root);
         second.screen = Screen::Conversation;
@@ -9978,6 +10098,84 @@ mod provider_settings_tests {
         assert_eq!(second.provider_draft.base_url, "https://proxy.example");
         assert_eq!(second.provider_draft.model, "some-model");
         assert!(second.provider_draft.api_key.is_empty());
+        // The row says that a key is there without showing it.
+        let screen = rendered(&mut second, 80, 24);
+        assert!(screen.contains("(saved)"), "{screen}");
+        assert!(!screen.contains("sk-saved-value"), "{screen}");
+    }
+
+    #[test]
+    fn the_palette_screen_reads_the_file_again() {
+        let root = root("refresh");
+        let mut app = open_app(&root);
+        let path = app
+            .provider_state
+            .path
+            .clone()
+            .expect("the file has a path");
+        std::fs::create_dir_all(path.parent().expect("the file has a folder"))
+            .expect("the config folder is created");
+        std::fs::write(
+            &path,
+            "{\"provider\":\"anthropic\",\"api_key\":\"sk-old\",\"model\":\"edited-model\"}",
+        )
+        .expect("the file is written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("the file is private");
+        }
+        // The app was built before the file was written.
+        app.screen = Screen::Conversation;
+        app.invoke_palette_action(PaletteAction::ProviderSettings);
+        assert!(app.screen == Screen::ProviderSettings);
+        assert_eq!(app.provider_draft.model, "edited-model");
+    }
+
+    #[test]
+    fn a_refusal_and_a_read_error_stay_on_the_screen() {
+        let root = root("refusal");
+        let mut app = open_app(&root);
+        // A file where the folder belongs makes the save fail.
+        let blocker = root.0.join("blocker");
+        std::fs::write(&blocker, "not a folder").expect("the blocker is written");
+        let path = blocker.join("leg").join("provider.json");
+        app.provider_state.path = Some(path.clone());
+        app.provider_state.saved = Err(format!(
+            "provider file {} holds an API key and other users can access it; run: chmod 600 '{}'",
+            path.display(),
+            path.display()
+        ));
+        app.screen = Screen::Conversation;
+        app.begin_provider_setup();
+        focus_key(&mut app);
+        type_text(&mut app, "sk-kept-after-a-failed-save");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.screen == Screen::ProviderSettings);
+        for (columns, rows) in [(48, 24), (80, 24)] {
+            let screen = rendered(&mut app, columns, rows);
+            assert!(
+                screen.contains("provider.json"),
+                "the path must be on the screen: {columns}x{rows}: {screen}"
+            );
+            assert!(
+                screen.contains("could not save provider file"),
+                "the reason must be on the screen: {columns}x{rows}: {screen}"
+            );
+            assert!(
+                screen.contains("chmod 600"),
+                "the read error must be on the screen: {columns}x{rows}: {screen}"
+            );
+            assert!(
+                screen.contains("Enter saves"),
+                "the hint must be on the screen: {columns}x{rows}: {screen}"
+            );
+            assert!(
+                !screen.contains("sk-kept-after-a-failed-save"),
+                "{columns}x{rows}: {screen}"
+            );
+        }
     }
 
     #[test]

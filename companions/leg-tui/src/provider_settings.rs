@@ -15,6 +15,11 @@ use leg_user_config::{
     write_provider_file,
 };
 
+/// The notice shown when no per-user folder resolves, and so nothing can be
+/// saved.
+pub const NO_CONFIG_FOLDER: &str =
+    "No per-user configuration folder: set XDG_CONFIG_HOME, APPDATA or HOME.";
+
 /// The protocol a provider speaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProviderChoice {
@@ -253,6 +258,14 @@ impl ProviderState {
         }
     }
 
+    /// Reads the file again, so that a change made while the program runs is
+    /// seen.
+    pub fn refresh(&mut self) {
+        if let Some(path) = self.path.as_ref() {
+            self.saved = read_provider_file(path);
+        }
+    }
+
     /// The saved settings, when the file holds readable ones.
     pub fn saved_settings(&self) -> Option<&ProviderSettings> {
         match &self.saved {
@@ -295,13 +308,13 @@ pub fn is_absolute_http_url(text: &str) -> bool {
     let Some(rest) = strip_http_scheme(text) else {
         return false;
     };
+    // No whitespace or control character belongs anywhere after the scheme.
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty()
-        || authority
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if authority.is_empty() {
         return false;
     }
     // A bracketed IPv6 host is one unit.
@@ -354,7 +367,7 @@ pub fn save(
     }
     let model = draft.model.trim();
     let Some(path) = path else {
-        return Err("No per-user configuration folder: set XDG_CONFIG_HOME or HOME.".to_string());
+        return Err(NO_CONFIG_FOLDER.to_string());
     };
     let unchanged = saved.is_some_and(|saved| {
         saved.provider == draft.provider.id()
@@ -412,6 +425,7 @@ mod tests {
             "http://?x",
             "http://#x",
             "http://ho st",
+            "http://h/a b",
             "ftp://host",
             "example.com",
             "http://[",
@@ -537,7 +551,7 @@ mod tests {
         let config = folder.join("config");
         std::fs::create_dir_all(&config).unwrap();
         let lookup = |name: &str| match name {
-            "XDG_CONFIG_HOME" => Some(config.display().to_string()),
+            "XDG_CONFIG_HOME" | "APPDATA" => Some(config.display().to_string()),
             _ => None,
         };
         let state = ProviderState::with(lookup);
@@ -565,7 +579,7 @@ mod tests {
         let config = folder.join("config");
         std::fs::create_dir_all(&config).unwrap();
         let lookup = |name: &str| match name {
-            "XDG_CONFIG_HOME" => Some(config.display().to_string()),
+            "XDG_CONFIG_HOME" | "APPDATA" => Some(config.display().to_string()),
             "ANTHROPIC_API_KEY" => Some("sk-present".to_string()),
             _ => None,
         };
@@ -599,8 +613,44 @@ mod tests {
     }
 
     #[test]
-    fn the_lookup_helper_is_used_by_the_state() {
+    fn a_provider_in_the_environment_decides_alone() {
         let state = ProviderState::with(lookup_from(&[("LEG_PROVIDER", "anthropic")]));
         assert!(state.environment_decides);
+    }
+
+    #[test]
+    fn a_refreshed_state_sees_a_file_written_after_it_was_read() {
+        let folder = std::env::temp_dir().join(format!(
+            "leg-provider-settings-refresh-{}",
+            std::process::id()
+        ));
+        let config = folder.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let lookup = |name: &str| match name {
+            "XDG_CONFIG_HOME" | "APPDATA" => Some(config.display().to_string()),
+            _ => None,
+        };
+        let mut state = ProviderState::with(lookup);
+        assert!(state.saved_settings().is_none());
+        let path = state.path.clone().expect("the file has a path");
+        write_provider_file(
+            &path,
+            &ProviderSettings {
+                provider: "anthropic".to_string(),
+                api_key: "sk-sentinel".to_string(),
+                base_url: None,
+                model: Some("edited-model".to_string()),
+                context_window_tokens: None,
+            },
+        )
+        .expect("the file is written");
+        state.refresh();
+        assert_eq!(
+            state
+                .saved_settings()
+                .and_then(|settings| settings.model.clone()),
+            Some("edited-model".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

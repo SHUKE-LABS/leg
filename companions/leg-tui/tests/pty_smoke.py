@@ -4253,7 +4253,9 @@ def run_provider_setup_smoke(args: argparse.Namespace) -> None:
                 read_until(master_fd, child, output, "Provider settings")
                 assert output.contains("API key"), output.text()
                 assert output.contains("Key file:"), output.text()
-                # The base URL, the model and the key, in that order.
+                # The cursor starts on the key; the base URL and the model are
+                # two rows further on.
+                os.write(master_fd, b"\t")
                 os.write(master_fd, b"\t")
                 os.write(master_fd, base_url.encode())
                 os.write(master_fd, b"\t")
@@ -4282,6 +4284,11 @@ def run_provider_setup_smoke(args: argparse.Namespace) -> None:
                     "one answered request",
                 )
                 assert status["requests"] == 1, status
+                # The export holds the transcript, and never the key.
+                os.write(master_fd, b"\x1b[17~")
+                read_until(master_fd, child, output, "Export transcript")
+                os.write(master_fd, b"\r")
+                read_until(master_fd, child, output, "Saved")
             finally:
                 kill_owned_process_group(child)
                 os.close(master_fd)
@@ -4298,12 +4305,23 @@ def run_provider_setup_smoke(args: argparse.Namespace) -> None:
             if os.name != "nt":
                 mode = stat.S_IMODE(provider_file.stat().st_mode)
                 assert mode == 0o600, oct(mode)
-            leaked = []
-            for path in [event_log, root / "state" / "catalog.json", *sorted((root / "state").rglob("*.jsonl"))]:
-                if not path.exists():
-                    continue
-                if PROVIDER_SETUP_KEY in path.read_text(errors="replace"):
-                    leaked.append(str(path))
+            # Every file that could hold the key is there, and holds no key.
+            export_file = workspace / "leg-transcript.json"
+            trails = sorted((root / "state" / "sessions").glob("*.jsonl"))
+            assert trails, "the session trail was not written"
+            expected = [
+                event_log,
+                root / "state" / "catalog.json",
+                *trails,
+                export_file,
+            ]
+            for path in expected:
+                assert path.exists(), f"{path} was not written"
+            leaked = [
+                str(path)
+                for path in expected
+                if PROVIDER_SETUP_KEY in path.read_text(errors="replace")
+            ]
             assert not leaked, leaked
 
             # The second start finds the key in the file, so the setup screen

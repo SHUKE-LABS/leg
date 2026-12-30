@@ -544,9 +544,9 @@ errors name the file and the fix, never the key.
 
 `leg-tui` writes the file from its **Provider settings** screen (F2), which
 asks for the provider, the base URL, the model and the API key. The screen
-shows the key as dots and never puts it on the screen, in a trail or in an
-export. It appears at the first start when neither the environment nor the
-file holds a credential.
+shows only dots for the key; the key is never in a trail or in an export. It
+appears at the first start when neither the environment nor the file holds a
+credential.
 
 ### Context-window budgeting
 
