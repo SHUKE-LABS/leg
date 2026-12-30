@@ -102,7 +102,7 @@ make_changelog_fixture() {
 make_npm_archive_fixture() {
     local repo="${1}" version="${2}" package_key target _npm_os _npm_cpu archive binary
     local archive_dir staging archive_path source_windows archive_windows name suffix
-    local -a binaries=()
+    local -a binaries=() names=()
 
     archive_dir="${repo}/dist"
     mkdir -p "${archive_dir}"
@@ -111,7 +111,10 @@ make_npm_archive_fixture() {
         mkdir -p "${staging}"
         suffix="${binary#leg}"
         binaries=()
-        for name in leg leg-tui leg-web leg-ui-supervisor; do
+        names=(leg leg-tui leg-web leg-ui-supervisor)
+        # The arm64 archive also has the bridge of the Android guest; npm leaves it out.
+        [[ "${target}" != aarch64-unknown-linux-musl ]] || names+=(leg-bridge)
+        for name in "${names[@]}"; do
             binaries+=("${name}${suffix}")
             if [[ -z "${suffix}" ]]; then
                 # shellcheck disable=SC2016 # $1 belongs to the generated fixture.

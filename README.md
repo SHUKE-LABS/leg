@@ -43,6 +43,8 @@ Unix, `.zip` on Windows) are attached to each
 [GitHub Release](https://github.com/SHUKE-LABS/leg/releases).
 Each desktop archive contains `leg`, `leg-tui`, `leg-web`, and `leg-ui-supervisor`
 (`.exe` on Windows); keep these binaries together when installing them.
+The `aarch64-unknown-linux-musl` archive also has `leg-bridge`, for the
+[Android guest](android/README.md).
 The i386 bundle for iSH hosts is described below.
 
 ### Install the native binaries
