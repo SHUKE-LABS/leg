@@ -414,7 +414,10 @@ fn help_text() -> String {
          LEG_MODEL, LEG_TIMEOUT_SECS, LEG_STREAM_IDLE_TIMEOUT_SECS,\n\
          LEG_BASH_TIMEOUT_SECS, LEG_MAX_TOKENS, LEG_MAX_TOOL_ROUNDS,\n\
          LEG_MAX_RETRIES, LEG_RETRY_BASE_DELAY_MS,\n\
-         LEG_PRETOOL_HOOK, and LEG_SYSTEM_PROMPT.\n\n\
+         LEG_PRETOOL_HOOK, and LEG_SYSTEM_PROMPT.\n\
+         With no credential, LEG_PROVIDER or URL variable set, the provider\n\
+         settings come from provider.json in the per-user configuration\n\
+         folder, if it exists.\n\n\
          LEG_EVENT_LOG names an optional JSONL trail for `ask`, cold `exchange`,\n\
          and a fresh `session`; named exchange sessions always write their\n\
          session store and also append here when this variable is non-blank.\n\

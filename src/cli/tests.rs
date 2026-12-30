@@ -563,11 +563,14 @@ fn execute_ask_propagates_config_error_without_calling_the_provider() {
     // mutation is avoided entirely here — no ANTHROPIC_* var is read
     // through `execute_ask`'s `LegConfig::from_env`, which fails closed
     // when unset in this test process's environment. If some other test
-    // or the outer environment happens to export a credential, this test
-    // is skipped rather than flaking on shared state.
+    // or the outer environment happens to export a credential, or the
+    // developer keeps a provider file, this test is skipped rather than
+    // flaking on shared state.
     if std::env::var("ANTHROPIC_API_KEY").is_ok()
         || std::env::var("ANTHROPIC_AUTH_TOKEN").is_ok()
         || std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_ok()
+        || leg_user_config::provider_file_path(|name| std::env::var(name).ok())
+            .is_some_and(|path| path.exists())
     {
         return;
     }

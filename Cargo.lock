@@ -131,6 +131,7 @@ dependencies = [
  "flate2",
  "httpdate",
  "leg-image-contract",
+ "leg-user-config",
  "libc",
  "serde",
  "serde_json",
@@ -143,6 +144,13 @@ dependencies = [
 [[package]]
 name = "leg-image-contract"
 version = "0.1.0"
+
+[[package]]
+name = "leg-user-config"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "libc"
