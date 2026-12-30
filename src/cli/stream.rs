@@ -61,8 +61,8 @@ fn execute_session_exchange(
 ) -> Result<()> {
     // The configuration is read before the session is opened: it decides
     // whether the resumed history keeps its per-model provenance.
-    let config = LegConfig::from_env()?;
-    config.require_context_budget()?;
+    let mut config = LegConfig::from_env()?;
+    config.resolve_context_budget()?;
     let fallback = !config.fallback_routes.is_empty();
     let store_dir = session_store_dir()?;
     let (mut resumed, session_path, create_new) = match session {

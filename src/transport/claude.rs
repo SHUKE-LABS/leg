@@ -1433,6 +1433,8 @@ mod tests {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: crate::thinking::ThinkingConfig::disabled(),
             context_budget: None,
+            context_reserve_tokens: None,
+            context_keep_recent_tokens: None,
             context_policy: None,
             fallback_routes: Vec::new(),
             max_retries: crate::config::DEFAULT_MAX_RETRIES,

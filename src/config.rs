@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::error::{LegError, Result};
@@ -25,7 +26,7 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// Default Anthropic model id when `LEG_MODEL` is unset.
-pub const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 
 /// Default model id used by either OpenAI wire protocol when `LEG_MODEL` is unset.
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4.1-mini";
@@ -46,10 +47,13 @@ pub const DEFAULT_MAX_TOKENS: u32 = 32000;
 /// Upper cap for the default recent-history token allowance.
 pub const DEFAULT_CONTEXT_KEEP_RECENT_TOKENS_CAP: u64 = 8192;
 
+/// Context window used for a model whose own window leg does not know.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+
 /// Input and output allowances used by context-window management.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
-    /// Explicit model context window.
+    /// The primary route's context window, in tokens.
     pub window_tokens: u64,
     /// Tokens reserved for the next provider reply and internal summary.
     pub reserve_tokens: u64,
@@ -105,6 +109,56 @@ pub(crate) fn route_context_budget(
         reserve_tokens: policy.reserve_tokens,
         keep_recent_tokens,
     })
+}
+
+/// Derives the primary route's context budget from its window.
+///
+/// The reserve defaults to the reply capacity every route leaves free, and the
+/// keep-recent allowance to half the usable budget, capped. A reserve that
+/// cannot fit the window, or a keep-recent allowance that does not fit the
+/// usable budget, is a configuration error.
+fn context_budget_for(
+    window_tokens: u64,
+    configured_reserve: Option<u64>,
+    configured_keep_recent: Option<u64>,
+    max_tokens: u32,
+) -> Result<ContextBudget> {
+    let reserve_tokens = configured_reserve.unwrap_or(max_tokens as u64);
+    if reserve_tokens >= window_tokens {
+        return Err(LegError::Config(format!(
+            "LEG_CONTEXT_RESERVE_TOKENS ({reserve_tokens}) must be less than the primary route's context window ({window_tokens}); every LEG_FALLBACK_ROUTES route carries its own window"
+        )));
+    }
+    let usable = window_tokens - reserve_tokens;
+    let default_keep_recent = (usable / 2).min(DEFAULT_CONTEXT_KEEP_RECENT_TOKENS_CAP);
+    let keep_recent_tokens = configured_keep_recent.unwrap_or(default_keep_recent);
+    if keep_recent_tokens == 0 || keep_recent_tokens >= usable {
+        return Err(LegError::Config(format!(
+            "LEG_CONTEXT_KEEP_RECENT_TOKENS ({keep_recent_tokens}) must satisfy 0 < keep_recent < usable context budget ({usable} = window - reserve); increase LEG_CONTEXT_WINDOW_TOKENS or lower LEG_CONTEXT_RESERVE_TOKENS"
+        )));
+    }
+    Ok(ContextBudget {
+        window_tokens,
+        reserve_tokens,
+        keep_recent_tokens,
+    })
+}
+
+/// The unknown-window line prints once per process.
+static UNKNOWN_CONTEXT_WINDOW_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// The line leg prints when a model has no known context window.
+fn unknown_context_window_warning(model: &str) -> String {
+    format!(
+        "warning: model {model:?} has no known context window; using {DEFAULT_CONTEXT_WINDOW_TOKENS} tokens; set LEG_CONTEXT_WINDOW_TOKENS to name the model's window"
+    )
+}
+
+/// Warns once per process that the selected model's own window is unknown.
+fn warn_unknown_context_window(model: &str) {
+    if !UNKNOWN_CONTEXT_WINDOW_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("{}", unknown_context_window_warning(model));
+    }
 }
 
 /// Default number of retries for transient provider failures.
@@ -214,11 +268,18 @@ pub struct LegConfig {
     /// Provider-neutral thinking configuration resolved from `LEG_THINKING`,
     /// `LEG_THINKING_MAP`, and the selected model's capability table.
     pub(crate) thinking: ThinkingConfig,
-    /// Explicit context-window policy. `None` leaves stateless calls without
-    /// budgeting; session entry points require this to be configured.
+    /// The primary route's context budget. `None` leaves stateless calls
+    /// without budgeting; a session resolves one before it starts.
     pub context_budget: Option<ContextBudget>,
+    /// The tokens reserved for the next provider reply, from
+    /// `LEG_CONTEXT_RESERVE_TOKENS`. `None` falls back to `LEG_MAX_TOKENS`.
+    pub context_reserve_tokens: Option<u64>,
+    /// The recent history kept during compaction, from
+    /// `LEG_CONTEXT_KEEP_RECENT_TOKENS`. `None` derives it from the route's
+    /// own window.
+    pub context_keep_recent_tokens: Option<u64>,
     /// The raw context-window policy every route derives its own budget
-    /// from. `None` when no window is configured.
+    /// from. `None` until a session resolves one.
     pub(crate) context_policy: Option<ContextPolicy>,
     /// Maximum retries per provider request. From `LEG_MAX_RETRIES`,
     /// defaulting to [`DEFAULT_MAX_RETRIES`]; zero disables retries.
@@ -249,13 +310,38 @@ pub struct LegConfig {
 }
 
 impl LegConfig {
-    /// Requires an explicit model context window for a long-lived session.
-    pub fn require_context_budget(&self) -> Result<ContextBudget> {
-        self.context_budget.ok_or_else(|| {
-            LegError::Config(
-                "LEG_CONTEXT_WINDOW_TOKENS is required for session and session-backed exchange; set the model's context window explicitly".to_string(),
-            )
-        })
+    /// Resolves the context budget a long-lived session runs under.
+    ///
+    /// The primary route's window is the operator's `LEG_CONTEXT_WINDOW_TOKENS`,
+    /// else the model's own window, else [`DEFAULT_CONTEXT_WINDOW_TOKENS`] with
+    /// one line on stderr that names the model and the variable. The budget and
+    /// the shared policy are installed, so every fallback route derives its own
+    /// budget from its own window.
+    pub fn resolve_context_budget(&mut self) -> Result<ContextBudget> {
+        if let Some(budget) = self.context_budget {
+            return Ok(budget);
+        }
+        let window_tokens = match crate::thinking::model_context_window(self.provider, &self.model)
+        {
+            Some(window_tokens) => window_tokens,
+            None => {
+                warn_unknown_context_window(&self.model);
+                DEFAULT_CONTEXT_WINDOW_TOKENS
+            }
+        };
+        let budget = context_budget_for(
+            window_tokens,
+            self.context_reserve_tokens,
+            self.context_keep_recent_tokens,
+            self.max_tokens,
+        )?;
+        self.context_budget = Some(budget);
+        self.context_policy = Some(ContextPolicy {
+            window_tokens,
+            reserve_tokens: budget.reserve_tokens,
+            keep_recent_tokens: self.context_keep_recent_tokens,
+        });
+        Ok(budget)
     }
 
     /// Loads configuration from the process environment.
@@ -397,32 +483,12 @@ impl LegConfig {
             non_empty(lookup("LEG_CONTEXT_KEEP_RECENT_TOKENS")),
         )?;
         let context_budget = match context_window_tokens {
-            Some(window_tokens) => {
-                let reserve_tokens = configured_reserve.unwrap_or(max_tokens as u64);
-                if reserve_tokens >= window_tokens {
-                    return Err(LegError::Config(format!(
-                        "LEG_CONTEXT_RESERVE_TOKENS ({reserve_tokens}) must be less than the primary route's context window ({window_tokens}); every LEG_FALLBACK_ROUTES route carries its own window"
-                    )));
-                }
-                let usable = window_tokens - reserve_tokens;
-                let default_keep_recent = (usable / 2).min(DEFAULT_CONTEXT_KEEP_RECENT_TOKENS_CAP);
-                let keep_recent_tokens = configured_keep_recent.unwrap_or(default_keep_recent);
-                if keep_recent_tokens == 0 || keep_recent_tokens >= usable {
-                    return Err(LegError::Config(format!(
-                        "LEG_CONTEXT_KEEP_RECENT_TOKENS ({keep_recent_tokens}) must satisfy 0 < keep_recent < usable context budget ({usable} = window - reserve); increase LEG_CONTEXT_WINDOW_TOKENS or lower LEG_CONTEXT_RESERVE_TOKENS"
-                    )));
-                }
-                Some(ContextBudget {
-                    window_tokens,
-                    reserve_tokens,
-                    keep_recent_tokens,
-                })
-            }
-            None if configured_reserve.is_some() || configured_keep_recent.is_some() => {
-                return Err(LegError::Config(
-                    "LEG_CONTEXT_WINDOW_TOKENS is required when LEG_CONTEXT_RESERVE_TOKENS or LEG_CONTEXT_KEEP_RECENT_TOKENS is set".to_string(),
-                ));
-            }
+            Some(window_tokens) => Some(context_budget_for(
+                window_tokens,
+                configured_reserve,
+                configured_keep_recent,
+                max_tokens,
+            )?),
             None => None,
         };
         // The raw policy is kept so every fallback route derives its own
@@ -484,6 +550,8 @@ impl LegConfig {
             max_tokens,
             thinking,
             context_budget,
+            context_reserve_tokens: configured_reserve,
+            context_keep_recent_tokens: configured_keep_recent,
             context_policy,
             max_retries,
             retry_base_delay: Duration::from_millis(retry_base_delay_ms),
@@ -1073,11 +1141,128 @@ mod tests {
     }
 
     #[test]
-    fn long_lived_session_requires_an_explicit_context_window() {
+    fn a_session_resolves_its_window_from_the_model() {
+        let mut cfg = LegConfig::from_lookup(lookup_from(&[("ANTHROPIC_API_KEY", "secret")]))
+            .expect("a session may start without an explicit window");
+        assert_eq!(
+            cfg.context_budget, None,
+            "a stateless call carries no budget"
+        );
+        let budget = cfg
+            .resolve_context_budget()
+            .expect("the default model names its own window");
+        assert_eq!(budget.window_tokens, 1_000_000);
+        assert_eq!(cfg.context_budget, Some(budget));
+        let policy = cfg.context_policy.expect("a context policy");
+        assert_eq!(policy.window_tokens, 1_000_000);
+    }
+
+    #[test]
+    fn the_explicit_window_wins_over_the_models_own_window() {
+        let mut cfg = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "secret"),
+            ("LEG_MODEL", "claude-sonnet-5-6"),
+            ("LEG_CONTEXT_WINDOW_TOKENS", "100000"),
+        ]))
+        .expect("config");
+        let budget = cfg.resolve_context_budget().expect("a budget");
+        assert_eq!(budget.window_tokens, 100_000);
+    }
+
+    #[test]
+    fn a_known_model_names_its_own_window() {
+        for (model, window_tokens) in [
+            ("claude-opus-5-6", 1_000_000),
+            ("claude-sonnet-5-6", 1_000_000),
+            ("claude-haiku-5-5", 1_000_000),
+            ("claude-opus-4-6", 1_000_000),
+            ("claude-sonnet-4-6", 1_000_000),
+            ("claude-opus-4-8", 1_000_000),
+            ("claude-opus-4", 200_000),
+            ("claude-sonnet-4-5", 200_000),
+        ] {
+            let mut cfg = LegConfig::from_lookup(lookup_from(&[
+                ("ANTHROPIC_API_KEY", "secret"),
+                ("LEG_MODEL", model),
+            ]))
+            .expect("config");
+            let budget = cfg.resolve_context_budget().expect("a budget");
+            assert_eq!(budget.window_tokens, window_tokens, "{model}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_model_uses_the_default_window_and_says_so() {
+        let mut cfg = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "secret"),
+            ("LEG_MODEL", "vendor-unknown-model"),
+        ]))
+        .expect("config");
+        let budget = cfg.resolve_context_budget().expect("a budget");
+        assert_eq!(budget.window_tokens, DEFAULT_CONTEXT_WINDOW_TOKENS);
+        let warning = unknown_context_window_warning("vendor-unknown-model");
+        assert!(warning.contains("vendor-unknown-model"), "{warning}");
+        assert!(warning.contains("LEG_CONTEXT_WINDOW_TOKENS"), "{warning}");
+        assert_eq!(warning.matches("warning:").count(), 1, "{warning}");
+    }
+
+    #[test]
+    fn an_invalid_window_still_fails_at_load() {
+        for value in ["0", "wide"] {
+            let error = LegConfig::from_lookup(lookup_from(&[
+                ("ANTHROPIC_API_KEY", "secret"),
+                ("LEG_CONTEXT_WINDOW_TOKENS", value),
+            ]))
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("LEG_CONTEXT_WINDOW_TOKENS"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reserve_and_keep_recent_alone_no_longer_fail_a_session() {
+        let mut cfg = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "secret"),
+            ("LEG_CONTEXT_RESERVE_TOKENS", "20000"),
+            ("LEG_CONTEXT_KEEP_RECENT_TOKENS", "4096"),
+        ]))
+        .expect("a session may start with only the reserve and keep-recent set");
+        let budget = cfg.resolve_context_budget().expect("a budget");
+        assert_eq!(budget.window_tokens, 1_000_000);
+        assert_eq!(budget.reserve_tokens, 20_000);
+        assert_eq!(budget.keep_recent_tokens, 4096);
+    }
+
+    #[test]
+    fn the_range_checks_use_the_chosen_window() {
+        let mut cfg = LegConfig::from_lookup(lookup_from(&[
+            ("ANTHROPIC_API_KEY", "secret"),
+            ("LEG_MODEL", "claude-sonnet-5-6"),
+            ("LEG_CONTEXT_RESERVE_TOKENS", "2000000"),
+        ]))
+        .expect("config");
+        let error = cfg.resolve_context_budget().unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("2000000"), "{message}");
+        assert!(message.contains("1000000"), "{message}");
+    }
+
+    #[test]
+    fn a_stateless_call_keeps_its_budget_free() {
         let cfg = LegConfig::from_lookup(lookup_from(&[("ANTHROPIC_API_KEY", "secret")]))
-            .expect("stateless config may omit a model window");
-        let error = cfg.require_context_budget().unwrap_err();
-        assert!(error.to_string().contains("LEG_CONTEXT_WINDOW_TOKENS"));
+            .expect("config");
+        assert_eq!(cfg.context_budget, None);
+        assert_eq!(cfg.context_policy, None);
+    }
+
+    #[test]
+    fn the_default_model_is_claude_sonnet_5_6() {
+        let cfg = LegConfig::from_lookup(lookup_from(&[("ANTHROPIC_API_KEY", "secret")]))
+            .expect("config");
+        assert_eq!(cfg.model, "claude-sonnet-5-6");
+        assert_eq!(DEFAULT_MODEL, "claude-sonnet-5-6");
     }
 
     #[test]

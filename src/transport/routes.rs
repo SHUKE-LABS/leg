@@ -192,9 +192,9 @@ pub(crate) struct Route {
 
 /// The context policy of one route.
 ///
-/// Every route carries its own window: the primary route's is the configured
-/// `LEG_CONTEXT_WINDOW_TOKENS`, and every fallback route has the window its
-/// own configuration names.
+/// Every route carries its own window: the primary route's is the model's own
+/// window, unless `LEG_CONTEXT_WINDOW_TOKENS` names one, and every fallback
+/// route has the window its own configuration names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteContext {
     /// The route has no context policy: the request it serves is not
