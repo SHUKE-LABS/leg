@@ -3033,6 +3033,62 @@ fn companion_controller_contract_and_cleanup() {
     assert!(format!("{events:?}").contains("invalid key [REDACTED]"));
     assert_eq!(provider.finish().len(), 2);
 
+    // With no provider variables a turn uses the per-user provider file, and
+    // its key is redacted like an inherited one.
+    let file_key = "provider-file-key-458";
+    let config = scratch.path().join("config");
+    environment.set("XDG_CONFIG_HOME", &config);
+    environment.set("APPDATA", &config);
+    for name in [
+        "LEG_PROVIDER",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_RESPONSES_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "LEG_MODEL",
+        "LEG_CONTEXT_WINDOW_TOKENS",
+    ] {
+        environment.remove(name);
+    }
+    let provider = MockProvider::start(vec![MockReply::error(
+        401,
+        json!({"error":{"type":"authentication_error","message":format!("invalid key {file_key}")}}).to_string(),
+    )]);
+    leg_user_config::write_provider_file(
+        &config.join("leg").join("provider.json"),
+        &leg_user_config::ProviderSettings {
+            provider: "anthropic".into(),
+            api_key: file_key.into(),
+            base_url: Some(provider.base_url.clone()),
+            model: Some("claude-file-fixture".into()),
+            context_window_tokens: Some(200_000),
+        },
+    )
+    .expect("save provider file");
+    let mut turn = client(
+        Some(leg.clone()),
+        &supervisor,
+        &scratch.path().join("provider-file-store"),
+    )
+    .start(TurnRequest::new("file request", &cwd, LegSession::New))
+    .expect("the provider file is enough to start a turn");
+    let events = collect_events(&mut turn);
+    let outcome = format!("{:?}", turn.wait().expect("provider failure is a result"));
+    for text in [&outcome, &format!("{events:?}")] {
+        assert!(text.contains("invalid key [REDACTED]"), "{text}");
+        assert!(!text.contains(file_key), "{text}");
+    }
+    let requests = provider.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.contains(file_key));
+    assert_eq!(requests[0].body["model"], "claude-file-fixture");
+    environment.set("ANTHROPIC_API_KEY", sentinel);
+    environment.set("LEG_MODEL", "claude-controller-fixture");
+    environment.set("LEG_CONTEXT_WINDOW_TOKENS", "200000");
+
     // The supervisor lock blocks another process before it makes a provider
     // request, while a first new-session request is still in flight.
     let reply_gate = ReplyGate::new();

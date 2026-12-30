@@ -5,10 +5,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use leg_user_config::{provider_file_path, read_provider_file};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -957,10 +958,66 @@ pub(crate) fn redact_credentials(message: String) -> String {
     if let Some(routes) = std::env::var_os("LEG_FALLBACK_ROUTES") {
         secrets.extend(fallback_route_secrets(&routes.to_string_lossy()));
     }
+    if let Some(path) = provider_file_path(|name| std::env::var(name).ok()) {
+        static KEYS: Mutex<ProviderFileKeys> = Mutex::new(ProviderFileKeys::new());
+        let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+        secrets.extend_from_slice(keys.refresh(&path));
+    }
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     secrets
         .iter()
         .fold(message, |text, secret| text.replace(secret, "[REDACTED]"))
+}
+
+/// Every key this process has seen in the per-user `provider.json`.
+///
+/// A replaced key stays in the list, because a turn that started with it can
+/// still report it.
+struct ProviderFileKeys {
+    keys: Vec<String>,
+    /// The version of the file that was read last. Redaction runs for every
+    /// string of a transcript, so an unchanged file is not read again.
+    version: Option<FileVersion>,
+}
+
+#[derive(PartialEq)]
+struct FileVersion {
+    modified: Option<SystemTime>,
+    length: u64,
+    /// Each save makes a new file, so this tells apart two saves of the same
+    /// length within one tick of the file system's clock.
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl ProviderFileKeys {
+    const fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            version: None,
+        }
+    }
+
+    fn refresh(&mut self, path: &Path) -> &[String] {
+        let version = std::fs::metadata(path).ok().map(|metadata| FileVersion {
+            modified: metadata.modified().ok(),
+            length: metadata.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+        });
+        // A file that cannot be used is tried again each time: `chmod` makes
+        // it usable without changing its version.
+        if version.is_some()
+            && version != self.version
+            && let Ok(Some(settings)) = read_provider_file(path)
+        {
+            if !self.keys.contains(&settings.api_key) {
+                self.keys.push(settings.api_key);
+            }
+            self.version = version;
+        }
+        &self.keys
+    }
 }
 
 /// The secrets inside a `LEG_FALLBACK_ROUTES` value: every route credential,
@@ -1229,6 +1286,43 @@ mod tests {
         let message = startup_failure_text(&long);
         assert!(!message.contains("start"), "{message}");
         assert!(message.contains("[REDA"), "{message}");
+    }
+
+    #[test]
+    fn provider_file_keys_follow_the_file_and_keep_replaced_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("leg").join("provider.json");
+        let save = |key: &str| {
+            let settings = leg_user_config::ProviderSettings {
+                provider: "anthropic".into(),
+                api_key: key.into(),
+                base_url: None,
+                model: None,
+                context_window_tokens: None,
+            };
+            leg_user_config::write_provider_file(&path, &settings).unwrap();
+        };
+        let mut keys = ProviderFileKeys::new();
+        assert!(keys.refresh(&path).is_empty());
+
+        save("first-file-key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |mode| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(0o644);
+            assert!(keys.refresh(&path).is_empty());
+            set_mode(0o600);
+        }
+        assert_eq!(keys.refresh(&path), ["first-file-key"]);
+
+        save("other-length-file-key");
+        let both = ["first-file-key", "other-length-file-key"];
+        assert_eq!(keys.refresh(&path), both);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(keys.refresh(&path), both);
     }
 
     #[test]

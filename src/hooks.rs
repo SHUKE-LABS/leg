@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use leg_user_config::user_config_dir;
 use serde::Deserialize;
 
 use crate::error::{LegError, Result};
@@ -142,7 +143,7 @@ pub fn discover_hook_config_paths(
 ) -> HookConfigPaths {
     let explicit = non_empty(lookup(HOOKS_CONFIG_ENV)).map(PathBuf::from);
     let project = Some(cwd.join(".leg").join("hooks.json"));
-    let user = user_config_path(lookup);
+    let user = user_config_dir(lookup).map(|folder| folder.join("hooks.json"));
     HookConfigPaths {
         explicit,
         project,
@@ -183,26 +184,6 @@ pub fn load_hook_set(
     }
 
     Ok(HookSet::default())
-}
-
-fn user_config_path(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        non_empty(lookup("APPDATA")).map(|root| PathBuf::from(root).join("leg").join("hooks.json"))
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(root) = non_empty(lookup("XDG_CONFIG_HOME")) {
-            Some(PathBuf::from(root).join("leg").join("hooks.json"))
-        } else {
-            non_empty(lookup("HOME")).map(|root| {
-                PathBuf::from(root)
-                    .join(".config")
-                    .join("leg")
-                    .join("hooks.json")
-            })
-        }
-    }
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {

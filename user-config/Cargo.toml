@@ -1,0 +1,13 @@
+[package]
+name = "leg-user-config"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Per-user configuration files shared by leg and its companion hosts"
+
+[lib]
+name = "leg_user_config"
+
+[dependencies]
+serde_json = "1.0"
