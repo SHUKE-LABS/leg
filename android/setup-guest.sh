@@ -16,9 +16,9 @@ set -euo pipefail
 ALPINE_RELEASE=3.20.3
 ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/aarch64/alpine-minirootfs-3.20.3-aarch64.tar.gz"
 ALPINE_SHA256=041fa34a81788242df9e78fa69b97ab45b8ec47ddbf88864755610414a7bf3de
-LEG_VERSION=0.56.13
-LEG_URL="https://github.com/SHUKE-LABS/leg/releases/download/v0.56.13/leg-0.56.13-aarch64-unknown-linux-musl.tar.gz"
-LEG_SHA256=c5648658130dd3fac8c0e624caa628e0527109c54e6059f989475d2674804df7
+LEG_VERSION=0.58.0
+LEG_URL="https://github.com/SHUKE-LABS/leg/releases/download/v0.58.0/leg-0.58.0-aarch64-unknown-linux-musl.tar.gz"
+LEG_SHA256=4d86e7e3e19838b4ee413eb442dc8808a48381a3e95b653b616a048dc4e6997c
 
 CONTAINER=leg-alpine
 CACHE_DIR="${HOME:?}/.cache/leg-android"
@@ -96,7 +96,7 @@ install_leg() {
     fetch "${LEG_URL}" "${LEG_SHA256}"
     guest tar xzof - -C /usr/local/bin <"${CACHE_DIR}/${LEG_URL##*/}"
     guest sh -c 'mkdir -p /etc/leg-android && cd /usr/local/bin \
-        && sha256sum leg leg-tui leg-web leg-ui-supervisor >/etc/leg-android/SHA256SUMS' </dev/null
+        && sha256sum leg leg-tui leg-web leg-ui-supervisor leg-bridge >/etc/leg-android/SHA256SUMS' </dev/null
     record leg "${LEG_SHA256}"
 }
 
@@ -150,7 +150,7 @@ pair() {
         <<<"${code}"
     say "paired; a new login of the guest uses the code"
     guest sh -c 'command -v leg-bridge' >/dev/null </dev/null \
-        || say "warning: leg ${LEG_VERSION} has no leg-bridge; android/README.md says how to add it"
+        || say "warning: this guest has no leg-bridge; run '$0 install' to update leg"
 }
 
 unpair() {

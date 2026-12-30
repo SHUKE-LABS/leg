@@ -12,16 +12,27 @@ trap 'rm -rf "${WORK}"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; [[ ! -f "${WORK}/out" ]] || cat "${WORK}/out" >&2; exit 1; }
 
-# The archives the stub curl serves.
+VERSION="$(sed -n 's/^LEG_VERSION=//p' "${ROOT}/android/setup-guest.sh")"
+OLD_VERSION=0.56.13 # the last pin without leg-bridge
+
+# The archives the stub curl serves. The "binary" leg holds its version.
 mkdir -p "${WORK}/remote" "${WORK}/leg"
 echo alpine-image >"${WORK}/remote/alpine-minirootfs-3.20.3-aarch64.tar.gz"
-for name in leg leg-tui leg-web leg-ui-supervisor; do echo "binary ${name}" >"${WORK}/leg/${name}"; done
-tar czf "${WORK}/remote/leg-0.56.13-aarch64-unknown-linux-musl.tar.gz" -C "${WORK}/leg" .
+archive() { echo "${WORK}/remote/leg-$1-aarch64-unknown-linux-musl.tar.gz"; }
+for name in leg-tui leg-web leg-ui-supervisor; do echo "binary ${name}" >"${WORK}/leg/${name}"; done
+echo "leg ${OLD_VERSION}" >"${WORK}/leg/leg"
+tar czf "$(archive "${OLD_VERSION}")" -C "${WORK}/leg" .
+echo "leg ${VERSION}" >"${WORK}/leg/leg"
+echo "binary leg-bridge" >"${WORK}/leg/leg-bridge"
+tar czf "$(archive "${VERSION}")" -C "${WORK}/leg" .
 digest() { sha256sum "$1" | cut -d ' ' -f 1; }
 SETUP="${WORK}/setup-guest.sh"
 sed -e "s/^ALPINE_SHA256=.*/ALPINE_SHA256=$(digest "${WORK}"/remote/alpine-*)/" \
-    -e "s/^LEG_SHA256=.*/LEG_SHA256=$(digest "${WORK}"/remote/leg-*)/" \
+    -e "s/^LEG_SHA256=.*/LEG_SHA256=$(digest "$(archive "${VERSION}")")/" \
     "${ROOT}/android/setup-guest.sh" >"${SETUP}"
+OLD_SETUP="${WORK}/old-setup-guest.sh"
+sed -e "/^LEG_/s/${VERSION}/${OLD_VERSION}/g" -e "s/ leg-bridge >/ >/" \
+    -e "s/^LEG_SHA256=.*/LEG_SHA256=$(digest "$(archive "${OLD_VERSION}")")/" "${SETUP}" >"${OLD_SETUP}"
 
 mkdir -p "${WORK}/bin" "${WORK}/late"
 stub() { cat >"$1"; chmod +x "$1"; }
@@ -63,7 +74,7 @@ case "$1" in
             "apk --print-arch") echo aarch64 ;;
             "apk add --no-cache bash") [[ -z "${STUB_OFFLINE:-}" ]] || exit 1; touch "${root}/bash" ;;
             "cat "*) cat "${root}$2" ;;
-            "leg --version") echo "leg 0.56.13" ;;
+            "leg --version") cat "${root}/usr/local/bin/leg" ;;
             "bash -lc printf ready") [[ -f "${root}/bash" ]] && printf ready ;;
             "tar "*) tar xzf - -C "${root}/usr/local/bin" ;;
             "sh -c command -v bash") [[ -f "${root}/bash" ]] ;;
@@ -91,7 +102,7 @@ setup() {
     env PATH="${STATE}/bin:${WORK}/bin:${PATH}" HOME="${STATE}/home" PREFIX=/termux TERMUX_VERSION=test \
         STUB_STATE="${STATE}" STUB_REMOTE="${WORK}/remote" STUB_LATE="${WORK}/late" \
         STUB_OFFLINE="${OFFLINE:-}" STUB_MACHINE="${MACHINE:-aarch64}" \
-        bash "${SETUP}" "$@" >"${WORK}/out" 2>&1 || status=$?
+        bash "${SCRIPT:-${SETUP}}" "$@" >"${WORK}/out" 2>&1 || status=$?
     [[ "${status}" == "${expected}" ]] || fail "${CASE}: '$*' exited ${status}, expected ${expected}"
 }
 prints() { grep -Fq -- "$1" "${WORK}/out" || fail "${CASE}: the output has no '$1'"; }
@@ -102,7 +113,8 @@ setup 0 install
 prints "Inst proot [1.0] (2.0"
 prints "ok: guest architecture: aarch64"
 prints "ok: Alpine image SHA-256"
-prints "ok: leg: leg 0.56.13"
+prints "ok: leg: leg ${VERSION}"
+prints "leg-bridge: OK"
 prints "ok: bash: ready"
 
 CASE=repeat
@@ -111,9 +123,14 @@ OFFLINE=1 setup 0 install
 ! called '^(curl|apt-get|proot-distro (install|remove))|apk add|tar ' || fail "a repeat changed something"
 
 CASE=changed-binary
-echo changed >"${STATE}/containers/leg-alpine/usr/local/bin/leg-tui"
-setup 1 verify
-prints "a leg binary changed"
+for name in leg-tui leg-bridge; do
+    binary="${STATE}/containers/leg-alpine/usr/local/bin/${name}"
+    cp "${binary}" "${WORK}/saved"
+    echo changed >"${binary}"
+    setup 1 verify
+    prints "a leg binary changed"
+    cp "${WORK}/saved" "${binary}"
+done
 
 CASE=pair
 guest="${STATE}/containers/leg-alpine"
@@ -125,14 +142,12 @@ for wrong in "" "leg1-40123-abcd" "${code}0" "leg2${code#leg1}" "${code};reboot"
 done
 [[ ! -e "${guest}/root" ]] || fail "a wrong code was written"
 setup 0 pair <<<"${code}"
-prints "has no leg-bridge"
+! grep -Fq "has no leg-bridge" "${WORK}/out" || fail "a warning without a reason"
 [[ "$(cat "${guest}/root/.config/leg/bridge-pairing")" == "${code}" ]] || fail "the code is not in the guest"
 [[ "$(stat -c %a "${guest}/root/.config/leg/bridge-pairing")" == 600 ]] || fail "others can read the code"
 grep -Fq "LEG_BRIDGE_HOST_PAIRING=" "${guest}/etc/profile.d/leg-bridge.sh" || fail "a login does not find the code"
 ! grep -Fq "${code}" "${WORK}/out" "${STATE}/calls" || fail "the code is in the output or in an argument"
-touch "${guest}/usr/local/bin/leg-bridge"
 setup 0 pair <<<"${code/40123/40124}"
-! grep -Fq "has no leg-bridge" "${WORK}/out" || fail "a warning without a reason"
 grep -Fq 40124 "${guest}/root/.config/leg/bridge-pairing" || fail "the new code did not replace the old one"
 setup 0 unpair
 [[ -z "$(find "${guest}/root" "${guest}/etc/profile.d" -type f)" ]] || fail "unpair left the code"
@@ -149,6 +164,25 @@ setup 0 reset
 prints "there is no leg-alpine guest"
 setup 1 verify
 prints "is not installed"
+
+begin old-pin
+guest="${STATE}/containers/leg-alpine"
+SCRIPT="${OLD_SETUP}" setup 0 install
+prints "ok: leg: leg ${OLD_VERSION}"
+[[ ! -e "${guest}/usr/local/bin/leg-bridge" ]] || fail "the old archive has leg-bridge"
+setup 0 pair <<<"${code}"
+prints "has no leg-bridge"
+mkdir -p "${guest}/root/.local/share/leg"
+echo session >"${guest}/root/.local/share/leg/session"
+: >"${STATE}/calls"
+setup 0 install
+prints "ok: leg: leg ${VERSION}"
+prints "leg-bridge: OK"
+! called 'proot-distro (install|remove)' || fail "the update replaced the guest"
+[[ "$(cat "${guest}/root/.local/share/leg/session")" == session ]] || fail "the update lost a session"
+[[ "$(cat "${guest}/root/.config/leg/bridge-pairing")" == "${code}" ]] || fail "the update lost the pairing"
+setup 0 pair <<<"${code}"
+! grep -Fq "has no leg-bridge" "${WORK}/out" || fail "a warning after the update"
 
 begin offline-package
 OFFLINE=1 setup 1 install
