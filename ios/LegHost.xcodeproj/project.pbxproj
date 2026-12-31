@@ -46,8 +46,13 @@
 		II11II11II11II11II110001 /* GuestInputLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = II11II11II11II11II110002 /* GuestInputLog.swift */; };
 		II11II11II11II11II110003 /* GuestInputLogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II11II11II11II11II110004 /* GuestInputLogTests.swift */; };
 		LL11LL11LL11LL11LL110001 /* GuestSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = LL11LL11LL11LL11LL110002 /* GuestSessionService.swift */; };
+		MM11MM11MM11MM11MM110001 /* ChatExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110002 /* ChatExchange.swift */; };
+		MM11MM11MM11MM11MM110003 /* ChatModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110004 /* ChatModel.swift */; };
+		MM11MM11MM11MM11MM110005 /* ChatScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110006 /* ChatScreen.swift */; };
+		MM11MM11MM11MM11MM110007 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110008 /* SettingsView.swift */; };
 		LL11LL11LL11LL11LL110003 /* GuestSessionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = LL11LL11LL11LL11LL110004 /* GuestSessionClient.swift */; };
 		LL11LL11LL11LL11LL110005 /* GuestSessionServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LL11LL11LL11LL11LL110006 /* GuestSessionServiceTests.swift */; };
+		MM11MM11MM11MM11MM110009 /* ChatModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110010 /* ChatModelTests.swift */; };
 		LL11LL11LL11LL11LL110007 /* GuestSessionClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LL11LL11LL11LL11LL110008 /* GuestSessionClientTests.swift */; };
 		KK11KK11KK11KK11KK110081 /* GuestNameServers.swift in Sources */ = {isa = PBXBuildFile; fileRef = KK11KK11KK11KK11KK110001 /* GuestNameServers.swift */; };
 		KK11KK11KK11KK11KK110082 /* GuestResolver.c in Sources */ = {isa = PBXBuildFile; fileRef = KK11KK11KK11KK11KK110002 /* GuestResolver.c */; };
@@ -71,6 +76,7 @@
 		JJ11JJ11JJ11JJ11JJ110081 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110001 /* AboutView.swift */; };
 		JJ11JJ11JJ11JJ11JJ110082 /* GuestReset.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110002 /* GuestReset.swift */; };
 		JJ11JJ11JJ11JJ11JJ110083 /* GuestResetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110003 /* GuestResetTests.swift */; };
+		MM11MM11MM11MM11MM110011 /* ChatUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110012 /* ChatUITests.swift */; };
 		JJ11JJ11JJ11JJ11JJ110084 /* AboutUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110004 /* AboutUITests.swift */; };
 		JJ11JJ11JJ11JJ11JJ110085 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110005 /* Assets.xcassets */; };
 		JJ11JJ11JJ11JJ11JJ110086 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110006 /* PrivacyInfo.xcprivacy */; };
@@ -140,8 +146,13 @@
 		II11II11II11II11II110002 /* GuestInputLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestInputLog.swift; sourceTree = "<group>"; };
 		II11II11II11II11II110004 /* GuestInputLogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestInputLogTests.swift; sourceTree = "<group>"; };
 		LL11LL11LL11LL11LL110002 /* GuestSessionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestSessionService.swift; sourceTree = "<group>"; };
+		MM11MM11MM11MM11MM110002 /* ChatExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatExchange.swift; sourceTree = "<group>"; };
+		MM11MM11MM11MM11MM110004 /* ChatModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatModel.swift; sourceTree = "<group>"; };
+		MM11MM11MM11MM11MM110006 /* ChatScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatScreen.swift; sourceTree = "<group>"; };
+		MM11MM11MM11MM11MM110008 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		LL11LL11LL11LL11LL110004 /* GuestSessionClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestSessionClient.swift; sourceTree = "<group>"; };
 		LL11LL11LL11LL11LL110006 /* GuestSessionServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestSessionServiceTests.swift; sourceTree = "<group>"; };
+		MM11MM11MM11MM11MM110010 /* ChatModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatModelTests.swift; sourceTree = "<group>"; };
 		LL11LL11LL11LL11LL110008 /* GuestSessionClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestSessionClientTests.swift; sourceTree = "<group>"; };
 		KK11KK11KK11KK11KK110001 /* GuestNameServers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestNameServers.swift; sourceTree = "<group>"; };
 		KK11KK11KK11KK11KK110002 /* GuestResolver.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = GuestResolver.c; sourceTree = "<group>"; };
@@ -166,6 +177,7 @@
 		JJ11JJ11JJ11JJ11JJ110001 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
 		JJ11JJ11JJ11JJ11JJ110002 /* GuestReset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestReset.swift; sourceTree = "<group>"; };
 		JJ11JJ11JJ11JJ11JJ110003 /* GuestResetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestResetTests.swift; sourceTree = "<group>"; };
+		MM11MM11MM11MM11MM110012 /* ChatUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatUITests.swift; sourceTree = "<group>"; };
 		JJ11JJ11JJ11JJ11JJ110004 /* AboutUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutUITests.swift; sourceTree = "<group>"; };
 		JJ11JJ11JJ11JJ11JJ110005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		JJ11JJ11JJ11JJ11JJ110006 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -226,6 +238,7 @@
 				GG11GG11GG11GG11GG11000B /* BridgeCapabilityUITests.swift */,
 				GG11GG11GG11GG11GG11000C /* SkillRelaunchUITests.swift */,
 				HH11HH11HH11HH11HH110003 /* ImageAttachmentUITests.swift */,
+				MM11MM11MM11MM11MM110012 /* ChatUITests.swift */,
 				JJ11JJ11JJ11JJ11JJ110004 /* AboutUITests.swift */,
 			);
 			path = LegHostUITests;
@@ -247,6 +260,7 @@
 				HH11HH11HH11HH11HH110002 /* ImageAttachmentsTests.swift */,
 				II11II11II11II11II110004 /* GuestInputLogTests.swift */,
 				LL11LL11LL11LL11LL110006 /* GuestSessionServiceTests.swift */,
+				MM11MM11MM11MM11MM110010 /* ChatModelTests.swift */,
 				LL11LL11LL11LL11LL110008 /* GuestSessionClientTests.swift */,
 				KK11KK11KK11KK11KK110003 /* GuestNameServersTests.swift */,
 				JJ11JJ11JJ11JJ11JJ110003 /* GuestResetTests.swift */,
@@ -280,6 +294,10 @@
 				HH11HH11HH11HH11HH110001 /* ImageAttachments.swift */,
 				II11II11II11II11II110002 /* GuestInputLog.swift */,
 				LL11LL11LL11LL11LL110002 /* GuestSessionService.swift */,
+				MM11MM11MM11MM11MM110002 /* ChatExchange.swift */,
+				MM11MM11MM11MM11MM110004 /* ChatModel.swift */,
+				MM11MM11MM11MM11MM110006 /* ChatScreen.swift */,
+				MM11MM11MM11MM11MM110008 /* SettingsView.swift */,
 				LL11LL11LL11LL11LL110004 /* GuestSessionClient.swift */,
 				KK11KK11KK11KK11KK110001 /* GuestNameServers.swift */,
 				KK11KK11KK11KK11KK110002 /* GuestResolver.c */,
@@ -571,6 +589,10 @@
 				HH11HH11HH11HH11HH110081 /* ImageAttachments.swift in Sources */,
 				II11II11II11II11II110001 /* GuestInputLog.swift in Sources */,
 				LL11LL11LL11LL11LL110001 /* GuestSessionService.swift in Sources */,
+				MM11MM11MM11MM11MM110001 /* ChatExchange.swift in Sources */,
+				MM11MM11MM11MM11MM110003 /* ChatModel.swift in Sources */,
+				MM11MM11MM11MM11MM110005 /* ChatScreen.swift in Sources */,
+				MM11MM11MM11MM11MM110007 /* SettingsView.swift in Sources */,
 				LL11LL11LL11LL11LL110003 /* GuestSessionClient.swift in Sources */,
 				KK11KK11KK11KK11KK110081 /* GuestNameServers.swift in Sources */,
 				KK11KK11KK11KK11KK110082 /* GuestResolver.c in Sources */,
@@ -587,6 +609,7 @@
 				GG11GG11GG11GG11GG11008B /* BridgeCapabilityUITests.swift in Sources */,
 				GG11GG11GG11GG11GG11008C /* SkillRelaunchUITests.swift in Sources */,
 				HH11HH11HH11HH11HH110083 /* ImageAttachmentUITests.swift in Sources */,
+				MM11MM11MM11MM11MM110011 /* ChatUITests.swift in Sources */,
 				JJ11JJ11JJ11JJ11JJ110084 /* AboutUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -608,6 +631,7 @@
 				HH11HH11HH11HH11HH110082 /* ImageAttachmentsTests.swift in Sources */,
 				II11II11II11II11II110003 /* GuestInputLogTests.swift in Sources */,
 				LL11LL11LL11LL11LL110005 /* GuestSessionServiceTests.swift in Sources */,
+				MM11MM11MM11MM11MM110009 /* ChatModelTests.swift in Sources */,
 				LL11LL11LL11LL11LL110007 /* GuestSessionClientTests.swift in Sources */,
 				KK11KK11KK11KK11KK110083 /* GuestNameServersTests.swift in Sources */,
 				JJ11JJ11JJ11JJ11JJ110083 /* GuestResetTests.swift in Sources */,

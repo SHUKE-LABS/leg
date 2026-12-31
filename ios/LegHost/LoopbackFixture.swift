@@ -25,6 +25,9 @@ final class LoopbackFixture {
         /// One turn of text, the inserted fixture image and text, answered
         /// with the final text and no tool round.
         case image
+        /// Any number of turns, each answered by the words of its prompt. See
+        /// `answerChat`.
+        case chat
     }
 
     /// The text the fixture streams in the first answer.
@@ -121,6 +124,7 @@ final class LoopbackFixture {
         case .unreachable: return 0
         case .delayed: return 2
         case .image: return 1
+        case .chat: return nil
         }
     }
 
@@ -129,6 +133,13 @@ final class LoopbackFixture {
     /// The delay is longer than the timeout of the guest, so a turn of the
     /// delayed scenario is still running when the host is interrupted.
     static let delayedAnswerDelay: TimeInterval = 120
+
+    /// The two parts of a chat reply.
+    static let chatParts = ["Here is the first part.", " Here is the second part."]
+    /// The time between the two parts.
+    private static let chatPartDelay: TimeInterval = 5
+    /// The chat prompts that were refused once.
+    private var refusedPrompts: Set<String> = []
 
     // MARK: - Listener
 
@@ -296,7 +307,58 @@ final class LoopbackFixture {
             }
             record(status: 200)
             answer(status: 200, on: connection, body: finalAnswer())
+        case .chat:
+            answerChat(request, on: connection)
         }
+    }
+
+    /// Answers by the last prompt of the user:
+    ///
+    /// - `fail 401`, `fail 429` or `fail 500` gets that status once and a
+    ///   reply after that;
+    /// - `tool` gets one bash call and then the final text;
+    /// - `hold` gets the first part of a reply that does not end;
+    /// - anything else gets a reply in two parts.
+    private func answerChat(_ request: FixtureRequest, on connection: NWConnection) {
+        let (prompt, hasToolResult) = Self.lastPrompt(request.body)
+        if let status = [401, 429, 500].first(where: { prompt.contains("fail \($0)") }),
+           refusedPrompts.insert(prompt).inserted {
+            record(status: status)
+            answer(status: status, on: connection, body: providerError())
+            return
+        }
+        record(status: 200)
+        if prompt.contains("tool") {
+            answer(status: 200, on: connection, body: hasToolResult ? finalAnswer() : firstAnswer())
+            return
+        }
+        // The reply ends with the connection, so it has no length.
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        let start = messageStart() + textDelta(Self.chatParts[0])
+        connection.send(content: Data((head + start).utf8), completion: .contentProcessed { _ in })
+        guard !prompt.contains("hold") else { return }
+        queue.asyncAfter(deadline: .now() + Self.chatPartDelay) { [weak self] in
+            guard let self else { return }
+            let end = self.textDelta(Self.chatParts[1]) + self.messageEnd()
+            connection.send(content: Data(end.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+
+    /// The text of the last prompt, and whether a tool result follows it.
+    private static func lastPrompt(_ body: Data) -> (text: String, hasToolResult: Bool) {
+        let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+        var hasToolResult = false
+        for message in (object["messages"] as? [[String: Any]] ?? []).reversed()
+        where message["role"] as? String == "user" {
+            if let text = message["content"] as? String { return (text, hasToolResult) }
+            let blocks = message["content"] as? [[String: Any]] ?? []
+            let texts = blocks.compactMap { $0["text"] as? String }
+            if !texts.isEmpty { return (texts.joined(separator: "\n"), hasToolResult) }
+            hasToolResult = hasToolResult || blocks.contains { $0["type"] as? String == "tool_result" }
+        }
+        return ("", hasToolResult)
     }
 
     /// Answers the request of a turn: the first one asks for the tool call,
@@ -360,7 +422,7 @@ final class LoopbackFixture {
         }
         if scenario == .image {
             problems.append(contentsOf: Self.imageTurnProblems(object))
-        } else if number == 2 && !carriesToolResult(object) {
+        } else if scenario != .chat && number == 2 && !carriesToolResult(object) {
             problems.append("tool-result")
         }
         return problems
@@ -445,6 +507,8 @@ final class LoopbackFixture {
         switch status {
         case 200: return "OK"
         case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 429: return "Too Many Requests"
         case 500: return "Internal Server Error"
         default: return "Status"
         }
@@ -483,24 +547,31 @@ final class LoopbackFixture {
 
     /// The final answer: the text that ends the turn.
     private func finalAnswer() -> String {
-        var body = sse("message_start", """
+        messageStart() + textDelta(Self.finalResponse) + messageEnd()
+    }
+
+    /// The start of an answer that is one block of text.
+    private func messageStart() -> String {
+        sse("message_start", """
         {"type":"message_start","message":{"id":"msg_ios_fixture_2","type":"message",\
         "role":"assistant","content":[],"model":"claude-ios-fixture","stop_reason":null,\
         "usage":{"input_tokens":1,"output_tokens":0}}}
-        """)
-        body += sse("content_block_start", """
+        """) + sse("content_block_start", """
         {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
         """)
-        body += sse("content_block_delta", """
-        {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\(Self.finalResponse)"}}
+    }
+
+    private func textDelta(_ text: String) -> String {
+        sse("content_block_delta", """
+        {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\(text)"}}
         """)
-        body += sse("content_block_stop", #"{"type":"content_block_stop","index":0}"#)
-        body += sse("message_delta", """
+    }
+
+    private func messageEnd() -> String {
+        sse("content_block_stop", #"{"type":"content_block_stop","index":0}"#) + sse("message_delta", """
         {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},\
         "usage":{"output_tokens":1}}
-        """)
-        body += sse("message_stop", #"{"type":"message_stop"}"#)
-        return body
+        """) + sse("message_stop", #"{"type":"message_stop"}"#)
     }
 
     /// The provider error body.

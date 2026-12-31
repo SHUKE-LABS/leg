@@ -7,13 +7,31 @@ struct GuestSession: Decodable, Equatable {
     struct Turn: Decodable, Equatable {
         enum Outcome: String, Decodable { case succeeded, failed, interrupted, incomplete }
 
+        /// A tool call and, when it ended, its result.
+        struct Tool: Decodable, Equatable {
+            struct Result: Decodable, Equatable {
+                let status: String
+                let result: String?
+                let error: String?
+            }
+
+            let toolUseId: String
+            let toolName: String
+            let input: BridgeJSON
+            let result: Result?
+        }
+
         let turnIndex: UInt64
         let prompt: String
         let outcome: Outcome
         let stopReason: String?
+        /// The last text of a turn that succeeded.
         let reply: String?
         let failureKind: String?
         let failureMessage: String?
+        /// The content blocks of each reply that called tools, in order.
+        let toolRounds: [BridgeJSON]
+        let tools: [Tool]
     }
 
     /// The id changes from `draft-…` to `sess-…` at the first turn. The
@@ -37,16 +55,29 @@ struct GuestTurnReceipt: Decodable, Equatable {
     let turnId: String
     let sessionId: String?
     let status: Status
+    /// Why the turn ended. `message` is there when it never started.
+    let outcome: BridgeJSON?
 }
 
 /// The state of a session at one cursor of its event stream.
 struct GuestSessionSnapshot: Decodable, Equatable {
     /// The turn that runs.
     struct ActiveTurn: Decodable, Equatable {
+        struct Tool: Decodable, Equatable {
+            let toolUseId: String
+            let toolName: String
+            let input: BridgeJSON
+            let status: String
+            let output: BridgeJSON?
+        }
+
         let turnId: String
+        /// The index the recorded turn has, once the turn started.
+        let turnIndex: UInt64?
         let prompt: String
         let text: String
         let status: String
+        let tools: [Tool]
     }
 
     let session: GuestSession
@@ -83,7 +114,7 @@ enum GuestSessionUpdate: Equatable {
 /// Every call asks the service for the current address, so the client works
 /// again after the guest was stopped and started. A call throws a
 /// `GuestSessionError`, or a `CancellationError` when its task was cancelled.
-struct GuestSessionClient {
+struct GuestSessionClient: ChatSessions {
     let service: GuestSessionService
 
     /// How long one request may take, in seconds.
@@ -101,11 +132,16 @@ struct GuestSessionClient {
         return URLSession(configuration: configuration)
     }()
 
-    private static let decoder: JSONDecoder = {
+    static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return decoder
     }()
+
+    /// Waits until the service answers.
+    func waitUntilReady() async throws {
+        _ = try await service.endpoint()
+    }
 
     func sessions() async throws -> [GuestSession] {
         struct List: Decodable { let sessions: [GuestSession] }
@@ -128,11 +164,14 @@ struct GuestSessionClient {
     }
 
     /// Sends a prompt. `requestID` is the `nextRequestId` of the snapshot: a
-    /// request that is sent twice runs once.
+    /// request that is sent twice runs once. `retryTurnIndex` names the last
+    /// turn when the prompt repeats it after a failure.
     @discardableResult
-    func submit(_ prompt: String, requestID: UInt64, to id: String) async throws -> GuestTurnReceipt {
-        try await call(GuestTurnReceipt.self, "POST", Self.path(id, "submit"),
-                       ["request_id": requestID, "prompt": prompt])
+    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64? = nil,
+                to id: String) async throws -> GuestTurnReceipt {
+        var body: [String: Any] = ["request_id": requestID, "prompt": prompt]
+        body["retry_turn_index"] = retryTurnIndex
+        return try await call(GuestTurnReceipt.self, "POST", Self.path(id, "submit"), body)
     }
 
     /// Asks the running turn to stop. Returns false when no turn runs.

@@ -10,6 +10,7 @@ final class AboutUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
+        app.launchEnvironment["LEGHOST_TERMINAL"] = "1"
     }
 
     override func tearDownWithError() throws {

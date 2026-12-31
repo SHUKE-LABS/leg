@@ -110,6 +110,7 @@ final class LegHostUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
+        app.launchEnvironment["LEGHOST_TERMINAL"] = "1"
         // The reset makes the test start from a known state: the host removes
         // the provisioned root and imports it again.
         app.launchArguments = ["-leghost-reset"] + Self.launchArguments
@@ -618,6 +619,7 @@ final class LegHostFixtureUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
+        app.launchEnvironment["LEGHOST_TERMINAL"] = "1"
         // Every test starts in portrait, so the terminal has one size.
         XCUIDevice.shared.orientation = .portrait
     }

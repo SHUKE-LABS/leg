@@ -105,6 +105,12 @@ struct HostLaunchOptions {
     var unsupportedArchitecture = false
     /// Whether the run reports the container as too small for the import.
     var lowStorage = false
+    /// Whether the start of the guest takes `slowStartDelay` longer.
+    ///
+    /// The control is DEBUG-only: a test needs time to type while the guest
+    /// starts, and a fast Mac starts it in a few seconds.
+    var slowStart = false
+    static let slowStartDelay: TimeInterval = 20
     /// Whether the run resets the state of the fixture.
     var fixtureReset = false
     /// Whether the start directory of the session is missing.
@@ -162,6 +168,18 @@ struct HostLaunchOptions {
     static let webProgram = "/usr/local/bin/leg-web"
     /// The supervisor program of the pinned bundle.
     static let supervisorProgram = "/usr/local/bin/leg-ui-supervisor"
+
+    /// Whether the app opens on the terminal instead of the chat.
+    ///
+    /// The control is DEBUG-only and an environment variable, so the terminal
+    /// tests set it once for all their launches.
+    static var opensTerminal: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.environment["LEGHOST_TERMINAL"] == "1"
+        #else
+        return false
+        #endif
+    }
 
     /// The fault bits of a comma-separated list of fault names.
     static func endpointFaults(_ names: String) -> Int32 {
@@ -240,6 +258,8 @@ struct HostLaunchOptions {
                 options.unsupportedArchitecture = true
             case "-leghost-low-storage":
                 options.lowStorage = true
+            case "-leghost-slow-start":
+                options.slowStart = true
             case "-leghost-fixture-reset":
                 options.fixtureReset = true
             case "-leghost-interrupt-after-request":
@@ -571,6 +591,16 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     @Published private(set) var isAcquiringAttachment = false
     /// The image whose handoff waits for the receiver.
     @Published private(set) var insertingAttachment: String?
+    /// Whether the terminal is in front of the chat.
+    @Published var showsTerminal = HostLaunchOptions.opensTerminal {
+        didSet {
+            // The hidden field of the terminal must not keep the keyboard.
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                            to: nil, from: nil, for: nil)
+        }
+    }
+    /// Whether a provider was saved that the running guest does not use yet.
+    private(set) var hasNewProvider = false
 
     /// The stable diagnostic the host shows when the guest runtime cannot run
     /// the guest program.
@@ -765,6 +795,18 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         lifecycle.retry()
     }
 
+    /// Starts the guest again because the chat needs it.
+    ///
+    /// A guest that runs is interrupted first; the root view then starts it
+    /// again, as it does after the background.
+    func restartForChat() {
+        switch phase {
+        case .running: Task { await interruptSession() }
+        case .exited, .failed: retry()
+        default: break
+        }
+    }
+
     /// The values the provider form should show without writing them anywhere.
     var providerDraft: ProviderConfigurationDraft {
         if !providerWasCleared,
@@ -792,7 +834,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         case .failed(let message) where message.hasPrefix("IOS_PROVIDER_CONFIG_UNSUPPORTED"):
             retry()
         default:
-            break
+            // The chat starts the guest again before the next prompt.
+            hasNewProvider = true
         }
     }
 
@@ -880,6 +923,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         // process uses it, and a chain that starts again keeps the state of
         // the run that was stopped.
         resetsFixtureState = fixtureReset.consume(options.fixtureReset)
+        if resetsFixtureState { ChatModel.forgetSession() }
+        hasNewProvider = false
         #if DEBUG
         interruptsOnItsOwn = options.interruptAfterRequest
         #endif
@@ -965,6 +1010,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             try resetGuestRootIfRequested()
             phase = .provisioning
             detail = "Verifying the pinned guest inputs"
+            if options.slowStart {
+                try await Task.sleep(nanoseconds: UInt64(HostLaunchOptions.slowStartDelay * 1_000_000_000))
+            }
             guard let pins else {
                 throw HostPreflightDiagnostic.runtimeFilesMissing
             }
@@ -1965,11 +2013,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     /// The values that pin a fixture turn down.
     ///
-    /// The delayed scenario holds its answer back, so the turn has to outlast
-    /// the timeout of the guest as well.
+    /// The delayed and the chat scenario hold an answer back, so the turn has
+    /// to outlast the timeout of the guest as well.
     private static func fixtureEnvironment(for scenario: LoopbackFixture.Scenario?) -> [String] {
         var environment = fixtureEnvironment
-        guard scenario == .delayed else { return environment }
+        guard scenario == .delayed || scenario == .chat else { return environment }
         environment.removeAll { $0.hasPrefix("LEG_TIMEOUT_SECS=")
             || $0.hasPrefix("LEG_STREAM_IDLE_TIMEOUT_SECS=") }
         environment.append("LEG_TIMEOUT_SECS=120")
@@ -2193,6 +2241,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             }
         case "resize":
             sink?.reportSize()
+        case "focus" where !showsTerminal:
+            break
         case "focus":
             NotificationCenter.default.post(name: .guestTerminalNeedsFocus, object: nil)
         case "propUpdate":

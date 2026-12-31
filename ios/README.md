@@ -19,7 +19,39 @@ pinned guest bundle and the pinned Alpine root. On launch it
    iSH importer,
 5. verifies the imported root and publishes it as the persistent active root,
 6. boots the vendored iSH runtime on that root, opens a pseudo terminal and
-   runs `/usr/local/bin/leg-tui` on it, in `/root`.
+   runs `/usr/local/bin/leg-tui` on it, in `/root`, with
+   `/usr/local/bin/leg-web` next to it for the chat.
+
+## The screens
+
+The app opens on the chat. Without a provider, the provider form comes first.
+
+![The empty chat on the smallest and the largest iPhone](docs/chat-empty.png)
+
+| Screen | Where |
+| --- | --- |
+| Provider, Shortcuts, About | Settings (the gear in the chat) |
+| Terminal with `leg-tui`, its keys and the image buttons | Settings → Terminal; **‹ Chat** goes back |
+| Diagnostics: the state and the root of the guest, the last failure, the counters, the versions | Settings → Diagnostics |
+
+The chat uses the [session API](#session-api) and has one conversation, in
+`/root`. The guest keeps it, and the app keeps the id of its session, so the
+conversation is there again after a relaunch.
+
+- A prompt sent while the guest starts waits in the app and goes out when the
+  guest is ready.
+- A failed turn shows its cause, with **Retry** and **Settings**. The error of
+  leg is behind **Show the error**.
+- iOS stops the guest in the background. The chat starts it again when the app
+  is back. A turn that was cut is marked, and its prompt is sent again only with
+  **Retry**.
+- The guest does not record the partial text of a turn that did not succeed. The
+  app keeps it in memory, so a relaunch loses it.
+- A provider saved while the guest runs is used from the next prompt of the
+  chat: the app starts the guest again first, which also ends a turn in the
+  terminal.
+
+## The guest root
 
 `leg-tui` uses the directory it starts in as the workspace of a new session,
 so a new session gets `/root`. On the first run, Esc on the warning chooses
@@ -197,9 +229,10 @@ for as well: the thread of the output is joined before the next session
 starts, and the watcher of the trail and the callback of the exit are
 ignored when the chain that runs now is another one. The text and the
 records of a stopped session never reach the session that runs now. When the
-app comes back to the foreground, the interrupted state stays where it is:
-the user starts a new session with the retry control, and the prompt of the
-turn that was running is not sent again.
+app comes back to the foreground with the terminal in front, the interrupted
+state stays where it is and the user starts a new session with the retry
+control. With the chat in front, the host starts the session itself. In both
+cases the prompt of the turn that was running is not sent again.
 
 ## The vendored emulator
 
@@ -415,7 +448,7 @@ programs under `/usr/local/bin`.
 The host starts the guest's `leg-web` next to `leg-tui`, on a free port of
 `127.0.0.1`. `GuestSessionClient.swift` lists, creates and selects sessions,
 reads snapshots, submits prompts, stops a turn and follows the events through
-its [HTTP API](../docs/leg-web.md). No screen uses it yet.
+its [HTTP API](../docs/leg-web.md). `ChatModel.swift` builds the chat on it.
 
 The host reads the launch token from the output of `leg-web` and keeps it in
 memory; the rest of that output is dropped. The token is in no log, file or
@@ -424,7 +457,7 @@ process argument, and a request without it gets `401`.
 `leg-web` stops with the guest, in the background too. The next start of the
 session has a new port and token, and the same client uses them. When `leg-web`
 does not start or exits, every call throws a `GuestSessionError` within 10
-seconds and the terminal keeps working.
+seconds, the chat says that leg does not answer, and the terminal keeps working.
 
 The tests run the pinned guest against the loopback fixture. They need a booted
 simulator without a saved provider:
@@ -567,8 +600,8 @@ xcrun simctl launch "iPhone 17 Pro" com.shukelabs.leg
 ```
 
 The first launch verifies the pinned inputs, imports the guest root and
-starts `leg-tui` in the terminal. It does not depend on the standalone iSH
-app: the runtime it needs is compiled into the binary.
+starts `leg-web` for the chat and `leg-tui` in the terminal. It does not depend
+on the standalone iSH app: the runtime it needs is compiled into the binary.
 
 The provisioned root lives in the app container, under
 `Library/Application Support/LegHost/roots`. To start over, remove the app
@@ -660,7 +693,7 @@ A build without the DEBUG controls reads the provider configuration from the
 Keychain of the device, and a device without that item stops at the
 configuration boundary with `IOS_PROVIDER_CONFIG_MISSING` before it touches
 the guest root: nothing is provisioned, booted or started. The first-run setup
-screen can create the item, and the Provider button in the host can replace or
+screen can create the item, and **Settings → Provider** can replace or
 clear it. Saving a valid form resumes the normal preflight and guest launch;
 clearing takes effect on the next launch. The guest path is also proved with
 the DEBUG build and the loopback fixture.
@@ -844,6 +877,7 @@ memory and it never becomes a place where a credential is stored.
 | `-leghost-fixture provider-error` | The fixture answers the first request with HTTP 500. |
 | `-leghost-fixture unreachable` | The fixture closes its port before the turn, so the guest cannot reach it. |
 | `-leghost-fixture delayed` | The fixture holds its answer back, so a turn stays running long enough for the host to be interrupted in the middle of it. |
+| `-leghost-fixture chat` | The fixture answers any number of turns by the words of the prompt, see `LoopbackFixture.answerChat`. |
 | `-leghost-provider anthropic` | The run is configured for the Anthropic Messages protocol. |
 | `-leghost-provider openai-chat-completions` | The run is configured for a provider this host refuses. |
 | `-leghost-provider openai-responses` | The run is configured for a provider this host refuses. |
@@ -857,6 +891,10 @@ memory and it never becomes a place where a credential is stored.
 | `-leghost-runtime-corrupt` | The run reports the pinned runtime files as corrupt. |
 | `-leghost-unsupported-architecture` | The run reports an architecture the guest cannot run on. |
 | `-leghost-low-storage` | The run reports the container as too small for the import. |
+| `-leghost-slow-start` | The guest starts 20 seconds later, so a test can type during the start. |
+
+The environment variable `LEGHOST_TERMINAL=1` opens a Debug build on the
+terminal instead of the chat. The UI tests of the terminal set it.
 
 The fault controls replace the state of the device for one run, in memory
 and for that run only. They are the way the simulator tests induce the
@@ -891,8 +929,9 @@ NO_COLOR=1
 ```
 
 The zero retry budget makes the number of provider requests the same on
-every run. The delayed scenario raises the two timeouts of the turn to 120
-seconds, so the turn is still running when the host stops the session.
+every run. The delayed and the chat scenario raise the two timeouts of the
+turn to 120 seconds, so the turn is still running when the host stops the
+session.
 
 ### The turn
 

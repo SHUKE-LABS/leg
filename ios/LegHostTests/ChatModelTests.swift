@@ -1,0 +1,481 @@
+import XCTest
+@testable import LegHost
+
+/// The conversation of the chat against a session API the test controls.
+@MainActor
+final class ChatModelTests: XCTestCase {
+    private var guest: FakeSessions!
+    private var defaults: UserDefaults!
+    private var chat: ChatModel!
+    private var restarts = 0
+
+    override func setUp() async throws {
+        let suite = "ChatModelTests"
+        UserDefaults().removePersistentDomain(forName: suite)
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        guest = FakeSessions()
+        chat = makeChat()
+    }
+
+    private func makeChat() -> ChatModel {
+        let chat = ChatModel(sessions: guest, defaults: defaults, retryDelay: 0.01)
+        chat.restartGuest = { [weak self] in self?.restarts += 1 }
+        return chat
+    }
+
+    // MARK: - Sending
+
+    func testAPromptTypedWhileTheGuestStartsIsSentWhenItIsReady() async throws {
+        send("hello")
+        XCTAssertEqual(chat.exchanges.map(\.state), [.waiting])
+        XCTAssertEqual(chat.draft, "")
+        XCTAssertFalse(chat.isConnected)
+        XCTAssertTrue(guest.submits.isEmpty)
+
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.guest.submits.count == 1 }
+        XCTAssertTrue(chat.isConnected)
+        XCTAssertEqual(guest.created, ["/root"])
+        XCTAssertEqual(guest.submits, [.init(prompt: "hello", requestID: 1, retryTurnIndex: nil)])
+        try await waitUntil { self.chat.exchanges.last?.state == .running }
+    }
+
+    func testAPromptThatWaitsCanBeTakenBack() async throws {
+        send("hello")
+        chat.stop()
+        XCTAssertEqual(chat.draft, "hello")
+        XCTAssertTrue(chat.exchanges.isEmpty)
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.isConnected }
+        XCTAssertTrue(guest.submits.isEmpty)
+        XCTAssertTrue(guest.created.isEmpty, "an empty chat made a session")
+    }
+
+    func testAnEmptyDraftIsNotSent() {
+        chat.draft = " \n"
+        XCTAssertFalse(chat.canSend)
+        chat.send()
+        XCTAssertTrue(chat.exchanges.isEmpty)
+    }
+
+    func testAReplyArrivesInPartsAndEndsAsTheGuestRecordedIt() async throws {
+        try await startTurn("look")
+        guest.stream(["event": "text_delta", "text": "Let me "])
+        guest.stream(["event": "text_delta", "text": "see."])
+        guest.stream(["event": "tool_call", "tool_use_id": "t1", "tool_name": "bash",
+                      "input": ["command": "ls"]])
+        try await waitUntil { self.chat.exchanges.last?.parts.count == 2 }
+        XCTAssertEqual(chat.exchanges.last?.parts.first, .text("Let me see."))
+        guard case .tool(let running)? = chat.exchanges.last?.parts.last else { return XCTFail("no tool") }
+        XCTAssertEqual(running.title, "Running a command")
+        XCTAssertEqual(running.inputText, "ls")
+
+        guest.stream(["event": "tool_result", "tool_use_id": "t1", "status": "completed",
+                      "output": ["stdout": "\nnotes.txt\nb\n", "stderr": "", "stdout_omitted_bytes": 0]])
+        try await waitUntil {
+            guard case .tool(let tool)? = self.chat.exchanges.last?.parts.last else { return false }
+            return tool.status == .completed && tool.summary == "notes.txt" && tool.title == "Ran a command"
+        }
+
+        guest.turns = [turn(0, "look", "succeeded", extra: [
+            "reply": "Two files.",
+            "tool_rounds": [[["type": "text", "text": "Let me see."],
+                             ["type": "tool_use", "id": "t1", "name": "bash", "input": ["command": "ls"]]]],
+            "tools": [["tool_use_id": "t1", "tool_name": "bash", "input": ["command": "ls"],
+                       "result": ["status": "completed", "result": #"{"stdout":"notes.txt\nb\n"}"#]]],
+        ])]
+        guest.end("succeeded")
+        try await waitUntil { self.chat.exchanges.last?.state == .done }
+        let parts = try XCTUnwrap(chat.exchanges.last).parts
+        XCTAssertEqual(chat.exchanges.count, 1)
+        XCTAssertEqual(parts.count, 3)
+        XCTAssertEqual(parts.first, .text("Let me see."))
+        XCTAssertEqual(parts.last, .text("Two files."))
+        guard case .tool(let tool) = parts[1] else { return XCTFail("no tool") }
+        XCTAssertEqual(tool.outputText, "notes.txt\nb\n")
+    }
+
+    // MARK: - Connection
+
+    func testALostConnectionContinuesAfterTheLastEvent() async throws {
+        try await startTurn("go")
+        guest.stream(["event": "text_delta", "text": "one "])
+        try await waitUntil { self.chat.exchanges.last?.parts == [.text("one ")] }
+        guest.active = active("go", text: "one ")
+        guest.breakStream()
+        try await waitUntil { self.guest.follows.count == 2 }
+        XCTAssertEqual(guest.follows, [0, 1])
+        guest.stream(["event": "text_delta", "text": "two"])
+        try await waitUntil { self.chat.exchanges.last?.parts == [.text("one two")] }
+        XCTAssertEqual(guest.submits.count, 1)
+    }
+
+    func testAResetShowsTheSnapshot() async throws {
+        try await startTurn("go")
+        guest.active = active("go", text: "all of it")
+        guest.sendReset(cursor: 9)
+        try await waitUntil { self.chat.exchanges.last?.parts == [.text("all of it")] }
+        guest.stream(["event": "text_delta", "text": "."])
+        try await waitUntil { self.chat.exchanges.last?.parts == [.text("all of it.")] }
+    }
+
+    func testAPromptWhoseAnswerWasLostIsNotSentTwice() async throws {
+        guest.submitError = .transport(.timedOut)
+        guest.acceptsBeforeError = true
+        send("once")
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.guest.follows.count == 1 }
+        XCTAssertEqual(guest.submits.count, 1)
+        XCTAssertEqual(chat.exchanges.map(\.state), [.running])
+    }
+
+    func testTheErrorOfAServiceThatEndedStartsTheGuestAgain() async throws {
+        guest.readyError = .exited(9)
+        send("hello")
+        let before = restarts
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.serviceError != nil }
+        XCTAssertEqual(chat.exchanges.map(\.state), [.waiting])
+        chat.reconnect()
+        XCTAssertEqual(restarts, before + 1)
+        guest.readyError = nil
+        chat.hostChanged(isRunning: false)
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.guest.submits.count == 1 }
+    }
+
+    func testTheConversationIsThereAfterARelaunch() async throws {
+        guest.turns = [turn(0, "hello", "succeeded", extra: ["reply": "hi"])]
+        defaults.set("s-1", forKey: ChatModel.sessionKey)
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.exchanges.count == 1 }
+        XCTAssertEqual(chat.exchanges.first?.parts, [.text("hi")])
+        XCTAssertTrue(guest.created.isEmpty)
+    }
+
+    func testASessionThatIsGoneMakesRoomForANewOne() async throws {
+        defaults.set("s-gone", forKey: ChatModel.sessionKey)
+        guest.missing = ["s-gone"]
+        send("hello")
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.guest.submits.count == 1 }
+        XCTAssertEqual(guest.created.count, 1)
+        XCTAssertEqual(defaults.string(forKey: ChatModel.sessionKey), "s-1")
+    }
+
+    // MARK: - The end of a turn
+
+    func testAStoppedTurnKeepsItsPartAndHasNoRetry() async throws {
+        try await startTurn("long")
+        guest.stream(["event": "text_delta", "text": "part"])
+        try await waitUntil { self.chat.exchanges.last?.parts == [.text("part")] }
+        chat.stop()
+        XCTAssertTrue(chat.isStopping)
+        try await waitUntil { self.guest.stops == 1 }
+        guest.turns = [turn(0, "long", "interrupted", extra: ["failure_kind": "interrupted"])]
+        guest.end("stopped")
+        try await waitUntil { self.chat.exchanges.last?.state == .stopped }
+        XCTAssertEqual(chat.exchanges.last?.parts, [.text("part")])
+        XCTAssertEqual(chat.exchanges.last?.canRetry, false)
+        XCTAssertFalse(chat.isStopping)
+        XCTAssertFalse(chat.isBusy)
+    }
+
+    func testAFailedTurnIsRetriedInItsPlace() async throws {
+        try await startTurn("hello")
+        guest.turns = [turn(0, "hello", "failed", extra: [
+            "failure_kind": "auth", "failure_message": "bad key"])]
+        guest.end("failed")
+        try await waitUntil { self.chat.exchanges.last?.canRetry == true }
+        guard case .failed(let failure)? = chat.exchanges.last?.state else { return XCTFail("not failed") }
+        XCTAssertEqual(failure.cause, .keyRefused)
+        XCTAssertEqual(failure.raw, "auth: bad key")
+
+        chat.retry()
+        XCTAssertEqual(chat.exchanges.map(\.prompt), ["hello"], "the prompt is shown twice")
+        try await waitUntil { self.guest.submits.count == 2 }
+        XCTAssertEqual(guest.submits.last, .init(prompt: "hello", requestID: 2, retryTurnIndex: 0))
+        guest.turns.append(turn(1, "hello", "succeeded", extra: ["reply": "hi"]))
+        guest.end("succeeded")
+        try await waitUntil { self.chat.exchanges.last?.state == .done }
+        XCTAssertEqual(chat.exchanges.count, 1)
+    }
+
+    func testARetryTheGuestRefusesIsSentAsANewPrompt() async throws {
+        guest.turns = [turn(0, "hello", "failed", extra: ["failure_kind": "server"])]
+        defaults.set("s-1", forKey: ChatModel.sessionKey)
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.exchanges.last?.canRetry == true }
+        guest.submitError = .api(status: 409, code: "retry_unavailable")
+        chat.retry()
+        try await waitUntil { self.guest.submits.count == 2 }
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [0, nil])
+    }
+
+    func testATurnThatNeverStartedShowsItsMessage() async throws {
+        try await startTurn("hello")
+        guest.end("incomplete", outcome: ["status": "incomplete", "reason": "startup_failed", "message": "no leg"])
+        try await waitUntil { self.chat.exchanges.last?.state == .failed(.init(cause: .other, raw: "no leg")) }
+        chat.retry()
+        try await waitUntil { self.guest.submits.count == 2 }
+        XCTAssertNil(guest.submits.last?.retryTurnIndex)
+    }
+
+    func testARefusedPromptFailsAndIsKept() async throws {
+        guest.submitError = .api(status: 409, code: "session_busy")
+        send("hello")
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.exchanges.last?.canRetry == true }
+        XCTAssertEqual(chat.exchanges.last?.state, .failed(.init(cause: .other, raw: "409 session_busy")))
+        chat.retry()
+        try await waitUntil { self.chat.exchanges.last?.state == .running }
+        XCTAssertEqual(guest.submits.map(\.prompt), ["hello", "hello"])
+    }
+
+    // MARK: - Background
+
+    func testATurnCutByTheBackgroundIsInterruptedAndRetried() async throws {
+        try await startTurn("hello")
+        guest.stream(["event": "text_delta", "text": "part"])
+        try await waitUntil { self.chat.exchanges.last?.parts == [.text("part")] }
+
+        chat.hostChanged(isRunning: false)
+        XCTAssertEqual(chat.exchanges.last?.state, .interrupted)
+        guest.turns = [turn(0, "hello", "incomplete")]
+        guest.cut()
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.isConnected && self.chat.exchanges.last?.id == "turn-0" }
+        XCTAssertEqual(chat.exchanges.map(\.state), [.interrupted])
+        XCTAssertEqual(chat.exchanges.last?.parts, [.text("part")])
+        XCTAssertEqual(guest.submits.count, 1, "the prompt was sent again without the user")
+
+        chat.retry()
+        try await waitUntil { self.guest.submits.count == 2 }
+        XCTAssertEqual(guest.submits.last?.retryTurnIndex, 0)
+    }
+
+    func testATurnCutBeforeItWasRecordedIsRetriedInANewSession() async throws {
+        try await startTurn("hello")
+        chat.hostChanged(isRunning: false)
+        guest.cut()
+        guest.runState = "unknown"
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.isConnected }
+        XCTAssertEqual(chat.exchanges.map(\.state), [.interrupted])
+        guest.onCreate = { $0.runState = "idle" }
+        chat.retry()
+        try await waitUntil { self.guest.submits.count == 2 }
+        XCTAssertEqual(guest.created.count, 2)
+        XCTAssertNil(guest.submits.last?.retryTurnIndex)
+    }
+
+    // MARK: - The rest
+
+    func testANewConversationHasANewSession() async throws {
+        try await startTurn("one")
+        chat.startNewConversation()
+        XCTAssertEqual(chat.exchanges.count, 1, "a running turn was dropped")
+        guest.turns = [turn(0, "one", "succeeded", extra: ["reply": "1"])]
+        guest.end("succeeded")
+        try await waitUntil { !self.chat.isBusy }
+
+        chat.startNewConversation()
+        XCTAssertTrue(chat.exchanges.isEmpty)
+        XCTAssertNil(defaults.string(forKey: ChatModel.sessionKey))
+        guest.turns = []
+        send("two")
+        try await waitUntil { self.guest.submits.count == 2 }
+        XCTAssertEqual(guest.created.count, 2)
+    }
+
+    func testANewProviderStartsTheGuestAgainBeforeThePrompt() async throws {
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.isConnected }
+        var isStale = true
+        chat.guestIsStale = { isStale }
+        send("hello")
+        XCTAssertEqual(restarts, 1)
+        XCTAssertEqual(chat.exchanges.map(\.state), [.waiting])
+        chat.hostChanged(isRunning: false)
+        isStale = false
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.guest.submits.count == 1 }
+    }
+
+    func testTheCauseOfAFailure() {
+        let causes: [(String?, String, ChatFailure.Cause)] = [
+            ("transport", "dns error", .unreachable),
+            ("auth", "provider error (401)", .keyRefused),
+            ("api", "provider error (403, permission_error): no", .keyRefused),
+            ("api", "provider error (404, not_found_error): no model", .other),
+            ("rate_limited", "slow down", .rateLimited),
+            ("server", "provider error (500)", .other),
+            (nil, "", .other),
+        ]
+        for (kind, message, cause) in causes {
+            XCTAssertEqual(ChatFailure(kind: kind, message: message).cause, cause, "\(kind ?? "none") \(message)")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func send(_ prompt: String) {
+        chat.draft = prompt
+        chat.send()
+    }
+
+    private func startTurn(_ prompt: String) async throws {
+        chat.hostChanged(isRunning: true)
+        send(prompt)
+        try await waitUntil { self.guest.follows.count == 1 }
+    }
+
+    private func turn(_ index: Int, _ prompt: String, _ outcome: String, extra: [String: Any] = [:]) -> [String: Any] {
+        ["turn_index": index, "prompt": prompt, "outcome": outcome, "tool_rounds": [Any](), "tools": [Any]()]
+            .merging(extra) { $1 }
+    }
+
+    private func active(_ prompt: String, text: String) -> [String: Any] {
+        ["turn_id": "t-\(guest.submits.count)", "prompt": prompt, "text": text, "status": "running", "tools": [Any]()]
+    }
+
+    private func waitUntil(line: UInt = #line, _ condition: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(5)
+        while !condition() {
+            guard Date() < end else {
+                XCTFail("timed out with \(chat.exchanges), \(chat.serviceError ?? "no error")", line: line)
+                throw CancellationError()
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+    }
+}
+
+/// A session API with one session at a time. Its snapshots are the JSON the
+/// guest sends, so the tests cover the decoding too.
+@MainActor
+private final class FakeSessions: ChatSessions {
+    struct Submit: Equatable {
+        let prompt: String
+        let requestID: UInt64
+        let retryTurnIndex: UInt64?
+    }
+
+    var turns: [[String: Any]] = []
+    var active: [String: Any]?
+    var runState = "idle"
+    var missing: Set<String> = []
+    var readyError: GuestSessionError?
+    /// The error of the next submit.
+    var submitError: GuestSessionError?
+    var acceptsBeforeError = false
+    var onCreate: (FakeSessions) -> Void = { _ in }
+
+    private(set) var created: [String?] = []
+    private(set) var submits: [Submit] = []
+    private(set) var follows: [UInt64] = []
+    private(set) var stops = 0
+
+    private var lastSubmission: [String: Any]?
+    private var cursor = 0
+    private var stream: AsyncThrowingStream<GuestSessionUpdate, Error>.Continuation?
+
+    // MARK: What the test does
+
+    func stream(_ data: [String: Any]) {
+        send("stream", data)
+    }
+
+    /// Ends the turn that runs.
+    func end(_ status: String, outcome: [String: Any]? = nil) {
+        active = nil
+        lastSubmission?["status"] = status
+        lastSubmission?["outcome"] = outcome ?? ["status": status]
+        send("outcome", ["status": status])
+    }
+
+    /// Stops the guest in the middle of a turn.
+    func cut() {
+        active = nil
+        lastSubmission?["status"] = "incomplete"
+        breakStream()
+    }
+
+    func breakStream() {
+        stream?.finish(throwing: GuestSessionError.transport(.networkConnectionLost))
+    }
+
+    func sendReset(cursor: Int) {
+        self.cursor = cursor
+        stream?.yield(.reset(try! snapshot("s-\(max(created.count, 1))")))
+    }
+
+    private func send(_ kind: String, _ data: [String: Any]) {
+        cursor += 1
+        stream?.yield(.event(GuestSessionEvent(
+            sessionId: "s", turnId: "t-\(submits.count)", cursor: UInt64(cursor), kind: kind,
+            data: try! decode(BridgeJSON.self, data))))
+    }
+
+    // MARK: What the chat calls
+
+    func waitUntilReady() async throws {
+        if let readyError { throw readyError }
+    }
+
+    func create(name: String?, cwd: String?) async throws -> GuestSession {
+        created.append(cwd)
+        lastSubmission = nil
+        onCreate(self)
+        return try decode(GuestSession.self, session("s-\(created.count)"))
+    }
+
+    func snapshot(of id: String) async throws -> GuestSessionSnapshot {
+        if missing.contains(id) { throw GuestSessionError.api(status: 404, code: "session_not_found") }
+        return try snapshot(id)
+    }
+
+    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64?,
+                to id: String) async throws -> GuestTurnReceipt {
+        submits.append(Submit(prompt: prompt, requestID: requestID, retryTurnIndex: retryTurnIndex))
+        let error = submitError
+        submitError = nil
+        if let error, !acceptsBeforeError { throw error }
+        let turnID = "t-\(submits.count)"
+        lastSubmission = ["request_id": requestID, "turn_id": turnID, "status": "running"]
+        active = ["turn_id": turnID, "prompt": prompt, "text": "", "status": "running", "tools": [Any]()]
+        if let error { throw error }
+        return try decode(GuestTurnReceipt.self, lastSubmission as Any)
+    }
+
+    func stop(_ id: String) async throws -> Bool {
+        stops += 1
+        return true
+    }
+
+    nonisolated func events(of id: String, after cursor: UInt64) -> AsyncThrowingStream<GuestSessionUpdate, Error> {
+        MainActor.assumeIsolated {
+            follows.append(cursor)
+            return AsyncThrowingStream { stream = $0 }
+        }
+    }
+
+    // MARK: JSON
+
+    private func session(_ id: String) -> [String: Any] {
+        ["id": id, "created_at_ms": 1, "updated_at_ms": 1, "turns": turns, "run_state": runState,
+         "read_only": false, "ended": false]
+    }
+
+    private func snapshot(_ id: String) throws -> GuestSessionSnapshot {
+        var json: [String: Any] = ["session": session(id), "cursor": cursor, "recovery_required": false,
+                                   "next_request_id": submits.count + 1]
+        json["active"] = active
+        json["last_submission"] = lastSubmission
+        return try decode(GuestSessionSnapshot.self, json)
+    }
+
+    private func decode<Value: Decodable>(_ type: Value.Type, _ json: Any) throws -> Value {
+        try GuestSessionClient.decoder.decode(type, from: JSONSerialization.data(withJSONObject: json))
+    }
+}
