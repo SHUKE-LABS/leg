@@ -1,24 +1,24 @@
-status: Idle | Tool summary fixture
-workspace: <workspace>
-catalog: Ready · <elapsed> · model: provider default
-┌Rows 4-18 of 18───────────────────────────────┐
-│bash · completed · echo output from turn 0000 │
-│bash · exit 7 · check nonzero status          │
-│bash · completed · truncated output           │
-│bash · completed · malformed envelope         │
-│bash · completed · unknown envelope           │
-│read · completed · history.txt · offset 2 · l…│
-│edit · completed · edit.txt                   │
-│bash · denied · blocked command               │
-│write · missing result · missing-result.txt   │
-│lookup · completed · HIDDEN_UNKNOWN_INPUT     │
-│Assistant                                     │
-│history fixture reply 0000                    │
-│                                              │
-│Outcome: succeeded                            │
-│                                              │
-└──────────────────────────────────────────────┘
+status: Idle  |  Tool summary fixture
+You: history fixture prompt 0000
+
+bash · completed · echo output from turn 0000
+bash · exit 7 · check nonzero status
+bash · completed · truncated output
+bash · completed · malformed envelope
+bash · completed · unknown envelope
+read · completed · history.txt · offset 2 · lim…
+edit · completed · edit.txt
+bash · denied · blocked command
+write · missing result · missing-result.txt
+lookup · completed · HIDDEN_UNKNOWN_INPUT
+Assistant
+history fixture reply 0000
+
+
+
+
 ┌Composer (Enter send)─────────────────────────┐
 │Alpha draft survives session changes          │
 └──────────────────────────────────────────────┘
 Composer focused
+trial-fixture · unknown context left · <workspace>

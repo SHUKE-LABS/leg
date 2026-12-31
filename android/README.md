@@ -243,10 +243,10 @@ Run this on a device to check a change of the script, of a pin or of Termux.
      bash -lc 'mkdir -p /root/work; cd /root/work; . /root/trial.env; leg-tui'
    ```
 
-   Send `TRIAL-TUI-MULTI-TOOL`. Two Bash calls complete and the turn ends with
-   `Outcome: succeeded`.
+   Send `TRIAL-TUI-MULTI-TOOL`. Two Bash calls complete and the header shows
+   `status: Succeeded`.
 5. **Interrupt.** Send `TRIAL-STOP`, wait for the running `sleep 600`, and press
-   Ctrl-C. The turn shows `interrupted`, and `ps` in a second Termux session
+   Ctrl-C. The turn shows `Stopped`, and `ps` in a second Termux session
    shows no `sleep`.
 6. **Background.** Send `TRIAL-STOP` again, go to the home screen and turn the
    screen off for a minute. The tool is still running, or the relaunch in the

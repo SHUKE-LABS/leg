@@ -115,18 +115,12 @@ def transcript_pane_text(screen: str) -> str:
     title_line = lines[title_index]
     rows_match = re.search(r"Rows (\d+-\d+ of \d+)", title_line)
     assert rows_match is not None
-    pane_start = title_line.rfind("┌", 0, rows_match.start())
-    pane_end = title_line.find("┐", rows_match.end())
-    if pane_start < 0 or pane_end < 0:
-        return ""
-    pane_end += 1
-
+    pane_start = rows_match.start()
     body = []
     for line in lines[title_index + 1 :]:
-        pane = line[pane_start:pane_end]
-        if pane.startswith("└"):
+        if line.startswith("┌Composer") or line.startswith("┌Draft images"):
             break
-        body.append(pane)
+        body.append(line[pane_start:])
     return "\n".join(body)
 
 
@@ -178,10 +172,10 @@ def test_terminal_screen_redraw() -> None:
 
     transcript = "\n".join(
         (
-            "┌Sessions┐┌Rows 1-2 of 2┐",
-            "│        ││first      │",
-            "│        ││second     │",
-            "└────────┘└───────────┘",
+            "┌Sessions┐Rows 1-2 of 2",
+            "│        │first",
+            "│        │second",
+            "┌Composer─────────┐",
         )
     )
     assert "first" in transcript_pane_text(transcript)
@@ -1975,7 +1969,7 @@ def run_turn_contract_smoke(args: argparse.Namespace) -> None:
 
 
 def run_fallback_routes_smoke(args: argparse.Namespace) -> None:
-    """The header names the fallback model that answered, and no key is shown."""
+    """The status line names the fallback model that answered, and no key is shown."""
     fixture_path = Path(__file__).resolve().parents[2] / "trials" / "fake_provider.py"
     fallback_key = "trial-fallback-not-a-secret"
     notice = "Notice: Route switched from trial-fixture to trial-fallback (empty_pool)."
@@ -2024,7 +2018,7 @@ def run_fallback_routes_smoke(args: argparse.Namespace) -> None:
 
             os.write(master_fd, b"TRIAL-FALLBACK-ERROR\r")
             read_until(master_fd, child, output, "the fallback route rejected key [REDACTED]")
-            read_until(master_fd, child, output, "Failed")
+            read_until(master_fd, child, output, "status: Failed")
             drain_for(master_fd, output, 0.25, child)
             screen = output.text()
             assert "model: anthropic/trial-fallback" in screen, screen
@@ -2136,13 +2130,12 @@ def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "status: Succeeded")
 
             os.write(master_fd, b"TRIAL-AUTH: verify the fixture auth failure\r")
-            read_until(master_fd, child, output, "Failed")
+            read_until(master_fd, child, output, "status: Failed")
             auth_status = request_status(status_url)
             assert auth_status["input_checks"].get("auth_error_sent") is True, auth_status
             # A rejected key names the screen where the key is kept.
             read_until(master_fd, child, output, "authentication error")
-            failed = output.text()
-            assert "Provider settings" in " ".join(failed.split()), failed
+            read_until(master_fd, child, output, "Provider settings")
 
             os.write(master_fd, b"TRIAL-DENIED: exercise the pretool hook\r")
             read_until(master_fd, child, output, "The tool was denied and its error result was returned.")
@@ -2279,7 +2272,7 @@ def run_retry_confirmation_smoke(args: argparse.Namespace) -> None:
             )
             retry_prompt = "TRIAL-REOPEN-FAILURE retry this failed prompt"
             os.write(master_fd, retry_prompt.encode() + b"\r")
-            read_until(master_fd, child, output, "Failed")
+            read_until(master_fd, child, output, "status: Failed")
             assert request_status(status_url)["requests"] == 1
             drain_for(master_fd, output, 0.15)
             assert request_status(status_url)["requests"] == 1, "reading a failure retried it"
@@ -2389,7 +2382,7 @@ def run_session_navigation_smoke(args: argparse.Namespace) -> None:
             os.write(master_fd, b"Alpha\r")
             read_until(master_fd, child, output, "Alpha")
             os.write(master_fd, b"\r")
-            read_until(master_fd, child, output, "Alpha  |  model:")
+            read_until(master_fd, child, output, "|  Alpha")
 
             seed_prompt = "TRIAL-NAV-SEED: create successful tool history"
             os.write(master_fd, seed_prompt.encode() + b"\r")
@@ -2403,13 +2396,13 @@ def run_session_navigation_smoke(args: argparse.Namespace) -> None:
             os.write(master_fd, alpha_draft.encode())
             read_until(master_fd, child, output, alpha_draft)
             os.write(master_fd, b"\x1bOQNew conversation\r")
-            read_until(master_fd, child, output, "Untitled conversation  |  model:")
+            read_until(master_fd, child, output, "|  Untitled conversation")
             os.write(master_fd, b"\x1bORr")
             read_until(master_fd, child, output, "Rename session")
             os.write(master_fd, b"Beta\r")
             read_until(master_fd, child, output, "Beta")
             os.write(master_fd, b"\r")
-            read_until(master_fd, child, output, "Beta  |  model:")
+            read_until(master_fd, child, output, "|  Beta")
 
             loser_prompt = "TRIAL-NAV-LOSER: belongs only to Beta"
             os.write(master_fd, loser_prompt.encode() + b"\r")
@@ -2461,7 +2454,7 @@ def run_session_navigation_smoke(args: argparse.Namespace) -> None:
             for item in ("Alpha", "Beta", str(workspace.resolve()), "Ready", "just now"):
                 assert item in startup_picker, f"startup picker omitted {item!r}: {startup_picker!r}"
             os.write(master_fd, b"/Alpha\r\r")
-            read_until(master_fd, child, output, "Alpha  |  model:")
+            read_until(master_fd, child, output, "|  Alpha")
             read_until(master_fd, child, output, alpha_draft)
             assert request_status(status_url)["requests"] == 3, "opening history called the provider"
 
@@ -2636,7 +2629,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
                 "Sessions · title · workspace · recent · status",
             )
             os.write(master_fd, b"/Alpha\r\r")
-            read_until(master_fd, child, output, "Alpha  |  model:")
+            read_until(master_fd, child, output, "|  Alpha")
             read_until(master_fd, child, output, "Alpha transcript marker")
             read_until(master_fd, child, output, alpha_original_draft)
             os.write(master_fd, b"\x7f" * (len(alpha_original_draft) + 2))
@@ -2682,7 +2675,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
             read_until_first_screen(master_fd, child, output)
             os.write(master_fd, b"\r")
             read_until_not_contains(master_fd, child, output, WARNING)
-            read_until(master_fd, child, output, "Beta  |  model:")
+            read_until(master_fd, child, output, "|  Beta")
             read_until_not_contains(
                 master_fd,
                 child,
@@ -2698,7 +2691,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, beta_draft)
 
             select_picker_session(master_fd, child, output, "Alpha")
-            read_until(master_fd, child, output, "Alpha  |  model:")
+            read_until(master_fd, child, output, "|  Alpha")
             read_until(master_fd, child, output, alpha_draft)
             saved_alpha = json.loads(
                 (state_dir / "catalog.json").read_text(encoding="utf-8")
@@ -2713,7 +2706,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
             select_picker_session(master_fd, child, output, "Beta")
             read_until(master_fd, child, output, beta_draft)
             beta_screen = output.text()
-            assert "Beta  |  model:" in beta_screen, beta_screen
+            assert "|  Beta" in beta_screen, beta_screen
             assert "Beta transcript marker" in beta_screen, beta_screen
             assert "Beta history reply" in beta_screen, beta_screen
             assert beta_draft in beta_screen, beta_screen
@@ -2789,7 +2782,7 @@ def run_workspace_flow_smoke(args: argparse.Namespace) -> None:
                 "Sessions · title · workspace · recent · status",
             )
             os.write(master_fd, b"/Recovered\r\r")
-            read_until(master_fd, child, output, "Recovered  |  model:")
+            read_until(master_fd, child, output, "|  Recovered")
             read_until(master_fd, child, output, "Recovered transcript marker")
 
             os.write(master_fd, b"\x1bOR")
@@ -2884,7 +2877,7 @@ def run_background_session_busy_smoke(args: argparse.Namespace) -> None:
             os.write(master_fd, b"\x1bORr")
             read_until(master_fd, child, output, "Rename session")
             os.write(master_fd, b"Alpha\r\r")
-            read_until(master_fd, child, output, "Alpha  |  model:")
+            read_until(master_fd, child, output, "|  Alpha")
             os.write(master_fd, b"Hold this turn while another session is open\r")
             read_until(master_fd, child, output, "The first live text is visible.")
             held = wait_for_status(
@@ -2927,13 +2920,13 @@ def run_background_session_busy_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Sessions · title · workspace · recent · status")
             read_until(master_fd, child, output, "Alpha  [Busy]")
             os.write(master_fd, b"n")
-            read_until(master_fd, child, output, "Untitled conversation  |  model:")
+            read_until(master_fd, child, output, "|  Untitled conversation")
             os.write(master_fd, b"\x1bORr")
             read_until(master_fd, child, output, "Rename session")
             os.write(master_fd, b"Beta\r")
             read_until(master_fd, child, output, "Beta")
             os.write(master_fd, b"\r")
-            read_until(master_fd, child, output, "Beta  |  model:")
+            read_until(master_fd, child, output, "|  Beta")
             beta_draft = "Beta draft while Alpha runs"
             os.write(master_fd, beta_draft.encode())
             read_until(master_fd, child, output, beta_draft)
@@ -3021,7 +3014,7 @@ def run_background_stop_chooser_smoke(args: argparse.Namespace) -> None:
             os.write(master_fd, b"\x1bORr")
             read_until(master_fd, child, output, "Rename session")
             os.write(master_fd, b"Alpha\r\r")
-            read_until(master_fd, child, output, "Alpha  |  model:")
+            read_until(master_fd, child, output, "|  Alpha")
             os.write(master_fd, b"Alpha run held for chooser\r")
             read_until(master_fd, child, output, LIVE_TEXT)
             wait_for_status(
@@ -3036,13 +3029,13 @@ def run_background_stop_chooser_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, alpha_draft)
 
             os.write(master_fd, b"\x1bORn")
-            read_until(master_fd, child, output, "Untitled conversation  |  model:")
+            read_until(master_fd, child, output, "|  Untitled conversation")
             os.write(master_fd, b"\x1bORr")
             read_until(master_fd, child, output, "Rename session")
             os.write(master_fd, b"Beta\r")
             read_until(master_fd, child, output, "Beta")
             os.write(master_fd, b"\r")
-            read_until(master_fd, child, output, "Beta  |  model:")
+            read_until(master_fd, child, output, "|  Beta")
             os.write(master_fd, b"Beta run held for chooser\r")
             read_until(master_fd, child, output, STOP_LIVE_TEXT)
             wait_for_status(
@@ -3057,13 +3050,13 @@ def run_background_stop_chooser_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, beta_draft)
 
             os.write(master_fd, b"\x1bORn")
-            read_until(master_fd, child, output, "Untitled conversation  |  model:")
+            read_until(master_fd, child, output, "|  Untitled conversation")
             os.write(master_fd, b"\x1bORr")
             read_until(master_fd, child, output, "Rename session")
             os.write(master_fd, b"Gamma\r")
             read_until(master_fd, child, output, "Gamma")
             os.write(master_fd, b"\r")
-            read_until(master_fd, child, output, "Gamma  |  model:")
+            read_until(master_fd, child, output, "|  Gamma")
             gamma_draft = "Gamma remains idle while two runs continue"
             os.write(master_fd, gamma_draft.encode())
             read_until(master_fd, child, output, gamma_draft)
@@ -3420,11 +3413,7 @@ def terminal_screen_text(
 def normalized_workbench_capture(screen: str) -> str:
     lines = []
     for line in screen.splitlines():
-        line = re.sub(r"(workspace: ).*?( · catalog: )", r"\1<workspace>\2", line)
-        # A narrow header gives the workspace a row of its own.
-        if " · catalog: " not in line:
-            line = re.sub(r"^(workspace: ).*$", r"\1<workspace>", line)
-        line = re.sub(r"(catalog: [^·]+ · )[^ ]+", r"\1<elapsed>", line)
+        line = re.sub(r"( context left · ).*$", r"\1<workspace>", line)
         lines.append(line.rstrip())
     return "\n".join(lines).rstrip() + "\n"
 
@@ -3445,15 +3434,19 @@ def wait_for_settled_workbench_screen(
     while True:
         screen = output_screen_text(output, rows, columns)
         normalized = normalized_workbench_capture(screen)
-        catalog_ready = re.search(r"\bcatalog: Ready\b", screen) is not None
+        settled = (
+            "status: Succeeded" in screen
+            and "context left" in screen
+            and "catalog: Busy" not in screen
+        )
         now = time.monotonic()
         if child.poll() is not None:
             raise AssertionError(
                 "TUI exited before the workbench screen settled; "
-                f"exit={child.returncode}; catalog Ready={catalog_ready}; "
+                f"exit={child.returncode}; settled={settled}; "
                 f"screen={screen[-1200:]!r}"
             )
-        if catalog_ready:
+        if settled:
             if normalized == previous_capture:
                 if stable_since is None:
                     stable_since = now
@@ -3469,8 +3462,8 @@ def wait_for_settled_workbench_screen(
         if remaining <= 0:
             raise AssertionError(
                 f"timed out after {timeout:.1f}s waiting for a settled {rows}x{columns} "
-                f"workbench screen (catalog Ready and unchanged for {quiet_window * 1000:.0f} ms); "
-                f"catalog Ready={catalog_ready}; screen={screen[-1200:]!r}"
+                f"workbench screen (successful and unchanged for {quiet_window * 1000:.0f} ms); "
+                f"settled={settled}; screen={screen[-1200:]!r}"
             )
         ready, _, _ = select.select([master_fd], [], [], min(0.05, remaining))
         if not ready:
@@ -3601,6 +3594,7 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
         env = os.environ.copy()
         env.update(
             {
+                "LEG_MODEL": "trial-fixture",
                 "TERM": "xterm-256color",
                 "LEG_UI_STATE_DIR": str(state_dir),
                 "LEG_UI_SUPERVISOR_BIN": str(Path(args.supervisor_bin).resolve()),
@@ -3625,12 +3619,7 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             os.write(master_fd, b"q")
             read_until(master_fd, child, output, "q")
             # The composer echo can land before the rest of the footer row is flushed.
-            footer_hints = (
-                "F2/Ctrl-P actions",
-                "Enter send",
-                "Alt-Enter/Ctrl-J newline",
-                "F8 rail",
-            )
+            footer_hints = ("model:", "context left")
             deadline = time.monotonic() + 8.0
             while True:
                 screen_120 = terminal_screen_text(bytes(output.raw), 40, 120)
@@ -3638,10 +3627,8 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
                 if all(hint in footer_120 for hint in footer_hints) or time.monotonic() >= deadline:
                     break
                 drain_for(master_fd, output, 0.05, child)
-            assert "F2/Ctrl-P actions" in footer_120, footer_120
-            assert "Enter send" in footer_120, footer_120
-            assert "Alt-Enter/Ctrl-J newline" in footer_120, footer_120
-            assert "F8 rail" in footer_120, footer_120
+            assert all(hint in footer_120 for hint in footer_hints), footer_120
+            assert "F2/Ctrl-P actions" not in footer_120, footer_120
             os.write(master_fd, b"\x1bOQ")
             read_until(master_fd, child, output, "Command palette")
             drain_for(master_fd, output, 0.1, child)
@@ -3686,10 +3673,8 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             drain_for(master_fd, output, 0.2, child)
             screen_80 = terminal_screen_text(bytes(output.raw), 24, 80)
             footer_80 = screen_80.rstrip().splitlines()[-1]
-            assert "F2/Ctrl-P actions" in footer_80, footer_80
-            assert "Enter send" in footer_80, footer_80
-            assert "Alt-Enter/Ctrl-J newline" in footer_80, footer_80
-            assert "F8 rail" not in footer_80, footer_80
+            assert all(hint in footer_80 for hint in footer_hints), footer_80
+            assert "F2/Ctrl-P actions" not in footer_80, footer_80
             for summary in (
                 "bash · exit 7 · check nonzero status",
                 "read · completed · history.txt · offset 2 · limit 3",
@@ -3964,9 +3949,9 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             for hint in (
                 "Composer",
                 "status: Idle",
-                "F2/Ctrl-P actions",
-                "Ctrl-C exit",
-                "F1 help",
+                "Ask leg to do anything",
+                "/ commands · @ files · ? keys",
+                "100% context left",
             ):
                 assert hint in conversation_screen, (
                     f"conversation omitted {hint!r} at 80x24: {conversation_screen!r}"
@@ -4001,7 +3986,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             layout_screen = terminal_screen_text(bytes(output), 24, 80)
             layout_lines = layout_screen.splitlines()
             conversation_row = next(
-                index for index, line in enumerate(layout_lines) if "Conversation" in line
+                index for index, line in enumerate(layout_lines) if "in this folder?" in line
             )
             composer_row = next(
                 index for index, line in enumerate(layout_lines) if "Composer" in line
@@ -4018,7 +4003,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             shrink_screen = terminal_screen_text(bytes(output), 24, 80)
             shrink_lines = shrink_screen.splitlines()
             shrink_conversation_row = next(
-                index for index, line in enumerate(shrink_lines) if "Conversation" in line
+                index for index, line in enumerate(shrink_lines) if "in this folder?" in line
             )
             shrink_composer_row = next(
                 index for index, line in enumerate(shrink_lines) if "Composer" in line
@@ -4071,7 +4056,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             )
             assert "You: terminal size recovery draft" in final_80_screen, final_80_screen
             assert "Assistant" in final_80_screen, final_80_screen
-            assert "Outcome: succeeded" in final_80_screen, final_80_screen
+            assert "Outcome: succeeded" not in final_80_screen, final_80_screen
             compare_workbench_capture(
                 "workbench-80x24.txt",
                 final_80_screen,
@@ -4089,7 +4074,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             final_screen = wait_for_settled_workbench_screen(
                 master_fd, child, output, rows=40, columns=120
             )
-            assert "Succeeded" in final_screen and "Rows " in final_screen, final_screen
+            assert "status: Succeeded" in final_screen and "Fixture ready." in final_screen, final_screen
             compare_workbench_capture(
                 "workbench-120x40.txt",
                 final_screen,
@@ -4172,7 +4157,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 drain_for(master_fd, output, 0.1, child)
                 narrow_screen = terminal_screen_text(bytes(output), 24, 48)
                 if (
-                    narrow_screen.count("Outcome: succeeded") == 2
+                    narrow_screen.count("Fixture ready.") == 2
                     or time.monotonic() >= deadline
                 ):
                     break
@@ -4181,7 +4166,7 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
                 master_fd, child, output, rows=24, columns=48
             )
             assert f"You: {narrow_prompt}" in narrow_screen, narrow_screen
-            assert narrow_screen.count("Outcome: succeeded") == 2, narrow_screen
+            assert narrow_screen.count("Fixture ready.") == 2, narrow_screen
             compare_workbench_capture(
                 "workbench-48x24.txt",
                 narrow_screen,
@@ -4332,7 +4317,7 @@ def run_provider_setup_smoke(args: argparse.Namespace) -> None:
                 assert PROVIDER_SETUP_KEY.encode() not in bytes(output.raw), "the raw bytes"
                 os.write(master_fd, b"\r")
                 read_until(
-                    master_fd, child, output, "Type a message and press Enter to send it."
+                    master_fd, child, output, "Ask leg to do anything"
                 )
                 os.write(master_fd, b"hello\r")
                 read_until(master_fd, child, output, "Succeeded")
@@ -4435,7 +4420,7 @@ def run_start_error_smoke(args: argparse.Namespace) -> None:
             try:
                 read_until_first_screen(master_fd, child, output)
                 os.write(master_fd, b"\r")
-                read_until(master_fd, child, output, "Type a message and press Enter to send it.")
+                read_until(master_fd, child, output, "Ask leg to do anything")
                 os.write(master_fd, b"hello\r")
                 read_until(master_fd, child, output, "Turn not started; the reason is above.")
                 screen = output.text()

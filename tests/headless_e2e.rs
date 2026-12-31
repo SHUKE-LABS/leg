@@ -3758,6 +3758,7 @@ fn exchange_stream_json_new_and_named_sessions_restore_successful_history() {
     let mut first = leg(&cwd, &base_url);
     first
         .env("LEG_SESSION_DIR", &store)
+        .env("LEG_CONTEXT_WINDOW_TOKENS", "200000")
         .args(["exchange", "--new-session", "--session-id-out"])
         .arg(&first_id_out)
         .arg("--stream-json");
@@ -3783,6 +3784,8 @@ fn exchange_stream_json_new_and_named_sessions_restore_successful_history() {
         format!("{session_id}\n")
     );
     assert_eq!(first_records[2]["event"], "turn_end");
+    assert_eq!(first_records[2]["last_call_tokens"], 2);
+    assert_eq!(first_records[2]["context_window_tokens"], 200000);
     assert_eq!(first_records[2]["session_id"], session_id);
     assert_eq!(first_records[2]["response"]["body"], "first remembered");
 
@@ -3901,6 +3904,8 @@ fn exchange_stream_json_exposes_failed_new_session_without_restoring_failed_turn
         .collect();
     assert_eq!(first_records[0]["event"], "turn_start");
     assert_eq!(first_records[1]["event"], "turn_end");
+    assert!(first_records[1].get("last_call_tokens").is_none());
+    assert!(first_records[1].get("context_window_tokens").is_none());
     assert_eq!(first_records[1]["response"]["kind"], "error");
     let session_id = first_records[0]["session_id"]
         .as_str()

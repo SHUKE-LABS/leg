@@ -34,7 +34,7 @@ The event-specific fields are:
 | `tool_call` | `round_index`, `tool_use_id`, `tool_name`, and JSON `input` |
 | `tool_result` | `round_index`, `tool_use_id`, `tool_name`, `status`, and `output` |
 | `route_switch` | `from_model`, `to_model`, `reason`, and `cooldown_until_ms` |
-| `turn_end` | Full correlated `response` envelope, explicit boolean `capped`, and optional `session_id` and `turn_index` |
+| `turn_end` | Full correlated `response` envelope, explicit boolean `capped`, and optional `session_id`, `turn_index`, `last_call_tokens` and `context_window_tokens` |
 
 `provider` is `anthropic`, `openai-chat-completions`, or `openai-responses`.
 Session coordinates are omitted on cold exchanges. A new session's id appears
@@ -120,6 +120,14 @@ one `turn_start` and one `turn_end`; provider failures and capped turns also
 emit `turn_end`. The terminal response follows session outcome recording. If a
 required session-trail write fails, the terminal response reports an error
 instead of advertising the provider reply as committed.
+
+`turn_end` may include two unsigned integers for estimating context left.
+`last_call_tokens` counts input plus output tokens for the final provider
+call, including a final tool request at the round limit. `context_window_tokens`
+is the window of the route that served that call. The pair is omitted when
+either usage count or the window is unavailable. Consumers can ignore a
+missing or invalid pair. Usage in the response envelope still sums all calls
+in the turn.
 
 `turn_end.response` is authoritative. Deltas are provisional, including text
 and reasoning emitted before a provider stream later fails. Consumers must
