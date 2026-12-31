@@ -2485,7 +2485,7 @@ impl App {
             && !self.turn_status.is_stopping()
             && !self.inspector_open
             && !self.show_help
-            && !self.show_status
+            && self.info.is_none()
             && self.command_list.is_none()
             && !self.stop_chooser_open
             && self.palette.is_none()
@@ -11695,8 +11695,8 @@ mod composer_key_tests {
 
     use super::image_draft_tests::{fixture, key, write_retryable_trail};
     use super::{
-        App, ConversationState, ESC_STOPS_TURN, Screen, TranscriptTurn, TurnMessage, TurnStatus,
-        draw_terminal,
+        App, ConversationState, ESC_STOPS_TURN, InfoDialog, Screen, TranscriptTurn, TurnMessage,
+        TurnStatus, draw_terminal,
     };
 
     const NO_STOP_CONTROL: &str = "Active turn has no Stop control";
@@ -11934,8 +11934,12 @@ mod composer_key_tests {
             assert_eq!(app.turn_status, TurnStatus::Running);
         }
 
-        // The command list and `/status` are opened from the composer.
-        for (keys, open) in [("/", "list"), ("/status\n", "status")] {
+        // The command list, `/status` and `/model` are opened from the composer.
+        for (keys, info) in [
+            ("/", None),
+            ("/status\n", Some(InfoDialog::Status)),
+            ("/model\n", Some(InfoDialog::Model)),
+        ] {
             for key in keys.chars() {
                 press(
                     app,
@@ -11946,17 +11950,17 @@ mod composer_key_tests {
                     },
                 );
             }
-            assert_eq!(app.command_list.is_some(), open == "list");
-            assert_eq!(app.show_status, open == "status");
-            assert!(!app.esc_stops_turn(), "{open}");
+            assert_eq!(app.command_list.is_some(), info.is_none());
+            assert_eq!(app.info, info);
+            assert!(!app.esc_stops_turn(), "{keys:?}");
             for columns in [80, 48] {
                 let last = rows(app, columns).pop().unwrap();
-                assert!(!last.contains(ESC_STOPS_TURN), "{columns} {open}: {last}");
+                assert!(!last.contains(ESC_STOPS_TURN), "{columns} {keys:?}: {last}");
             }
             app.status.clear();
             press(app, Esc);
-            assert!(app.command_list.is_none() && !app.show_status);
-            assert_ne!(app.status, NO_STOP_CONTROL, "{open}");
+            assert!(app.command_list.is_none() && app.info.is_none());
+            assert_ne!(app.status, NO_STOP_CONTROL, "{keys:?}");
             assert_eq!(app.turn_status, TurnStatus::Running);
             app.composer.clear();
         }
