@@ -328,6 +328,26 @@ final class LoopbackFixture {
             return
         }
         record(status: 200)
+        let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
+        if let command = Self.exampleCommand(prompt) {
+            if hasToolResult && !carriesToolResult(object) { return reject("example-tool", on: connection) }
+            answer(status: 200, on: connection, body: hasToolResult ? finalAnswer() : firstAnswer(command))
+            return
+        }
+        if prompt == "Inspect photo" {
+            let last = (object["messages"] as? [[String: Any]])?.last
+            let blocks = last?["content"] as? [[String: Any]] ?? []
+            guard blocks.contains(where: { block in
+                let source = block["source"] as? [String: Any]
+                return block["type"] as? String == "image" && source?["data"] as? String == FixtureImageAttachmentSources.png.base64EncodedString()
+            }) else { return reject("chat-image", on: connection) }
+            answer(status: 200, on: connection, body: finalAnswer())
+            return
+        }
+        if prompt == "Read this\nchat clipboard" {
+            answer(status: 200, on: connection, body: finalAnswer())
+            return
+        }
         if prompt.contains("tool") {
             answer(status: 200, on: connection, body: hasToolResult ? finalAnswer() : firstAnswer())
             return
@@ -343,6 +363,43 @@ final class LoopbackFixture {
             connection.send(content: Data(end.utf8), completion: .contentProcessed { _ in
                 connection.cancel()
             })
+        }
+    }
+
+    /// Only fixed fixture requests and validated generated copy IDs can enter a command.
+    private static func exampleCommand(_ prompt: String) -> String? {
+        let files = #"printf '%s\n' '{"version":1,"request_id":"import-'$$'","capability":"files.import","timeout_ms":30000,"input":{"destination":"guest_workspace"}}' | leg-bridge"#
+        let check = #" | grep -F '"status":"ok"' >/dev/null && printf IOS_FIXTURE_TOOL_RESULT"#
+        switch prompt {
+        case "Find recent videos in Photos":
+            return #"printf '%s\n' '{"version":1,"request_id":"videos-'$$'","capability":"photos.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"created_desc"}}' | leg-bridge"# + check
+        case "Import a file from Files": return files + check
+        case "Run Example with the text Hello", "Run Example with JSON {\"message\":\"Hello\"}",
+             "Import a file from Files and run Example with it, replacing the clipboard":
+            var steps: [String] = []
+            if prompt.hasPrefix("Import") {
+                steps = [
+                    "imported=$(\(files))",
+                    #"id=$(printf '%s' "$imported" | sed -n 's/.*"copy_id":"\([a-f0-9]*\)".*/\1/p')"#,
+                    #"test -n "$id" || exit 1"#,
+                    #"input='{"copy_id":"'"$id"'","relative_path":"'"$id"'/Example.txt"}'"#
+                ]
+            } else {
+                steps = [prompt.contains("JSON") ? #"input='{"message":"Hello"}'"# : #"input='{"text":"Hello"}'"#]
+            }
+            steps += [
+                #"invoke() { printf '{"version":1,"request_id":"%s","capability":"shortcuts.invoke","timeout_ms":30000,"input":{"name":"Example","input":%s}%s}\n' "$1" "$input" "$2" | leg-bridge; }"#,
+                #"token=$(invoke ask-$$ '' | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p')"#,
+                #"test -n "$token" || exit 1"#,
+                #"invoke approved-$$ ',"approval_token":"'"$token"'"' | grep -F 'ios-shortcuts-fixture'"# + check
+            ]
+            return steps.joined(separator: "; ")
+        default:
+            let prefix = "Read this\nFile: " + BridgeListener.managedGuestPath + "/"
+            guard prompt.hasPrefix(prefix), prompt.hasSuffix("/Example.txt") else { return nil }
+            let id = String(prompt.dropFirst(prefix.count).dropLast("/Example.txt".count))
+            guard BridgeValidation.isGeneratedID(id) else { return nil }
+            return "grep -Fx 'chat document' \(BridgeListener.managedGuestPath)/\(id)/Example.txt >/dev/null && printf IOS_FIXTURE_TOOL_RESULT"
         }
     }
 
@@ -515,7 +572,7 @@ final class LoopbackFixture {
     }
 
     /// The first answer: a text block and one bash tool call.
-    private func firstAnswer() -> String {
+    private func firstAnswer(_ command: String = LoopbackFixture.toolCommand) -> String {
         var body = sse("message_start", """
         {"type":"message_start","message":{"id":"msg_ios_fixture_1","type":"message",\
         "role":"assistant","content":[],"model":"claude-ios-fixture","stop_reason":null,\
@@ -532,9 +589,10 @@ final class LoopbackFixture {
         {"type":"content_block_start","index":1,"content_block":{"type":"tool_use",\
         "id":"toolu_ios_fixture_1_1","name":"bash","input":{}}}
         """)
+        let input = String(decoding: try! JSONEncoder().encode(["command": command]), as: UTF8.self)
+        let fragment = String(decoding: try! JSONEncoder().encode(input), as: UTF8.self)
         body += sse("content_block_delta", """
-        {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta",\
-        "partial_json":"{\\"command\\":\\"\(Self.toolCommand)\\"}"}}
+        {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":\(fragment)}}
         """)
         body += sse("content_block_stop", #"{"type":"content_block_stop","index":1}"#)
         body += sse("message_delta", """

@@ -5,12 +5,50 @@ protocol ChatSessions {
     func waitUntilReady() async throws
     func create(name: String?, cwd: String?) async throws -> GuestSession
     func snapshot(of id: String) async throws -> GuestSessionSnapshot
+    func upload(_ data: Data, mediaType: String, to id: String) async throws -> String
     @discardableResult
-    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64?,
+    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64?, attachments: [String],
                 to id: String) async throws -> GuestTurnReceipt
     @discardableResult
     func stop(_ id: String) async throws -> Bool
     func events(of id: String, after cursor: UInt64) -> AsyncThrowingStream<GuestSessionUpdate, Error>
+}
+
+/// One removable item. Bytes stay in the draft across guest generations.
+enum ChatPreview {
+    case image(Data, String, String)
+    case file(Data, String, String)
+    case text(String)
+
+    static func picked(_ item: ImageAttachmentCandidate, photo: Bool) throws -> ChatPreview {
+        guard item.data.count <= ImageAttachmentLimits.shared.maxBytesPerImage else {
+            throw ImageAttachmentFailure.tooLarge(.shared)
+        }
+        if let type = ImageMediaType.detect(item.data) {
+            if let declared = item.declaredMediaType, declared != type { throw ImageAttachmentFailure.typeMismatch }
+            return .image(item.data, type, ImageMediaType.safeFilename(item.filename, mediaType: type))
+        }
+        guard !photo, item.declaredMediaType == nil, let name = item.filename,
+              BridgeValidation.isSafeBasename(name) else { throw ImageAttachmentFailure.unsupportedType }
+        return .file(item.data, name, BridgeValidation.newGeneratedID())
+    }
+
+    var label: String {
+        switch self {
+        case .image(_, _, let name), .file(_, let name, _): return name
+        case .text(let text): return text
+        }
+    }
+
+    func prompt(_ draft: String) -> String {
+        let extra: String
+        switch self {
+        case .image: return draft
+        case .file(_, let name, let id): extra = "File: \(BridgeListener.managedGuestPath)/\(id)/\(name)"
+        case .text(let text): extra = text
+        }
+        return draft.isEmpty ? extra : draft + "\n" + extra
+    }
 }
 
 /// The conversation on the chat screen.
@@ -21,6 +59,39 @@ protocol ChatSessions {
 @MainActor
 final class ChatModel: ObservableObject {
     @Published var draft = ""
+    @Published var preview: ChatPreview?
+    @Published var inputError: String?
+    var publishFile: ((Data, String, String) throws -> Void)?
+    var discardFile: ((String, String) -> Void)?
+
+    func removePreview() {
+        if case .file(_, let name, let id) = preview { discardFile?(name, id) }
+        preview = nil
+        inputError = nil
+    }
+
+    private var retryPreview: ChatPreview?
+
+    func paste(_ text: String?) {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            inputError = "Copy some text first."
+            return
+        }
+        let item = ChatPreview.text(text)
+        guard text.utf8.count <= 65536, fits(item.prompt(trimmedDraft)) else {
+            inputError = "Pasted text is too long. The message must fit in 64 KiB."
+            return
+        }
+        inputError = nil
+        preview = item
+    }
+
+    private func fits(_ prompt: String) -> Bool {
+        var body: [String: Any] = ["request_id": UInt64.max, "prompt": prompt]
+        if case .image = preview { body["attachments"] = [String(repeating: "x", count: 128)] }
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
+        return data.count <= 65536
+    }
     /// Whether the guest answered since it was started.
     @Published private(set) var isConnected = false
     /// Whether the user asked the running turn to stop.
@@ -41,6 +112,8 @@ final class ChatModel: ObservableObject {
     private struct Outgoing {
         let prompt: String
         var isRetry: Bool
+        var preview: ChatPreview?
+        var draft: String = ""
         /// The request the prompt was sent with, when it was sent.
         var requestID: UInt64?
         /// The last turn before the prompt.
@@ -85,7 +158,11 @@ final class ChatModel: ObservableObject {
     /// Whether a prompt waits or runs.
     var isBusy: Bool { current?.isOpen == true }
 
-    var canSend: Bool { !isBusy && !trimmedDraft.isEmpty }
+    var canSend: Bool {
+        guard !isBusy else { return false }
+        if case .text = preview { return true }
+        return !trimmedDraft.isEmpty
+    }
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -93,9 +170,15 @@ final class ChatModel: ObservableObject {
 
     func send() {
         guard canSend else { return }
-        let prompt = trimmedDraft
-        draft = ""
+        let prompt = preview?.prompt(trimmedDraft) ?? trimmedDraft
+        guard fits(prompt) else {
+            inputError = "Shorten the message to fit in 64 KiB."
+            return
+        }
+        inputError = nil
         start(prompt, isRetry: false)
+        draft = ""
+        preview = nil
     }
 
     /// Sends the prompt of the last turn again.
@@ -111,7 +194,7 @@ final class ChatModel: ObservableObject {
             work?.cancel()
             outgoing = nil
             current = nil
-            if draft.isEmpty, exchanges.last?.prompt != waiting.prompt { draft = waiting.prompt }
+            restore(waiting)
             synchronize()
             return
         }
@@ -123,10 +206,17 @@ final class ChatModel: ObservableObject {
         }
     }
 
+    private func restore(_ waiting: Outgoing) {
+        guard !waiting.isRetry else { return }
+        preview = waiting.preview
+        draft = [waiting.draft, draft].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
     func startNewConversation() {
         guard !isBusy else { return }
         work?.cancel()
         forgetSession()
+        retryPreview = nil
         serviceError = nil
         synchronize()
     }
@@ -183,7 +273,7 @@ final class ChatModel: ObservableObject {
     private func start(_ prompt: String, isRetry: Bool) {
         sentCount += 1
         accepted = nil
-        outgoing = Outgoing(prompt: prompt, isRetry: isRetry)
+        outgoing = Outgoing(prompt: prompt, isRetry: isRetry, preview: isRetry ? retryPreview : preview, draft: draft)
         current = ChatExchange(id: "sent-\(sentCount)", prompt: prompt, state: .waiting)
         serviceError = nil
         if !isHostRunning || serviceEnded || guestIsStale() {
@@ -276,20 +366,41 @@ final class ChatModel: ObservableObject {
         var sent = prompt
         sent.requestID = requestID
         sent.lastTurn = last?.turnIndex
-        outgoing = sent
         // A turn the guest did not record is sent again as a new one.
         let repeats = prompt.isRetry && last?.prompt == prompt.prompt && last?.outcome != .succeeded
         let receipt: GuestTurnReceipt
         do {
+            var ids: [String] = []
+            if !repeats {
+                switch prompt.preview {
+                case .image(let data, let type, _):
+                    ids = [try await sessions.upload(data, mediaType: type, to: id)]
+                case .file(let data, let name, let copyID):
+                    guard let publishFile else { throw GuestSessionError.notRunning }
+                    do { try publishFile(data, name, copyID) }
+                    catch is BridgeFailure { throw GuestSessionError.api(status: 400, code: "file_copy_failed") }
+                default: break
+                }
+            }
+            try Task.checkCancellation()
+            outgoing = sent
             receipt = try await sessions.submit(prompt.prompt, requestID: requestID,
-                                                retryTurnIndex: repeats ? last?.turnIndex : nil, to: id)
+                                                retryTurnIndex: repeats ? last?.turnIndex : nil, attachments: ids, to: id)
         } catch GuestSessionError.api(status: 409, code: "retry_unavailable") {
             try Task.checkCancellation()
-            outgoing = Outgoing(prompt: prompt.prompt, isRetry: false)
+            outgoing = prompt
+            outgoing?.isRetry = false
+            outgoing?.requestID = nil
             return
         } catch GuestSessionError.api(let status, let code) where status != 404 {
             try Task.checkCancellation()
             outgoing = nil
+            if prompt.preview != nil && !prompt.isRetry {
+                restore(prompt)
+                current = nil
+                inputError = "The item could not be sent (\(code)). Try again or remove it."
+                return
+            }
             close(as: .failed(ChatFailure(cause: .other, raw: "\(status) \(code)")))
             return
         }
@@ -321,6 +432,7 @@ final class ChatModel: ObservableObject {
     }
 
     private func accept(_ prompt: Outgoing) {
+        retryPreview = prompt.preview
         accepted = prompt
         outgoing = nil
     }
@@ -368,6 +480,7 @@ final class ChatModel: ObservableObject {
                 if last.outcome != .succeeded, let current, !current.parts.isEmpty {
                     partialReplies[id] = current.parts.endingTools()
                 }
+                if last.outcome == .succeeded { retryPreview = nil }
                 self.accepted = nil
                 current = nil
             } else {

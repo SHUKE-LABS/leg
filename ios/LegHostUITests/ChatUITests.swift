@@ -151,6 +151,138 @@ final class ChatUITests: XCTestCase {
         XCTAssertFalse(app.keyboards.firstMatch.exists, "the terminal kept the keyboard")
     }
 
+    func testAnExamplePreservesTypedText() {
+        launch()
+        let field = app.descendants(matching: .any)["chat-input"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 30))
+        field.tap()
+        field.typeText("Please")
+        app.buttons["example-files"].tap()
+        XCTAssertEqual(field.value as? String, "Please\nImport a file from Files")
+        XCTAssertFalse(app.staticTexts["chat-prompt"].exists)
+    }
+
+    func testChatVideoExample() {
+        app.resetAuthorizationStatus(for: .photos)
+        launch()
+        example("videos", "Find recent videos in Photos")
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let allow = system.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'Full Access' OR label == 'Allow Access to All Photos'")).firstMatch
+        XCTAssertTrue(allow.waitForExistence(timeout: startTimeout))
+        allow.tap()
+        completed()
+    }
+
+    func testDeniedVideosStayHidden() {
+        app.resetAuthorizationStatus(for: .photos)
+        launch()
+        example("videos", "Find recent videos in Photos")
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let deny = system.buttons.matching(NSPredicate(format: "label LIKE 'Don?t Allow'")).firstMatch
+        XCTAssertTrue(deny.waitForExistence(timeout: startTimeout))
+        deny.tap()
+        app.terminate()
+        launch()
+        XCTAssertTrue(app.buttons["example-files"].waitForExistence(timeout: 30))
+        XCTAssertFalse(app.buttons["example-videos"].exists)
+    }
+
+    func testChatFilesExample() {
+        launch(arguments: ["-leghost-chat-document"])
+        example("files", "Import a file from Files")
+        pickDocument()
+        completed()
+    }
+
+    func testChatTextShortcut() { shortcut("Text", prompt: "Run Example with the text Hello") }
+
+    func testChatJSONShortcut() { shortcut("JSON", prompt: "Run Example with JSON {\"message\":\"Hello\"}") }
+
+    func testChatFileShortcut() {
+        shortcut("File", prompt: "Import a file from Files and run Example with it, replacing the clipboard")
+    }
+
+    private func shortcut(_ kind: String, prompt: String) {
+        launch(arguments: ["-leghost-shortcuts-fixture", "-leghost-chat-document"])
+        let add = app.buttons["example-add"]
+        XCTAssertTrue(add.waitForExistence(timeout: 30))
+        add.tap()
+        let name = app.textFields["shortcut-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 10))
+        if kind != "Text" {
+            app.buttons["shortcut-input-kind"].tap()
+            app.buttons[kind].tap()
+        }
+        name.tap()
+        name.typeText("Example")
+        app.buttons["shortcut-save"].tap()
+        app.buttons["shortcut-done"].tap()
+        example("Example", prompt)
+        if kind == "File" { pickDocument() }
+        let allow = app.alerts["Run Shortcut?"].buttons["Allow"]
+        XCTAssertTrue(allow.waitForExistence(timeout: startTimeout))
+        allow.tap()
+        completed()
+    }
+
+    private func example(_ id: String, _ prompt: String) {
+        let button = app.buttons["example-\(id)"]
+        XCTAssertTrue(button.waitForExistence(timeout: 30))
+        button.tap()
+        let field = app.descendants(matching: .any)["chat-input"].firstMatch
+        XCTAssertEqual(field.value as? String, prompt)
+        XCTAssertFalse(app.staticTexts["chat-prompt"].exists)
+        app.buttons["chat-send"].tap()
+    }
+
+    private func pickDocument() {
+        let item = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: startTimeout))
+        item.tap()
+        let open = app.buttons["Open"]
+        if open.waitForExistence(timeout: 2) { open.tap() }
+    }
+
+    func testChatPhotoPreview() {
+        launch(arguments: ["-leghost-image-fixture", "png"])
+        preview("Photo", prompt: "Inspect photo")
+    }
+
+    func testChatFilePreview() {
+        launch(arguments: ["-leghost-chat-document"])
+        preview("File", prompt: "Read this")
+    }
+
+    func testChatPastePreview() {
+        launch(arguments: ["-leghost-chat-paste"])
+        preview("Paste", prompt: "Read this")
+    }
+
+    private func preview(_ source: String, prompt: String) {
+        let add = app.buttons["chat-add"]
+        let enabled = NSPredicate(format: "exists == true AND enabled == true")
+        for attempt in 1...2 {
+            let ready = XCTNSPredicateExpectation(predicate: enabled, object: add)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: startTimeout), .completed)
+            add.tap()
+            app.buttons[source].tap()
+            if source == "File" { pickDocument() }
+            let item = app.staticTexts["chat-preview"]
+            XCTAssertTrue(item.waitForExistence(timeout: 10))
+            XCTAssertFalse(app.staticTexts["chat-prompt"].exists)
+            if attempt == 1 {
+                app.buttons["chat-remove"].tap()
+                XCTAssertFalse(item.exists)
+            }
+        }
+        send(prompt)
+        completed()
+    }
+
+    private func completed() {
+        XCTAssertTrue(reply("IOS_FIXTURE_FINAL_RESPONSE").waitForExistence(timeout: startTimeout))
+    }
+
     // MARK: Helpers
 
     private func launch(_ scenario: String = "chat", reset: Bool = true, arguments: [String] = []) {

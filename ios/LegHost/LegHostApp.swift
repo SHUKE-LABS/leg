@@ -16,6 +16,8 @@ struct LegHostApp: App {
     init() {
         let controller = GuestHostController()
         let chat = ChatModel(sessions: controller.sessionClient)
+        chat.publishFile = { try controller.publishChatFile($0, name: $1, id: $2) }
+        chat.discardFile = { controller.discardChatFile($0, id: $1) }
         chat.guestIsStale = { [weak controller] in controller?.hasNewProvider == true }
         chat.restartGuest = { [weak controller] in controller?.restartForChat() }
         _controller = StateObject(wrappedValue: controller)

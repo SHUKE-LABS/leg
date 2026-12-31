@@ -31,6 +31,15 @@ final class GuestSessionClientTests: XCTestCase {
 
     // MARK: - Tests
 
+    func testLargeImageUpload() async throws {
+        try await startHost(.chat)
+        let session = try await client.create(name: nil, cwd: "/root")
+        var bytes = FixtureImageAttachmentSources.png
+        bytes.append(Data(count: ImageAttachmentLimits.shared.maxBytesPerImage - bytes.count))
+        let id = try await client.upload(bytes, mediaType: "image/png", to: session.id)
+        XCTAssertFalse(id.isEmpty)
+    }
+
     func testATurnRunsThroughTheClient() async throws {
         try await startHost(.success)
         let session = try await client.create(name: "client", cwd: "/root")

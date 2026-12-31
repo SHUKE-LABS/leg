@@ -51,6 +51,32 @@ conversation is there again after a relaunch.
   chat: the app starts the guest again first, which also ends a turn in the
   terminal.
 
+### Examples and attachments
+
+An empty chat shows up to four requests. Tap one to append it to the draft,
+edit it, then tap **Send**. Requests need a configured provider and a running
+guest to complete.
+
+| Request | What it needs |
+| --- | --- |
+| Find recent videos in Photos | Allow Photos access when prompted. Limited access searches only shared videos. Denied or restricted access hides this request. |
+| Import a file from Files | Pick a readable file in the system picker. The guest receives a managed copy. |
+| Run a named Shortcut with text or JSON | Register an existing Shortcut under Settings → Shortcuts with its exact name and input kind. The examples use “Hello” or `{"message":"Hello"}`. Review and allow the run. |
+| Run a named Shortcut with a file | Register it for File input. Pick a file to import, then approve the run. The copy temporarily replaces the clipboard contents. |
+
+**Add Shortcut** opens registration when the list is empty. Settings lists
+all registrations, including those that do not fit in the examples.
+
+When the guest is ready, tap **+** to preview one item. **Photo** and **File**
+send JPEG, PNG, GIF and WebP images as images. Other documents selected
+through **File** are copied into the guest on Send and referenced by path.
+The picker limit is 7,500,000 bytes. Include a message with a photo or file.
+**Paste** adds literal clipboard text, which can also be sent alone. The
+encoded message must fit in 64 KiB, including JSON escaping and metadata.
+
+**Remove** drops the preview. An unsent preview survives a guest restart
+in memory. Stopping before submission restores it with the draft.
+
 ## The guest root
 
 `leg-tui` uses the directory it starts in as the workspace of a new session,
@@ -335,7 +361,7 @@ the hook.
 
 ## Image attachments
 
-While a guest runs, the row under the on-screen keys attaches an image to the
+In Settings → Terminal, the row under the on-screen keys attaches an image to the
 guest draft from **Photo** (the system Photos picker), **File** (the Files
 picker), or **Paste image** (`UIPasteboard`). Text still pastes through the
 keyboard as text.

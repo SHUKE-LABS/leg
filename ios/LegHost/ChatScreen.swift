@@ -22,6 +22,43 @@ private extension Color {
     }
 }
 
+private struct ChatExamples: View {
+    @ObservedObject var registry: ShortcutRegistrationStore
+    let photos: PhotoLibraryAuthorizationState
+    let fill: (String) -> Void
+    let add: () -> Void
+
+    var body: some View {
+        let videos = photos != .denied && photos != .restricted
+        if videos { example("Find recent videos in Photos", id: "videos") }
+        example("Import a file from Files", id: "files")
+        if registry.registrations.isEmpty {
+            Button("Add Shortcut", action: add).accessibilityIdentifier("example-add")
+        } else {
+            ForEach(registry.registrations.prefix(videos ? 2 : 3)) { shortcut in
+                example(shortcut.example, id: shortcut.name)
+            }
+        }
+    }
+
+    private func example(_ prompt: String, id: String) -> some View {
+        Button { fill(prompt) } label: {
+            Text(prompt).multilineTextAlignment(.leading).foregroundStyle(ChatColor.green)
+        }
+        .accessibilityIdentifier("example-\(id)")
+    }
+}
+
+extension ShortcutRegistration {
+    var example: String {
+        switch inputKind {
+        case .text: return "Run \(name) with the text Hello"
+        case .json: return "Run \(name) with JSON {\"message\":\"Hello\"}"
+        case .file: return "Import a file from Files and run \(name) with it, replacing the clipboard"
+        }
+    }
+}
+
 /// The main screen: one conversation with leg.
 struct ChatScreen: View {
     @ObservedObject var chat: ChatModel
@@ -46,11 +83,16 @@ struct ChatScreen: View {
         VStack(spacing: 0) {
             navigationBar
             conversation
+            preview
             composer
         }
         .background(ChatColor.background.ignoresSafeArea())
         .foregroundStyle(ChatColor.ink)
         .tint(ChatColor.green)
+        .onChange(of: phase) { if $0 == .active { photos = LivePhotoLibrary().authorizationStatus() } }
+        .sheet(isPresented: $showingShortcuts) {
+            ShortcutSetupView(controller: controller, onDismiss: { showingShortcuts = false })
+        }
         .sheet(item: $openedTool) { tool in
             ChatDetailSheet(title: tool.title, sections: [("Input", tool.inputText), ("Output", tool.outputText)])
         }
@@ -96,8 +138,54 @@ struct ChatScreen: View {
         .accessibilityIdentifier(identifier)
     }
 
+    @State private var showingShortcuts = false
+    @State private var picking = false
+    @State private var photos = LivePhotoLibrary().authorizationStatus()
+    @Environment(\.scenePhase) private var phase
+
+    private func pick(photo: Bool) {
+        picking = true
+        chat.inputError = nil
+        Task {
+            defer { picking = false }
+            do {
+                chat.preview = try await controller.pickForChat(photo: photo)
+            } catch let error as ImageAttachmentFailure {
+                if error != .cancelled { chat.inputError = error.message }
+            } catch {
+                chat.inputError = "Could not open this item."
+            }
+        }
+    }
+
+    @ViewBuilder private var preview: some View {
+        if let item = chat.preview {
+            HStack {
+                if case .image(let bytes, _, _) = item, let image = UIImage(data: bytes) {
+                    Image(uiImage: image).resizable().scaledToFit().frame(width: 40, height: 40)
+                }
+                Text(item.label).lineLimit(2).accessibilityIdentifier("chat-preview")
+                Spacer()
+                Button("Remove") { chat.removePreview() }.accessibilityIdentifier("chat-remove")
+            }
+            .padding(.horizontal)
+            if !chat.canSend { Text("Add a message to send this item.").font(.caption) }
+        }
+        if let error = chat.inputError { Text(error).font(.caption).foregroundStyle(.red) }
+    }
+
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 9) {
+            Menu {
+                Button("Photo") { pick(photo: true) }
+                Button("File") { pick(photo: false) }
+                Button("Paste") { chat.paste(UIPasteboard.general.string) }
+            } label: {
+                Image(systemName: "plus.circle").font(.title2).frame(width: 38, height: 38)
+            }
+            .accessibilityLabel("Add")
+            .accessibilityIdentifier("chat-add")
+            .disabled(!chat.isConnected || chat.isBusy || picking || chat.preview != nil)
             TextField("Ask for something…", text: $chat.draft, axis: .vertical)
                 .lineLimit(1...6)
                 .font(.system(size: 16))
@@ -119,7 +207,7 @@ struct ChatScreen: View {
                             label: "Send", identifier: "chat-send", action: send) {
                     Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold))
                 }
-                .disabled(!chat.canSend)
+                .disabled(!chat.canSend || picking)
             }
         }
         .padding(.horizontal, 12)
@@ -155,14 +243,21 @@ struct ChatScreen: View {
     @ViewBuilder
     private var conversation: some View {
         if chat.exchanges.isEmpty {
-            VStack(alignment: .leading, spacing: 13) {
-                Spacer(minLength: 0)
-                Text("What should your phone do for you?")
-                    .font(.system(size: 25, weight: .bold))
-                    .accessibilityIdentifier("chat-empty")
-                hostStatus
+            ScrollView {
+                VStack(alignment: .leading, spacing: 13) {
+                    Text("What should your phone do for you?")
+                        .font(.system(size: 25, weight: .bold))
+                        .accessibilityIdentifier("chat-empty")
+                    ChatExamples(registry: controller.shortcutRegistry, photos: photos, fill: { request in
+                        if !chat.draft.isEmpty { chat.draft += "\n" }
+                        chat.draft += request
+                        isTyping = true
+                    }, add: { showingShortcuts = true })
+                    hostStatus
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(16)
             .frame(maxWidth: Self.maximumWidth, maxHeight: .infinity, alignment: .leading)
             // On the background, because a gesture on the stack makes one
             // accessibility element of it.
