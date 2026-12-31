@@ -58,6 +58,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const WARNING: &str = "Leg can run shell commands and modify files as your OS user. The workspace is its working directory, not a sandbox.";
+/// Footer hint while Esc stops the viewed turn.
+const ESC_STOPS_TURN: &str = "Esc stops the turn";
 /// Footer for a failed start; the conversation area shows the whole reason.
 const START_ERROR_STATUS: &str = "Turn not started; the reason is above.";
 const WARNING_ACK_KEY: &str = "tui_first_run_warning_acknowledged";
@@ -159,7 +161,9 @@ fn print_help() {
          Review the first-run warning, then compose a prompt. `/add-dir <path>` adds a\n\
          directory to the session's workspace context for later turns; `/` lists every\n\
          command.\n\
-         Enter sends. Alt-Enter/Ctrl-J insert a newline. Ctrl-C stops an active turn or exits when idle.\n\
+         Enter sends. Alt-Enter/Ctrl-J insert a newline. Esc stops a running turn.\n\
+         Up brings back the last prompt. `?` in an empty composer shows the keys.\n\
+         Ctrl-C stops a running turn or exits when idle.\n\
          Leg can run shell commands and modify files as your OS user. The workspace is its working directory, not a sandbox."
     );
 }
@@ -633,6 +637,9 @@ struct ConversationState {
     draft_id: Option<String>,
     session_id: Option<String>,
     composer: ComposerEditor,
+    /// The turn whose prompt Up/Down brought back, and where that left the
+    /// cursor.
+    recalled: Option<(usize, usize)>,
     /// Draft images keyed by their composer marker. Entries outlive their
     /// marker so a failed send can restore the submitted draft.
     draft_images: HashMap<char, DraftImage>,
@@ -741,6 +748,7 @@ impl ConversationState {
             draft_id: None,
             session_id: None,
             composer: ComposerEditor::default(),
+            recalled: None,
             draft_images: HashMap::new(),
             next_image_marker: 0,
             submission: None,
@@ -896,14 +904,15 @@ impl ConversationState {
             .any(|character| !character.is_whitespace() && !is_image_marker(character))
     }
 
-    fn composer_layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+    /// What the composer shows for an image marker.
+    fn composer_display(&self) -> impl Fn(&str) -> Option<String> + use<> {
         let labels = self
             .draft_image_entries()
             .into_iter()
             .enumerate()
             .map(|(index, (marker, _))| (marker, format!("[image {}]", index + 1)))
             .collect::<HashMap<_, _>>();
-        self.composer.layout_with(width, |grapheme| {
+        move |grapheme| {
             let marker = grapheme.chars().next()?;
             is_image_marker(marker).then(|| {
                 labels
@@ -911,7 +920,74 @@ impl ConversationState {
                     .cloned()
                     .unwrap_or_else(|| "[image]".to_string())
             })
-        })
+        }
+    }
+
+    fn composer_layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+        self.composer.layout_with(width, self.composer_display())
+    }
+
+    /// The turn whose prompt the composer holds unedited. The newest turn also
+    /// counts when its end put the prompt back.
+    fn recalled_turn(&self) -> Option<usize> {
+        let text = self.composer.text();
+        if text.is_empty() {
+            return None;
+        }
+        self.recalled
+            .map(|(turn, _)| turn)
+            .into_iter()
+            .chain(self.transcript.len().checked_sub(1))
+            .find(|turn| {
+                self.transcript
+                    .get(*turn)
+                    .is_some_and(|turn| turn.prompt_text() == text)
+            })
+    }
+
+    /// Up/Down in the composer: another row of the draft, or another prompt of
+    /// this conversation. Only an empty draft or an unedited prompt is replaced.
+    fn move_composer(&mut self, down: bool, width: usize) {
+        let recalled = self.recalled_turn();
+        // Right after a recall the keys go on through the prompts, also when
+        // the one shown has several rows.
+        let browsing = recalled.is_some()
+            && self.recalled == recalled.map(|turn| (turn, self.composer.cursor()));
+        let display = self.composer_display();
+        if !browsing && self.composer.move_row(down, width, display) {
+            return;
+        }
+        let from = match recalled {
+            Some(turn) => turn,
+            None if !down && self.composer.text().is_empty() => self.transcript.len(),
+            None => return,
+        };
+        let another = |turn: &usize| {
+            let prompt = self.transcript[*turn].prompt_text();
+            !prompt.is_empty() && prompt != self.composer.text()
+        };
+        let next = if down {
+            (from + 1..self.transcript.len()).find(another)
+        } else {
+            (0..from).rev().find(another)
+        };
+        match next {
+            Some(turn) => {
+                let prompt = self.transcript[turn].prompt_text().to_string();
+                self.composer.set_text(prompt);
+                self.recalled = Some((turn, self.composer.cursor()));
+            }
+            None if down => {
+                self.composer.clear();
+                self.recalled = None;
+            }
+            None => return,
+        }
+        // The end of a turn puts its prompt back only into an empty composer.
+        if self.turn_status.is_active() {
+            self.active_draft_edited = !self.composer.text().is_empty();
+        }
+        self.status = "Ready".to_string();
     }
 }
 
@@ -2277,7 +2353,12 @@ impl App {
         } else {
             "F2/Ctrl-P actions"
         };
-        let mut hints = vec![actions.to_string()];
+        let mut hints = Vec::new();
+        let esc_stops_turn = self.esc_stops_turn();
+        if esc_stops_turn {
+            hints.push(ESC_STOPS_TURN.to_string());
+        }
+        hints.push(actions.to_string());
         if enabled(PaletteAction::Send) {
             hints.push("Enter send".to_string());
             if !narrow {
@@ -2286,7 +2367,9 @@ impl App {
         }
         hints.push("F1 help".to_string());
         if enabled(PaletteAction::Stop) {
-            hints.push("Ctrl-C stop".to_string());
+            if !esc_stops_turn {
+                hints.push("Ctrl-C stop".to_string());
+            }
         } else if enabled(PaletteAction::Exit) {
             hints.push("Ctrl-C exit".to_string());
         } else if !inputs.background_stop_targets.is_empty() {
@@ -2326,12 +2409,67 @@ impl App {
         hints.join(" · ")
     }
 
-    fn footer_text(&self, width: usize) -> String {
+    /// Whether Esc stops the viewed turn now: anything open is closed first.
+    fn esc_stops_turn(&self) -> bool {
+        self.turn_status.is_active()
+            && !self.turn_status.is_stopping()
+            && !self.inspector_open
+            && !self.show_help
+            && !self.show_status
+            && self.command_list.is_none()
+            && !self.stop_chooser_open
+            && self.palette.is_none()
+            && self.attachment_chooser.is_none()
+            && self.retry_confirmation.is_none()
+    }
+
+    /// The footer. While Esc stops the turn it always says so: first on the one
+    /// row of a wide frame, where the end is cut, and on the last row of a
+    /// narrow one.
+    fn footer_rows(&self, width: usize) -> Vec<String> {
+        let narrow = is_narrow(width.min(u16::MAX as usize) as u16);
+        let message = self
+            .footer_message()
+            .map(|message| sanitize::terminal_safe_text(&message));
+        let esc_stops_turn = self.esc_stops_turn();
+        match message {
+            Some(message) if narrow && esc_stops_turn => {
+                let rows = wrap_phrases(&message, width);
+                let mut rows = elide_rows(rows, MAX_NARROW_FOOTER_ROWS - 1, width);
+                let fits = rows
+                    .last_mut()
+                    .is_some_and(|row| push_if_fits(row, " · ", ESC_STOPS_TURN, width));
+                if !fits {
+                    rows.push(ESC_STOPS_TURN.to_string());
+                }
+                rows
+            }
+            Some(message) if esc_stops_turn => {
+                vec![truncate_to_width(
+                    &format!("{ESC_STOPS_TURN} · {message}"),
+                    width,
+                )]
+            }
+            message => {
+                let text = message.unwrap_or_else(|| self.idle_footer_text(width));
+                if narrow {
+                    elide_rows(wrap_phrases(&text, width), MAX_NARROW_FOOTER_ROWS, width)
+                } else {
+                    vec![truncate_to_width(&text, width)]
+                }
+            }
+        }
+    }
+
+    /// The status or activity that takes the footer from the key hints.
+    fn footer_message(&self) -> Option<String> {
         if self.stop_chooser_open {
-            return "↑/↓ choose background session · Enter stop selected · Esc cancel".to_string();
+            return Some(
+                "↑/↓ choose background session · Enter stop selected · Esc cancel".to_string(),
+            );
         }
         if self.command_list.is_some() {
-            return "↑/↓ move · Tab complete · Enter run · Esc close".to_string();
+            return Some("↑/↓ move · Tab complete · Enter run · Esc close".to_string());
         }
         let detail = self
             .terminal_detail
@@ -2341,13 +2479,18 @@ impl App {
         let blocked_reason = self.terminal_detail.is_some() || self.status_is_blocking();
         let background = self.background_activity_text();
         if blocked_reason {
-            detail.to_string()
+            Some(detail.to_string())
+        } else if !background.is_empty() && self.turn_status.is_active() {
+            // Ctrl-C is for the viewed turn while it runs.
+            Some(format!("Background: {background} · F3 sessions"))
         } else if !background.is_empty() {
-            format!("Background: {background} · Ctrl-C choose Stop · F3 sessions")
+            Some(format!(
+                "Background: {background} · Ctrl-C choose Stop · F3 sessions"
+            ))
         } else if !detail.is_empty() && detail != "Ready" {
-            detail.to_string()
+            Some(detail.to_string())
         } else {
-            self.idle_footer_text(width)
+            None
         }
     }
 
@@ -3001,7 +3144,7 @@ impl App {
             return;
         }
         if self.show_help {
-            if key.code == KeyCode::Esc {
+            if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?')) {
                 self.show_help = false;
                 self.status = "Composer focused".to_string();
             }
@@ -3174,7 +3317,9 @@ impl App {
         }
         match key.code {
             KeyCode::Esc if self.inspector_open => self.inspector_open = false,
-            KeyCode::Esc => self.status = "Composer focused".to_string(),
+            // The list leaves the keys of a frame that is too small to show it.
+            KeyCode::Esc if self.command_list.is_some() => self.command_list = None,
+            KeyCode::Esc => self.stop_with_esc(),
             KeyCode::F(1) => self.show_help = true,
             KeyCode::F(2) => self.begin_palette(),
             KeyCode::F(3) => self.begin_session_picker(),
@@ -3245,6 +3390,10 @@ impl App {
             }
             KeyCode::PageUp => self.scroll_transcript_up(),
             KeyCode::PageDown => self.scroll_transcript_down(),
+            KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
+                let width = composer_width(self.terminal_columns);
+                self.move_composer(key.code == KeyCode::Down, width);
+            }
             KeyCode::Left => self.composer.move_left(),
             KeyCode::Right => self.composer.move_right(),
             KeyCode::Home => self.composer.move_home(),
@@ -3269,6 +3418,14 @@ impl App {
                 let changed = self.composer.insert("\n");
                 self.mark_active_draft_edited(changed);
                 self.status = "Ready".to_string();
+            }
+            KeyCode::Char('?')
+                if self.composer.text().is_empty()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.show_help = true;
             }
             KeyCode::Char(character)
                 if !key
@@ -3369,6 +3526,19 @@ impl App {
             return;
         }
         self.quit = true;
+    }
+
+    /// Esc with nothing open: stops the viewed turn, and never exits.
+    fn stop_with_esc(&mut self) {
+        if !self.turn_status.is_active() {
+            self.status = "Composer focused".to_string();
+            return;
+        }
+        // The turn may have ended already.
+        self.receive_turn_messages(MAX_TURN_MESSAGES_PER_CYCLE);
+        if self.turn_status.is_active() {
+            self.stop_current_session();
+        }
     }
 
     fn stop_from_palette(&mut self) {
@@ -3768,7 +3938,9 @@ impl App {
         let owner = self.state_key.clone();
         match spawn_turn_reader(turn, self.turn_tx.clone(), owner) {
             Ok(()) => {
-                self.transcript.push(TranscriptTurn::new(&display_prompt));
+                self.transcript
+                    .push(TranscriptTurn::new(&display_prompt).with_prompt_text(&prompt));
+                self.recalled = None;
                 self.note_transcript_change();
                 self.stop_handle = Some(stop_handle);
                 self.turn_status = TurnStatus::Starting;
@@ -5735,10 +5907,10 @@ fn provider_notices(app: &App) -> Vec<String> {
 const NARROW_HELP: [&str; 22] = [
     "Enter send · Alt-Enter/Ctrl-J newline",
     "/ on an empty line lists the commands",
-    "Ctrl-Z undo · Ctrl-Y redo",
-    "Ctrl-C stop a turn, or exit when idle",
+    "Esc/Ctrl-C stop a turn · Ctrl-C exit when idle",
+    "Up/Down draft line, or previous/next prompt",
     "PageUp/PageDown scroll · Ctrl-End newest",
-    "Ctrl-Up/Down previous/next tool row",
+    "Ctrl-Z/Y undo/redo · Ctrl-Up/Down tool row",
     "F2/Ctrl-P actions · attach or paste images",
     "F3 sessions: / filter · N new · R rename",
     "   W workspace · S search · Enter reopen",
@@ -5754,7 +5926,7 @@ const NARROW_HELP: [&str; 22] = [
     "Viewing and searching never send.",
     "Retry asks first (Y): it sends the prompt",
     "again and may repeat tool side effects.",
-    "Esc closes the current overlay.",
+    "?/F1 this help · Esc closes what is open.",
 ];
 
 /// The three header rows of a narrow frame. The directory count and the elapsed
@@ -5806,7 +5978,7 @@ fn start_error_rows(app: &App, width: usize) -> Vec<Line<'static>> {
 
 fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     let frame_area = frame.area();
-    let composer_width = frame_area.width.saturating_sub(2).max(1) as usize;
+    let composer_width = composer_width(frame_area.width);
     let (composer_lines, (cursor_row, cursor_column)) = app.composer_layout(composer_width);
     let composer_content_rows = composer_lines.len().clamp(1, MAX_COMPOSER_CONTENT_ROWS);
     let composer_panel_height = (composer_content_rows as u16).saturating_add(2);
@@ -5817,13 +5989,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         (image_lines.len() as u16).saturating_add(2)
     };
     let narrow = is_narrow(frame_area.width);
-    let narrow_footer = if narrow {
-        let width = frame_area.width as usize;
-        let text = sanitize::terminal_safe_text(&app.footer_text(width));
-        elide_rows(wrap_phrases(&text, width), MAX_NARROW_FOOTER_ROWS, width)
-    } else {
-        Vec::new()
-    };
+    let footer_rows = app.footer_rows(frame_area.width as usize);
     let mut chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -5831,7 +5997,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
             Constraint::Min(1),
             Constraint::Length(images_panel_height),
             Constraint::Length(composer_panel_height),
-            Constraint::Length(narrow_footer.len().max(1) as u16),
+            Constraint::Length(footer_rows.len() as u16),
         ])
         .split(frame_area)
         .to_vec();
@@ -6133,20 +6299,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
             .scroll((composer_scroll.min(u16::MAX as usize) as u16, 0)),
         chunks[2],
     );
-    let footer = if narrow {
-        Text::from(
-            narrow_footer
-                .into_iter()
-                .map(Line::from)
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        let width = chunks[3].width as usize;
-        Text::from(truncate_to_width(
-            &sanitize::terminal_safe_text(&app.footer_text(width)),
-            width,
-        ))
-    };
+    let footer = Text::from(footer_rows.join("\n"));
     frame.render_widget(Paragraph::new(footer), chunks[3]);
 
     if app.stop_chooser_open {
@@ -6181,10 +6334,13 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
             vec![
                 Line::from("Keyboard help"),
                 Line::from(
-                    "Enter sends · Alt-Enter/Ctrl-J insert newline · Ctrl-C stop/exit · Ctrl-Z/Y undo/redo · / commands.",
+                    "Enter sends · Alt-Enter/Ctrl-J insert newline · Esc stops a running turn · Ctrl-C stop/exit · / commands.",
                 ),
                 Line::from(
-                    "Left/Right move · Home/End line · Backspace/Delete remove · paste keeps Unicode/newlines.",
+                    "Up/Down move by line; in an empty or recalled draft they show the previous/next prompt.",
+                ),
+                Line::from(
+                    "Left/Right move · Home/End line · Backspace/Delete remove · Ctrl-Z/Y undo/redo.",
                 ),
                 Line::from(
                     "PageUp/Down browse transcript rows · Ctrl-End follows the tail · Esc closes the current overlay.",
@@ -6193,7 +6349,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
                     "Ctrl-Up/Down focuses the previous/next tool row without editing the composer.",
                 ),
                 Line::from(
-                    "F1 help · F2/Ctrl-P actions · F3 sessions: / filter · N new · R rename · W workspace · Enter reopen.",
+                    "F1, or ? in an empty composer: help · F2/Ctrl-P actions · F3 sessions: / filter · N new · R rename · W workspace · Enter reopen.",
                 ),
                 Line::from("F8 shows or hides the session rail at 105 columns and wider."),
                 Line::from(
@@ -6983,6 +7139,11 @@ fn truncate_to_width(text: &str, width: usize) -> String {
 
 fn is_narrow(columns: u16) -> bool {
     columns < WIDE_LAYOUT_MIN_COLUMNS
+}
+
+/// The columns inside the composer's border.
+fn composer_width(columns: u16) -> usize {
+    columns.saturating_sub(2).max(1) as usize
 }
 
 fn small_terminal_rejection() -> String {
@@ -11137,5 +11298,395 @@ mod provider_settings_tests {
         assert!(detail.contains("Incorrect key"), "{detail}");
         let other = failure_detail("rate limited: slow down");
         assert_eq!(other, "rate limited: slow down");
+    }
+}
+
+#[cfg(test)]
+mod composer_key_tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use leg_ui_client::TurnOutcome;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    use super::image_draft_tests::{fixture, key, write_retryable_trail};
+    use super::{
+        App, ConversationState, ESC_STOPS_TURN, Screen, TranscriptTurn, TurnMessage, TurnStatus,
+        draw_terminal,
+    };
+
+    const NO_STOP_CONTROL: &str = "Active turn has no Stop control";
+
+    fn rows(app: &mut App, columns: u16) -> Vec<String> {
+        app.set_terminal_size(columns, 24);
+        let mut terminal =
+            Terminal::new(TestBackend::new(columns, 24)).expect("test terminal opens");
+        draw_terminal(&mut terminal, app).expect("headless draw succeeds");
+        let buffer = terminal.backend().buffer();
+        (0..24)
+            .map(|row| {
+                (0..columns)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(key(code));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            press(app, KeyCode::Char(character));
+        }
+    }
+
+    fn send(app: &mut App, prompts: &[&str]) {
+        for prompt in prompts {
+            app.transcript.push(TranscriptTurn::new(prompt));
+        }
+    }
+
+    /// The composer text after each key.
+    fn shown(app: &mut App, keys: &[KeyCode]) -> Vec<String> {
+        keys.iter()
+            .map(|code| {
+                press(app, *code);
+                app.composer.text().to_string()
+            })
+            .collect()
+    }
+
+    use KeyCode::{Down, Esc, Up};
+
+    #[test]
+    fn up_and_down_walk_through_the_prompts() {
+        let mut fixture = fixture("recall");
+        let app = &mut fixture.app;
+        send(app, &["one", "two\nof three\nrows", "two\nof three\nrows"]);
+
+        // A repeated prompt counts once, and several rows do not hold the keys.
+        assert_eq!(
+            shown(app, &[Up, Up, Up, Down, Down, Down]),
+            [
+                "two\nof three\nrows",
+                "one",
+                "one",
+                "two\nof three\nrows",
+                "",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    fn prompts_come_back_after_the_conversation_is_reopened() {
+        let mut fixture = fixture("recall-reopened");
+        let app = &mut fixture.app;
+        let id = "recall-session";
+        write_retryable_trail(app, id, "first of the trail", Some("connection"));
+        let path = app.catalog.sessions_dir().join(format!("{id}.jsonl"));
+        let mut trail = std::fs::read_to_string(&path).unwrap();
+        trail.push_str(
+            &(json!({
+                "schema": "baton.exchange/v1",
+                "event": "request",
+                "ts_ms": 4,
+                "model": "m",
+                "base_url": "local",
+                "prompt": "second of the trail",
+                "session_id": id,
+                "turn_index": 1
+            })
+            .to_string()
+                + "\n"),
+        );
+        std::fs::write(path, trail).unwrap();
+        app.refresh_sessions();
+        assert!(app.open_session(id, None, None));
+
+        assert_eq!(
+            shown(app, &[Up, Up, Down, Down]),
+            [
+                "second of the trail",
+                "first of the trail",
+                "second of the trail",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    fn an_edited_draft_is_never_replaced() {
+        let mut fixture = fixture("recall-edited");
+        let app = &mut fixture.app;
+        send(app, &["one", "two"]);
+
+        type_text(app, "draft");
+        assert_eq!(shown(app, &[Up, Down]), ["draft", "draft"]);
+        app.composer.clear();
+        press(app, Up);
+        type_text(app, "!");
+        assert_eq!(shown(app, &[Up, Down]), ["two!", "two!"]);
+        // Taking the edit back makes it the prompt of the history again.
+        press(app, KeyCode::Backspace);
+        assert_eq!(shown(app, &[Up]), ["one"]);
+    }
+
+    #[test]
+    fn a_draft_with_an_image_is_never_replaced() {
+        let mut fixture = fixture("recall-image");
+        let app = &mut fixture.app;
+        let marker = super::attachments::image_marker(0).unwrap();
+        app.transcript.push(
+            TranscriptTurn::new("look [image: image/png · 8 B]")
+                .with_prompt_text(&format!("look {marker}")),
+        );
+        assert_eq!(shown(app, &[Up, Down]), ["look ", ""]);
+
+        app.composer.insert_image_marker(marker);
+        assert_eq!(shown(app, &[Up]), [marker.to_string()]);
+    }
+
+    #[test]
+    fn up_goes_on_from_the_prompt_a_stopped_turn_put_back() {
+        let mut fixture = fixture("recall-stopped");
+        let app = &mut fixture.app;
+        send(app, &["one", "two"]);
+        app.turn_status = TurnStatus::Running;
+        app.active_prompt = Some("two".to_string());
+        // Looking through the prompts and back is not an edit.
+        assert_eq!(shown(app, &[Up, Down]), ["two", ""]);
+        app.finish_turn(Ok(TurnOutcome::Stopped { response: None }));
+        assert_eq!(app.composer.text(), "two");
+        assert_eq!(shown(app, &[Up, Down, Down]), ["one", "two", ""]);
+    }
+
+    #[test]
+    fn a_prompt_recalled_during_a_turn_stays_when_the_turn_stops() {
+        let mut fixture = fixture("recall-running");
+        let app = &mut fixture.app;
+        send(app, &["one", "two"]);
+        app.turn_status = TurnStatus::Running;
+        app.active_prompt = Some("two".to_string());
+        assert_eq!(shown(app, &[Up, Up]), ["two", "one"]);
+        app.finish_turn(Ok(TurnOutcome::Stopped { response: None }));
+        assert_eq!(app.composer.text(), "one");
+    }
+
+    #[test]
+    fn up_and_down_move_between_the_lines_of_a_draft() {
+        let mut fixture = fixture("draft-lines");
+        let app = &mut fixture.app;
+        send(app, &["one"]);
+        app.handle_paste("first line\nab\nthird line");
+        let after_cursor = |app: &App| app.composer.text()[app.composer.cursor()..].to_string();
+        for _ in 0..4 {
+            press(app, KeyCode::Left);
+        }
+
+        press(app, Up);
+        assert_eq!(after_cursor(app), "\nthird line");
+        press(app, Up);
+        assert_eq!(after_cursor(app), "line\nab\nthird line");
+        press(app, Up);
+        assert_eq!(after_cursor(app), "line\nab\nthird line");
+        press(app, Down);
+        press(app, Down);
+        assert_eq!(after_cursor(app), "line");
+        press(app, Down);
+        assert_eq!(app.composer.text(), "first line\nab\nthird line");
+    }
+
+    #[test]
+    fn rows_of_a_moved_recalled_prompt_come_before_the_next_prompt() {
+        let mut fixture = fixture("recalled-lines");
+        let app = &mut fixture.app;
+        send(app, &["one", "two\nrows"]);
+        assert_eq!(shown(app, &[Up]), ["two\nrows"]);
+        press(app, KeyCode::Left);
+        assert_eq!(shown(app, &[Up, Up]), ["two\nrows", "one"]);
+    }
+
+    #[test]
+    fn a_question_mark_opens_the_help_only_in_an_empty_composer() {
+        let mut fixture = fixture("question-mark");
+        let app = &mut fixture.app;
+        for close in [KeyCode::Char('?'), Esc, KeyCode::F(1)] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
+            assert!(app.show_help);
+            press(app, close);
+            assert!(!app.show_help, "{close:?}");
+            assert_eq!(app.composer.text(), "");
+        }
+
+        type_text(app, "why?");
+        assert!(!app.show_help);
+        assert_eq!(app.composer.text(), "why?");
+
+        app.composer.clear();
+        app.handle_paste("?");
+        assert!(!app.show_help);
+        assert_eq!(app.composer.text(), "?");
+    }
+
+    #[test]
+    fn esc_closes_what_is_open_before_it_stops_the_turn() {
+        let mut fixture = fixture("esc-order");
+        let app = &mut fixture.app;
+        send(app, &["one"]);
+        app.turn_status = TurnStatus::Running;
+
+        for open in [KeyCode::F(1), KeyCode::F(2), KeyCode::F(4)] {
+            press(app, open);
+            assert!(!app.esc_stops_turn(), "{open:?}");
+            app.status.clear();
+            press(app, Esc);
+            assert!(!app.show_help && app.palette.is_none() && !app.inspector_open);
+            assert_ne!(app.status, NO_STOP_CONTROL, "{open:?}");
+            assert_eq!(app.turn_status, TurnStatus::Running);
+        }
+
+        // The command list and `/status` are opened from the composer.
+        for (keys, open) in [("/", "list"), ("/status\n", "status")] {
+            for key in keys.chars() {
+                press(
+                    app,
+                    if key == '\n' {
+                        KeyCode::Enter
+                    } else {
+                        KeyCode::Char(key)
+                    },
+                );
+            }
+            assert_eq!(app.command_list.is_some(), open == "list");
+            assert_eq!(app.show_status, open == "status");
+            assert!(!app.esc_stops_turn(), "{open}");
+            for columns in [80, 48] {
+                let last = rows(app, columns).pop().unwrap();
+                assert!(!last.contains(ESC_STOPS_TURN), "{columns} {open}: {last}");
+            }
+            app.status.clear();
+            press(app, Esc);
+            assert!(app.command_list.is_none() && !app.show_status);
+            assert_ne!(app.status, NO_STOP_CONTROL, "{open}");
+            assert_eq!(app.turn_status, TurnStatus::Running);
+            app.composer.clear();
+        }
+
+        // Nothing is open: Esc reaches the stop, which this view has no handle for.
+        press(app, Esc);
+        assert_eq!(app.status, NO_STOP_CONTROL);
+
+        app.turn_status = TurnStatus::Stopping;
+        app.status.clear();
+        press(app, Esc);
+        assert_eq!(app.turn_status, TurnStatus::Stopping);
+        assert_eq!(app.status, "");
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn up_and_down_belong_to_the_open_command_list() {
+        let mut fixture = fixture("list-keys");
+        let app = &mut fixture.app;
+        send(app, &["one", "two"]);
+        type_text(app, "/");
+        assert_eq!(shown(app, &[Down, Up]), ["/", "/"]);
+        press(app, Down);
+        assert_eq!(app.command_list, Some(1));
+        press(app, Esc);
+        app.composer.clear();
+        assert_eq!(shown(app, &[Up]), ["two"]);
+        assert_eq!(app.command_list, None);
+    }
+
+    #[test]
+    fn esc_after_the_turn_ended_changes_nothing() {
+        let mut fixture = fixture("esc-ended");
+        let app = &mut fixture.app;
+        send(app, &["one"]);
+        app.turn_status = TurnStatus::Running;
+        let owner = app.state_key.clone();
+        app.turn_tx
+            .send(TurnMessage::Finished {
+                owner,
+                result: Ok(TurnOutcome::Succeeded {
+                    response: json!({"kind": "response", "body": "done"}),
+                    capped: false,
+                }),
+            })
+            .unwrap();
+
+        press(app, Esc);
+        assert_eq!(app.turn_status, TurnStatus::Succeeded);
+        assert_ne!(app.status, NO_STOP_CONTROL);
+        press(app, Esc);
+        assert!(!app.quit);
+        assert!(app.screen == Screen::Conversation);
+    }
+
+    #[test]
+    fn the_last_line_says_that_esc_stops_the_turn() {
+        let mut fixture = fixture("esc-footer");
+        let app = &mut fixture.app;
+        send(app, &["one"]);
+        app.turn_status = TurnStatus::Running;
+        let long = "word ".repeat(80);
+        for columns in [80, 48] {
+            for status in ["", "Ready", "Tool running: bash", &long] {
+                app.status = status.to_string();
+                let last = rows(app, columns).pop().unwrap();
+                assert!(last.contains(ESC_STOPS_TURN), "{columns} {status}: {last}");
+            }
+        }
+
+        let mut view = ConversationState::empty();
+        view.state_key = "session-two".to_string();
+        view.turn_status = TurnStatus::Running;
+        app.views.insert("session-two".to_string(), view);
+        app.status.clear();
+        for columns in [80, 48] {
+            let screen = rows(app, columns);
+            assert!(screen[23].contains(ESC_STOPS_TURN), "{screen:?}");
+            assert!(screen.concat().contains("Background: "), "{screen:?}");
+            assert!(!screen.concat().contains("choose Stop"), "{screen:?}");
+        }
+        app.views.clear();
+
+        // Where Esc does something else, or nothing, the line does not say it.
+        app.inspector_open = true;
+        assert!(!rows(app, 80)[23].contains(ESC_STOPS_TURN));
+        app.inspector_open = false;
+        for status in [TurnStatus::Stopping, TurnStatus::Succeeded] {
+            app.turn_status = status;
+            assert!(!rows(app, 80)[23].contains(ESC_STOPS_TURN));
+        }
+    }
+
+    #[test]
+    fn the_help_names_the_keys() {
+        let mut fixture = fixture("help-keys");
+        let app = &mut fixture.app;
+        app.show_help = true;
+        let wide = rows(app, 80).concat();
+        for text in [
+            "Esc stops a running turn",
+            "Up/Down move by line",
+            "? in an empty composer",
+        ] {
+            assert!(wide.contains(text), "{text:?} is not in {wide}");
+        }
+        let narrow = rows(app, 48).concat();
+        for text in [
+            "Esc/Ctrl-C stop a turn",
+            "previous/next prompt",
+            "?/F1 this help",
+        ] {
+            assert!(narrow.contains(text), "{text:?} is not in {narrow}");
+        }
     }
 }

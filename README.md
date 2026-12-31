@@ -54,6 +54,8 @@ npm i -g @shukelabs/leg
 This installs `leg`, `leg-tui`, and `leg-web`. Run `leg-tui` in a terminal or
 `leg-web` to open the local browser interface. Their internal supervisor is
 bundled beside the native binaries; no `LEG_UI_SUPERVISOR_BIN` setting is needed.
+In `leg-tui`, Esc stops a running turn, ↑ brings back the last prompt, and `?` in
+an empty composer shows all keys.
 
 or build from source directly:
 
