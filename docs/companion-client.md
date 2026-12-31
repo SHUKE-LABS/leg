@@ -361,9 +361,12 @@ started from as their workspace. On first use, it opens a draft there and shows
 the warning and the workspace, then the composer; Esc on the warning chooses
 another workspace for that draft. F1 or `?` lists the keys. If the launch directory
 cannot be resolved, the TUI shows the error, creates no session, and asks for a
-workspace path. Later starts open the session picker when the catalog contains
-sessions; reopened sessions keep their recorded workspace, and N creates a
-session in the launch directory. The first-run warning reads exactly:
+workspace path. Later starts open the session picker when a session has a
+turn, a draft with text or an image, or an active run of its own; otherwise
+the start goes on with the empty draft of the launch folder that has no name and
+no model of its own, and makes one when there is none. Reopened sessions keep
+their recorded workspace, and N creates a session in the launch directory. The
+first-run warning reads exactly:
 
 > Leg can run shell commands and modify files as your OS user. The workspace is its working directory, not a sandbox.
 
@@ -375,8 +378,9 @@ When a send cannot start a turn, for example because no credential is set, the
 whole reason is shown at the end of the conversation until the next send, and
 the draft is kept. PageUp and PageDown reach a reason longer than the screen.
 
-The minimum terminal size is 48 columns by 24 rows. Below that size the UI asks
-you to resize; it keeps the draft and active turn, and rejects sends until the
+The minimum terminal size is 48 columns by 24 rows, or 80 columns by 22 rows.
+Below that size the UI asks you to resize and names the size that is needed
+there; it keeps the draft and active turn, and rejects sends until the
 terminal is large enough again. `NO_COLOR` and `TERM=dumb` disable color while
 text labels continue to identify every status.
 
