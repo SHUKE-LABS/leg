@@ -71,8 +71,6 @@ const MIN_TERMINAL_ROWS: u16 = 24;
 const MIN_WIDE_TERMINAL_ROWS: u16 = 22;
 /// Narrower frames use the one-column layout with full-frame dialogs.
 const WIDE_LAYOUT_MIN_COLUMNS: u16 = 80;
-/// The beginning of the reason a send is refused for the size of the screen.
-const SEND_REJECTED_PREFIX: &str = "Send rejected: terminal must be at least";
 const MAX_NARROW_FOOTER_ROWS: usize = 3;
 const NARROW_PALETTE_NOTICE_ROWS: usize = 2;
 const MAX_NARROW_LABEL_ROWS: usize = 3;
@@ -486,6 +484,8 @@ struct App {
     workspace_flow: WorkspaceFlow,
     warning_acknowledged: bool,
     workspace_input: String,
+    /// The screen the workspace screen returns to when Esc leaves it.
+    workspace_return: Screen,
     view: ConversationState,
     views: HashMap<String, ConversationState>,
     view_aliases: HashMap<String, String>,
@@ -1155,6 +1155,7 @@ impl App {
             workspace_flow: WorkspaceFlow::Initial,
             warning_acknowledged: false,
             workspace_input: String::new(),
+            workspace_return: Screen::Conversation,
             view: ConversationState::empty(),
             views: HashMap::new(),
             view_aliases: HashMap::new(),
@@ -1598,6 +1599,7 @@ impl App {
         }
         let Some(launch_dir) = self.launch_dir.clone() else {
             self.screen = Screen::Workspace;
+            self.workspace_return = Screen::Warning;
             self.set_blocking_status(format!(
                 "{}. Enter an existing workspace path.",
                 launch_error.unwrap_or_default()
@@ -1629,6 +1631,7 @@ impl App {
                 Ok(session) => session,
                 Err(error) => {
                     self.screen = Screen::Workspace;
+                    self.workspace_return = Screen::Warning;
                     self.set_blocking_status(format!("Could not create a session draft: {error}"));
                     return;
                 }
@@ -1648,6 +1651,7 @@ impl App {
             self.workspace_input.clear();
             self.workspace_flow = WorkspaceFlow::NewSession;
             self.screen = Screen::Workspace;
+            self.workspace_return = Screen::Conversation;
             self.status = "Choose a workspace for the new session".to_string();
             return;
         };
@@ -1747,6 +1751,7 @@ impl App {
         }
         self.workspace_flow = WorkspaceFlow::ReplaceSession(session_id.to_string());
         self.screen = Screen::Workspace;
+        self.workspace_return = Screen::Conversation;
         self.status = "Choose an existing replacement workspace, then press Enter".to_string();
     }
 
@@ -2296,10 +2301,6 @@ impl App {
             PaletteAction::Exit if inputs.has_unverified_session_owner => {
                 Some("Session ownership could not be verified.".to_string())
             }
-            PaletteAction::Send if self.terminal_too_small() => {
-                let (columns, rows) = required_terminal_size(self.terminal_columns);
-                Some(format!("Terminal must be at least {columns}x{rows}."))
-            }
             PaletteAction::Send if inputs.current_busy => {
                 Some("Session has an active turn.".to_string())
             }
@@ -2718,6 +2719,7 @@ impl App {
                     self.workspace_flow = WorkspaceFlow::Initial;
                     self.workspace_input.clear();
                     self.screen = Screen::Workspace;
+                    self.workspace_return = Screen::Conversation;
                     self.status = "Choose an existing workspace directory".to_string();
                 }
             }
@@ -3100,11 +3102,18 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        let control_c =
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        // While the terminal is too small the screen under the notice must
+        // not act: only Ctrl-C still works.
+        if self.terminal_too_small() && !control_c {
+            return;
+        }
         if self.stop_chooser_open {
             self.handle_stop_chooser_key(key);
             return;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if control_c {
             self.show_help = false;
             self.info = None;
             self.palette = None;
@@ -3145,9 +3154,28 @@ impl App {
                 self.workspace_input.push(character);
                 self.status = "Choose an existing directory".to_string();
             }
-            KeyCode::Esc => self.status = "Choose an existing directory".to_string(),
+            KeyCode::Esc => self.leave_workspace(),
             _ => {}
         }
+    }
+
+    /// Esc leaves the workspace screen. A recorded folder stays the folder of
+    /// the session, and the screen the workspace screen was opened from comes
+    /// back. Without a recorded folder there is nowhere to go, so the screen
+    /// stays and names Ctrl-C as the way out.
+    fn leave_workspace(&mut self) {
+        if self.workspace.is_none() {
+            self.status = "No workspace yet. Press Ctrl-C to quit.".to_string();
+            return;
+        }
+        self.workspace_input.clear();
+        self.screen = self.workspace_return;
+        if self.screen == Screen::Conversation {
+            // A replacement that was left behind must not act on a later
+            // choice of folder.
+            self.workspace_flow = WorkspaceFlow::Initial;
+        }
+        self.status = "Workspace unchanged".to_string();
     }
 
     fn select_workspace(&mut self) {
@@ -3226,6 +3254,7 @@ impl App {
             KeyCode::Enter => self.acknowledge_warning(),
             KeyCode::Esc => {
                 self.screen = Screen::Workspace;
+                self.workspace_return = Screen::Warning;
                 self.status = "Choose a workspace".to_string();
             }
             _ => {}
@@ -3326,7 +3355,7 @@ impl App {
     /// Handles the keys of the open command list. The other keys edit the
     /// draft, which filters it.
     fn handle_command_list_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers != KeyModifiers::NONE || self.terminal_too_small() {
+        if key.modifiers != KeyModifiers::NONE {
             return false;
         }
         let commands = commands::matching(self.composer.text());
@@ -3396,7 +3425,7 @@ impl App {
     /// Handles the keys of the open file list. The other keys edit the draft,
     /// which filters it.
     fn handle_file_list_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers != KeyModifiers::NONE || self.terminal_too_small() {
+        if key.modifiers != KeyModifiers::NONE {
             return false;
         }
         let Some(list) = self.file_list.as_mut() else {
@@ -3607,6 +3636,7 @@ impl App {
                     self.begin_workspace_replacement(&id);
                 } else {
                     self.screen = Screen::Workspace;
+                    self.workspace_return = Screen::Conversation;
                 }
             }
             KeyCode::PageUp => self.scroll_transcript_up(),
@@ -3664,11 +3694,19 @@ impl App {
     }
 
     fn handle_paste(&mut self, pasted: &str) {
+        // A notice of the native host goes through even when the terminal is
+        // too small; every other paste is a key and must not act.
+        let notice = self
+            .host_attachments
+            .is_some()
+            .then(|| host_attachments::parse_notice(pasted))
+            .flatten();
+        if self.terminal_too_small() && notice.is_none() {
+            return;
+        }
         self.command_list = None;
         self.file_list = None;
-        if self.host_attachments.is_some()
-            && let Some(notice) = host_attachments::parse_notice(pasted)
-        {
+        if let Some(notice) = notice {
             self.attach_host_image(notice);
             return;
         }
@@ -3887,27 +3925,11 @@ impl App {
     fn set_terminal_size(&mut self, columns: u16, rows: u16) {
         self.terminal_columns = columns;
         self.terminal_rows = rows;
-        // The refusal names the size that is needed at the width of the moment,
-        // so it is rewritten after a resize.
-        if self.status.starts_with(SEND_REJECTED_PREFIX) {
-            self.status = if self.terminal_too_small() {
-                self.small_terminal_rejection()
-            } else {
-                "Ready".to_string()
-            };
-        }
     }
 
     fn terminal_too_small(&self) -> bool {
         let (_, rows) = required_terminal_size(self.terminal_columns);
         self.terminal_columns < MIN_TERMINAL_COLUMNS || self.terminal_rows < rows
-    }
-
-    /// The reason a send is refused, naming the size that is needed at this
-    /// width.
-    fn small_terminal_rejection(&self) -> String {
-        let (columns, rows) = required_terminal_size(self.terminal_columns);
-        format!("{SEND_REJECTED_PREFIX} {columns}x{rows}.")
     }
 
     fn handle_external_signal(&mut self, signal: ExternalSignal) {
@@ -3943,11 +3965,6 @@ impl App {
     }
 
     fn submit(&mut self) {
-        if self.terminal_too_small() {
-            let reason = self.small_terminal_rejection();
-            self.set_blocking_status(reason);
-            return;
-        }
         // `/add-dir` is handled locally, and also while a turn runs: the
         // directory joins later turns only.
         if let Some(argument) = add_dir_argument(self.composer.text()) {
@@ -5583,6 +5600,15 @@ fn draw_workspace(frame: &mut Frame<'_>, app: &App) {
         &Line::from(sanitize::terminal_safe_text(&app.status)),
         width,
     ));
+    lines.push(Line::from(""));
+    // The keys of the screen in one line. Esc goes back only when a folder is
+    // recorded, so the way out is Ctrl-C alone then.
+    let keys = if app.workspace.is_some() {
+        "Enter select · Esc back · Ctrl-C quit"
+    } else {
+        "Enter select · Ctrl-C quit"
+    };
+    lines.extend(wrapped_line_rows(&Line::from(keys), width));
     let area = dialog_box(frame_area, area, lines.len());
     frame.render_widget(Clear, area);
     frame.render_widget(
@@ -5657,16 +5683,13 @@ fn warning_line(use_color: bool) -> Line<'static> {
 
 fn draw_small_terminal(frame: &mut Frame<'_>, app: &App) {
     let (columns, rows) = required_terminal_size(app.terminal_columns);
-    let mut lines = vec![
+    let lines = vec![
         Line::from("Terminal too small"),
         Line::from(format!(
             "Minimum supported size: {columns} columns x {rows} rows."
         )),
         Line::from("Resize to continue. Draft and active-turn state are preserved."),
     ];
-    if app.status.starts_with(SEND_REJECTED_PREFIX) {
-        lines.push(Line::from(app.status.clone()));
-    }
     frame.render_widget(
         Paragraph::new(lines)
             .block(
@@ -9695,6 +9718,14 @@ mod workspace_directory_tests {
             .join("\n")
     }
 
+    /// The text without its border and without spaces, so that a phrase the
+    /// screen wrapped in two is still one phrase.
+    fn folded(text: &str) -> String {
+        text.chars()
+            .filter(|character| !character.is_whitespace() && *character != '│')
+            .collect()
+    }
+
     #[test]
     fn empty_catalog_launch_opens_the_warning_with_a_launch_directory_draft() {
         let root = root("launch");
@@ -9721,6 +9752,132 @@ mod workspace_directory_tests {
         }
         app.handle_key(key(KeyCode::Enter));
         assert!(app.screen == Screen::Warning, "{}", app.status);
+        let sessions = app.catalog.list().expect("catalog lists");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].cwd.as_deref(), Some(other.as_path()));
+    }
+
+    #[test]
+    fn esc_leaves_the_workspace_screen_with_the_folder_it_had() {
+        let root = root("workspace-esc");
+        let launch = directory(&root, "launch dir");
+        let mut app = open_app(&root);
+        app.open_initial_screen(resolve_launch_directory(Ok(launch.join("."))));
+
+        assert!(app.screen == Screen::Warning);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Workspace);
+        // The keys of the screen are in one line.
+        let screen = folded(&rendered(&mut app, 80, 24));
+        assert!(
+            screen.contains("Enterselect·Escback·Ctrl-Cquit"),
+            "{screen}"
+        );
+
+        // A path that is typed but not chosen is given back.
+        type_text(&mut app, "/no/such/folder");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Warning);
+        assert!(app.workspace_input.is_empty());
+        assert_eq!(app.workspace.as_deref(), Some(launch.as_path()));
+        let screen = rendered(&mut app, 80, 24);
+        assert!(screen.contains("Before your first turn"), "{screen}");
+        assert!(!screen.contains("/no/such/folder"), "{screen}");
+    }
+
+    #[test]
+    fn esc_stays_on_the_workspace_screen_without_a_folder() {
+        let root = root("workspace-no-folder");
+        let mut app = open_app(&root);
+        // The start without a launch directory asks for a folder and has none.
+        app.open_initial_screen(Err("Could not resolve the launch directory".to_string()));
+
+        assert!(app.screen == Screen::Workspace);
+        assert!(app.workspace.is_none());
+        let screen = folded(&rendered(&mut app, 80, 24));
+        assert!(screen.contains("Enterselect·Ctrl-Cquit"), "{screen}");
+        assert!(!screen.contains("Escback"), "{screen}");
+
+        // Esc has nowhere to go, and the way out is named.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Workspace);
+        let screen = folded(&rendered(&mut app, 80, 24));
+        assert!(
+            screen.contains("Noworkspaceyet.PressCtrl-Ctoquit."),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn esc_leaves_the_workspace_screen_of_a_session_whose_folder_is_gone() {
+        let root = root("workspace-gone");
+        let workspace = directory(&root, "workspace");
+        let mut app = draft_app(&root, &workspace);
+        // The recorded folder is gone, so the conversation asks for another.
+        app.workspace = Some(root.0.join("gone"));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert!(app.screen == Screen::Workspace);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Conversation);
+    }
+
+    #[test]
+    fn esc_leaves_the_workspace_screen_without_changing_another_session() {
+        let root = root("workspace-other");
+        let first = directory(&root, "first");
+        let other = directory(&root, "other");
+        let mut app = draft_app(&root, &first);
+        let first_id = app
+            .current_record_id()
+            .expect("the draft has a record")
+            .to_string();
+
+        // A replacement that is left behind must not act on a later choice.
+        app.begin_workspace_replacement(&first_id);
+        assert!(app.screen == Screen::Workspace);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Conversation);
+
+        // The next choice of folder makes a session of its own, and the
+        // folder of the first one stays as it was.
+        app.screen = Screen::Warning;
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Workspace);
+        for character in other.display().to_string().chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        let sessions = app.catalog.list().expect("catalog lists");
+        assert_eq!(sessions.len(), 2);
+        let first_session = sessions
+            .iter()
+            .find(|session| session.id == first_id)
+            .expect("the first session is there");
+        assert_eq!(first_session.cwd.as_deref(), Some(first.as_path()));
+    }
+
+    #[test]
+    fn esc_from_the_workspace_screen_keeps_the_first_draft() {
+        let root = root("workspace-draft");
+        let launch = directory(&root, "launch dir");
+        let other = directory(&root, "other");
+        let mut app = open_app(&root);
+        app.open_initial_screen(resolve_launch_directory(Ok(launch.join("."))));
+        assert!(app.screen == Screen::Warning);
+
+        // The warning goes to the workspace screen and back, and the draft of
+        // the first start is the one that is re-targeted.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Workspace);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Warning);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Workspace);
+        for character in other.display().to_string().chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        app.handle_key(key(KeyCode::Enter));
         let sessions = app.catalog.list().expect("catalog lists");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].cwd.as_deref(), Some(other.as_path()));
@@ -10968,16 +11125,18 @@ mod narrow_layout_tests {
     }
 
     #[test]
-    fn a_refusal_at_eighty_by_twenty_one_is_ready_after_a_resize() {
+    fn a_key_below_the_minimum_is_ignored_and_the_draft_survives_a_resize() {
         let mut fixture = fixture("wide-resize");
         let app = &mut fixture.app;
         type_text(app, "draft");
         rows(app, 80, 21);
         app.handle_key(key(KeyCode::Enter));
-        assert!(app.status.starts_with("Send rejected"), "{}", app.status);
+        assert_eq!(app.status, "Ready");
         // A width that needs the taller screen, and a height that is enough.
         rows(app, 79, 24);
         assert_eq!(app.status, "Ready");
+        assert_eq!(app.composer.text(), "draft");
+        assert_shows(&flat(app), &["Composer", "draft"]);
     }
 
     #[test]
@@ -11142,7 +11301,7 @@ mod narrow_layout_tests {
     }
 
     #[test]
-    fn sends_are_rejected_only_below_the_minimum() {
+    fn no_key_acts_below_the_minimum_size() {
         let mut fixture = fixture("narrow-minimum");
         let app = &mut fixture.app;
         type_text(app, "draft");
@@ -11157,23 +11316,18 @@ mod narrow_layout_tests {
                     "Minimum supported size: 48 columns x 24 rows.",
                 ],
             );
-            assert_eq!(
-                app.status,
-                "Send rejected: terminal must be at least 48x24."
-            );
-            assert!(screen.contains("Send rejected"), "{screen}");
+            // The key is ignored, so nothing is sent and nothing is refused.
+            assert_eq!(app.status, "Ready");
             assert_eq!(app.composer.text(), "draft");
             assert!(app.transcript.is_empty());
             assert_shows(&flat(app), &["Composer", "draft", "Enter send"]);
-            assert_eq!(app.status, "Ready");
         }
 
         // From 80 columns the height may be 22 rows.
         rows(app, 80, 22);
         let screen = rows(app, 80, 22).join("\n");
         assert!(!screen.contains("Terminal too small"), "{screen}");
-        app.handle_key(key(KeyCode::Enter));
-        assert!(!app.status.starts_with("Send rejected"), "{}", app.status);
+        assert_shows(&flat(app), &["Composer", "draft", "Enter send"]);
     }
 
     #[test]
@@ -11184,14 +11338,12 @@ mod narrow_layout_tests {
 
         // At 80 columns the height of 22 rows is enough.
         rows(app, 80, 21);
-        app.handle_key(key(KeyCode::Enter));
         let screen = rows(app, 80, 21).join("\n");
         assert_shows(
             &screen,
             &[
                 "Terminal too small",
                 "Minimum supported size: 80 columns x 22 rows.",
-                "Send rejected: terminal must be at least 80x22.",
             ],
         );
 
@@ -11203,7 +11355,6 @@ mod narrow_layout_tests {
             &[
                 "Terminal too small",
                 "Minimum supported size: 48 columns x 24 rows.",
-                "Send rejected: terminal must be at least 48x24.",
             ],
         );
     }
@@ -12226,6 +12377,47 @@ mod provider_settings_tests {
         second.screen = Screen::Conversation;
         second.begin_provider_setup();
         assert!(second.screen == Screen::Conversation);
+    }
+
+    #[test]
+    fn a_too_small_terminal_leaves_the_provider_form_alone() {
+        let root = root("too-small");
+        let mut app = open_app(&root);
+        app.screen = Screen::Conversation;
+        app.begin_provider_setup();
+        assert!(app.screen == Screen::ProviderSettings);
+        focus_key(&mut app);
+        type_text(&mut app, "sk-written");
+        let provider = app.provider_draft.provider.id();
+        let field = app.provider_field;
+
+        // The window is too small, so the screen under the notice must not
+        // act on the form.
+        app.set_terminal_size(47, 24);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Enter));
+
+        // The window grows again, and the form is as it was.
+        app.set_terminal_size(80, 24);
+        assert!(app.screen == Screen::ProviderSettings);
+        assert_eq!(app.provider_draft.provider.id(), provider);
+        assert_eq!(app.provider_field, field);
+        assert_eq!(app.provider_draft.api_key, "sk-written");
+        let path = app
+            .provider_state
+            .path
+            .clone()
+            .expect("the file has a path");
+        assert!(
+            !path.exists(),
+            "the key was written while the screen was too small"
+        );
+
+        // Ctrl-C still acts as before.
+        app.set_terminal_size(47, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit);
     }
 
     #[test]
