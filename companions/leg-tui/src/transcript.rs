@@ -537,6 +537,30 @@ impl TranscriptTurn {
         blocks
     }
 
+    /// The answer of this turn: the final reply, or else the text of the last
+    /// round that has some.
+    pub fn answer_text(&self) -> Option<String> {
+        if let Some((_, reply)) = &self.authoritative_final
+            && !reply.trim().is_empty()
+        {
+            return Some(terminal_safe_text(reply));
+        }
+        self.rounds
+            .values()
+            .rev()
+            .map(|round| {
+                round
+                    .text_blocks
+                    .values()
+                    .map(TextBlock::text)
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .find(|text| !text.is_empty())
+            .map(|text| terminal_safe_text(&text))
+    }
+
     pub fn detail_fields(&self) -> Vec<(String, String)> {
         let mut fields = vec![("Prompt".to_string(), terminal_safe_text(&self.prompt))];
         if let Some(timestamp) = self.timestamp_ms {

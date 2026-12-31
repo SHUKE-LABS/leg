@@ -1,4 +1,5 @@
 mod attachments;
+mod commands;
 mod editor;
 mod host_attachments;
 mod provider_settings;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use attachments::{ClipboardImageSource, NativeClipboard, is_image_marker};
+use commands::{CommandAction, ParsedCommand};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -80,6 +82,8 @@ const ADD_DIR_COMMAND: &str = "/add-dir";
 const ADD_DIR_USAGE: &str =
     "Usage: /add-dir <path> (relative paths start at the primary workspace)";
 const MAX_STARTUP_ERROR_CHARS: usize = 240;
+/// Leaves room for the rest of the message in an 80-column footer.
+const MAX_UNKNOWN_COMMAND_WIDTH: usize = 14;
 static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -153,7 +157,8 @@ fn print_help() {
          --version prints the package version and exits.\n\n\
          New sessions use the directory leg-tui was launched from as their workspace.\n\
          Review the first-run warning, then compose a prompt. `/add-dir <path>` adds a\n\
-         directory to the session's workspace context for later turns.\n\
+         directory to the session's workspace context for later turns; `/` lists every\n\
+         command.\n\
          Enter sends. Alt-Enter/Ctrl-J insert a newline. Ctrl-C stops an active turn or exits when idle.\n\
          Leg can run shell commands and modify files as your OS user. The workspace is its working directory, not a sandbox."
     );
@@ -504,7 +509,11 @@ struct App {
     rail_requested_visible: bool,
     use_color: bool,
     show_help: bool,
+    show_status: bool,
     palette: Option<PaletteState>,
+    /// The selected row of the command list, while it is open. The composer
+    /// text is its filter.
+    command_list: Option<usize>,
     stop_chooser_open: bool,
     stop_targets: Vec<StopTarget>,
     stop_picker_index: usize,
@@ -1014,7 +1023,9 @@ impl App {
             rail_requested_visible: true,
             use_color: terminal_color_enabled(),
             show_help: false,
+            show_status: false,
             palette: None,
+            command_list: None,
             stop_chooser_open: false,
             stop_targets: Vec::new(),
             stop_picker_index: 0,
@@ -1964,6 +1975,14 @@ impl App {
         self.action_disabled_reason_with_inputs(action, &inputs)
     }
 
+    /// The reason at this moment: a bounded batch of turn messages and the
+    /// ownership are read first, so a stale state decides nothing.
+    fn current_disabled_reason(&mut self, action: PaletteAction) -> Option<String> {
+        self.receive_turn_messages(MAX_TURN_MESSAGES_PER_CYCLE);
+        self.refresh_sessions();
+        self.action_disabled_reason(action)
+    }
+
     fn action_disabled_reason_with_inputs(
         &self,
         action: PaletteAction,
@@ -2311,6 +2330,9 @@ impl App {
         if self.stop_chooser_open {
             return "↑/↓ choose background session · Enter stop selected · Esc cancel".to_string();
         }
+        if self.command_list.is_some() {
+            return "↑/↓ move · Tab complete · Enter run · Esc close".to_string();
+        }
         let detail = self
             .terminal_detail
             .as_deref()
@@ -2380,10 +2402,7 @@ impl App {
                     return;
                 };
 
-                // Process a bounded batch before refreshing ownership and dispatching.
-                self.receive_turn_messages(MAX_TURN_MESSAGES_PER_CYCLE);
-                self.refresh_sessions();
-                if let Some(reason) = self.action_disabled_reason(action) {
+                if let Some(reason) = self.current_disabled_reason(action) {
                     self.set_blocking_status(reason.clone());
                     if let Some(palette) = self.palette.as_mut() {
                         palette.notice = Some(reason);
@@ -2501,9 +2520,13 @@ impl App {
             self.status = "Open the inspector and select a transcript field first".to_string();
             return;
         };
+        self.copy_to_clipboard(&label, text);
+    }
+
+    fn copy_to_clipboard(&mut self, label: &str, text: String) {
         self.copy_text = Some(text.clone());
         if text.len() > 100_000 || std::env::var("TERM").as_deref() == Ok("dumb") {
-            self.begin_copy_fallback(&label);
+            self.begin_copy_fallback(label);
             return;
         }
         let sequence = osc52_sequence(&text);
@@ -2519,7 +2542,7 @@ impl App {
             Err(error) => {
                 self.status =
                     format!("Clipboard failed: {error}; press F7 to save the selected text");
-                self.begin_copy_fallback(&label);
+                self.begin_copy_fallback(label);
             }
         }
     }
@@ -2817,7 +2840,9 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.show_help = false;
+            self.show_status = false;
             self.palette = None;
+            self.command_list = None;
             self.attachment_chooser = None;
             self.handle_ctrl_c();
             return;
@@ -2982,10 +3007,139 @@ impl App {
             }
             return;
         }
+        if self.show_status {
+            if key.code == KeyCode::Esc {
+                self.show_status = false;
+                self.status = "Composer focused".to_string();
+            }
+            return;
+        }
         if self.palette.is_some() {
             self.handle_palette_key(key);
             return;
         }
+        if self.command_list.is_some() && self.handle_command_list_key(key) {
+            return;
+        }
+        let opens_list = self.composer.text().is_empty() && key.code == KeyCode::Char('/');
+        let filter = self.composer.text().to_string();
+        self.handle_composer_key(key);
+        if opens_list && self.composer.text() == "/" {
+            self.command_list = Some(0);
+        } else if self.command_list.is_some() {
+            let stays = self.screen == Screen::Conversation
+                && !self.show_help
+                && self.palette.is_none()
+                && commands::is_partial_name(self.composer.text());
+            if !stays {
+                self.command_list = None;
+            } else if self.composer.text() != filter {
+                self.command_list = Some(0);
+            }
+        }
+    }
+
+    /// Handles the keys of the open command list. The other keys edit the
+    /// draft, which filters it.
+    fn handle_command_list_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers != KeyModifiers::NONE || self.terminal_too_small() {
+            return false;
+        }
+        let commands = commands::matching(self.composer.text());
+        let selected = self.command_list.unwrap_or(0);
+        let command = commands.get(selected).copied();
+        match key.code {
+            KeyCode::Esc => {
+                self.command_list = None;
+                self.status = "Composer focused".to_string();
+            }
+            KeyCode::Up => self.command_list = Some(selected.saturating_sub(1)),
+            KeyCode::Down => {
+                self.command_list = Some((selected + 1).min(commands.len().saturating_sub(1)));
+            }
+            KeyCode::Tab => {
+                if let Some(command) = command {
+                    self.complete_command(command);
+                }
+            }
+            KeyCode::Enter => {
+                self.command_list = None;
+                match command {
+                    Some(command) if command.argument.is_empty() => self.run_command(command),
+                    Some(command) => self.complete_command(command),
+                    None => self.submit(),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Writes the name in the composer. A command with an argument waits for
+    /// it there.
+    fn complete_command(&mut self, command: &commands::Command) {
+        if command.argument.is_empty() {
+            self.composer.set_text(command.name.to_string());
+            self.command_list = Some(0);
+        } else {
+            self.composer.set_text(format!("{} ", command.name));
+            self.command_list = None;
+            self.report_command(ADD_DIR_USAGE);
+        }
+    }
+
+    /// Runs a command that takes no argument. When it cannot run, the draft
+    /// stays and the footer says why.
+    fn run_command(&mut self, command: &commands::Command) {
+        match command.action {
+            CommandAction::Palette(action) => {
+                if let Some(reason) = self.current_disabled_reason(action) {
+                    self.report_command(reason);
+                    return;
+                }
+                self.clear_command();
+                self.invoke_palette_action(action);
+            }
+            CommandAction::Status => {
+                self.clear_command();
+                self.provider_state.refresh();
+                self.show_status = true;
+            }
+            CommandAction::CopyAnswer => {
+                // The answer of the running turn is not complete yet.
+                let finished = self
+                    .transcript
+                    .len()
+                    .saturating_sub(usize::from(self.turn_status.is_active()));
+                let answer = self.transcript[..finished]
+                    .iter()
+                    .rev()
+                    .find_map(TranscriptTurn::answer_text);
+                let Some(answer) = answer else {
+                    self.report_command("No answer to copy yet.");
+                    return;
+                };
+                self.clear_command();
+                self.copy_to_clipboard("the last answer", answer);
+            }
+            CommandAction::AddDirectory => self.report_command(ADD_DIR_USAGE),
+        }
+    }
+
+    fn clear_command(&mut self) {
+        self.composer.clear();
+        self.mark_active_draft_edited(true);
+        self.terminal_detail = None;
+    }
+
+    /// Shows why a command did not run. The footer prefers the detail of the
+    /// last turn, which the conversation shows too, so that one goes.
+    fn report_command(&mut self, message: impl Into<String>) {
+        self.terminal_detail = None;
+        self.set_blocking_status(message);
+    }
+
+    fn handle_composer_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
             self.begin_search();
             return;
@@ -3081,7 +3235,7 @@ impl App {
             {
                 self.retry_selected_turn();
             }
-            KeyCode::Char('w' | 'W') if !self.has_workspace() => {
+            KeyCode::Char('w' | 'W') if !self.has_workspace() && self.command_list.is_none() => {
                 let id = self.session_id.clone().or_else(|| self.draft_id.clone());
                 if let Some(id) = id {
                     self.begin_workspace_replacement(&id);
@@ -3131,6 +3285,7 @@ impl App {
     }
 
     fn handle_paste(&mut self, pasted: &str) {
+        self.command_list = None;
         if self.host_attachments.is_some()
             && let Some(notice) = host_attachments::parse_notice(pasted)
         {
@@ -3172,6 +3327,7 @@ impl App {
         }
         if self.screen != Screen::Conversation
             || self.show_help
+            || self.show_status
             || self.retry_confirmation.is_some()
             || self.attachment_chooser.is_some()
         {
@@ -3394,9 +3550,31 @@ impl App {
                     let path = PathBuf::from(path);
                     self.add_directory(&path);
                 }
-                Err(message) => self.set_blocking_status(message),
+                Err(message) => self.report_command(message),
             }
             return;
+        }
+        // The other commands are local too, and an unknown one is not sent.
+        match commands::parse(self.composer.text()) {
+            Some(ParsedCommand::Known { command, argument }) => {
+                if argument.is_empty() {
+                    self.run_command(command);
+                } else {
+                    self.report_command(format!(
+                        "{} takes no other text: not sent. Remove the text to run it.",
+                        command.name
+                    ));
+                }
+                return;
+            }
+            Some(ParsedCommand::Unknown(name)) => {
+                let name = truncate_to_width(name, MAX_UNKNOWN_COMMAND_WIDTH);
+                self.report_command(format!(
+                    "Unknown command {name}: not sent. / on an empty line lists the commands."
+                ));
+                return;
+            }
+            None => {}
         }
         if self.turn_status.is_active() {
             self.set_blocking_status("Busy: wait for the active turn");
@@ -3444,6 +3622,7 @@ impl App {
     }
 
     fn add_directory(&mut self, input: &Path) {
+        self.terminal_detail = None;
         let Some(record_id) = self.current_record_id().map(str::to_owned) else {
             self.set_blocking_status("Choose a workspace before adding directories");
             return;
@@ -5553,8 +5732,9 @@ fn provider_notices(app: &App) -> Vec<String> {
 
 /// The keyboard guide for narrow frames: each line fits 46 columns, and the
 /// whole list fits the 22 rows a 24-row frame leaves inside its border.
-const NARROW_HELP: [&str; 21] = [
+const NARROW_HELP: [&str; 22] = [
     "Enter send · Alt-Enter/Ctrl-J newline",
+    "/ on an empty line lists the commands",
     "Ctrl-Z undo · Ctrl-Y redo",
     "Ctrl-C stop a turn, or exit when idle",
     "PageUp/PageDown scroll · Ctrl-End newest",
@@ -6001,7 +6181,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
             vec![
                 Line::from("Keyboard help"),
                 Line::from(
-                    "Enter sends · Alt-Enter/Ctrl-J insert newline · Ctrl-C stop/exit · Ctrl-Z/Y undo/redo.",
+                    "Enter sends · Alt-Enter/Ctrl-J insert newline · Ctrl-C stop/exit · Ctrl-Z/Y undo/redo · / commands.",
                 ),
                 Line::from(
                     "Left/Right move · Home/End line · Backspace/Delete remove · paste keeps Unicode/newlines.",
@@ -6054,9 +6234,14 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
                 .wrap(Wrap { trim: false }),
             area,
         );
+    } else if app.show_status {
+        draw_status(frame, app);
     } else if app.palette.is_some() {
         draw_command_palette(frame, app);
     } else {
+        if let Some(selected) = app.command_list {
+            draw_command_list(frame, app, selected, chunks[2]);
+        }
         let visible_row = cursor_row.saturating_sub(composer_scroll);
         let x = chunks[2]
             .x
@@ -6151,6 +6336,106 @@ fn chooser_window(
         .saturating_sub(rows - 1)
         .min(len.saturating_sub(rows));
     start..(start + rows).min(len)
+}
+
+/// The command list, on top of the conversation and against the composer.
+fn draw_command_list(frame: &mut Frame<'_>, app: &App, selected: usize, composer: Rect) {
+    let mut lines = commands::matching(app.composer.text())
+        .into_iter()
+        .enumerate()
+        .map(|(index, command)| {
+            let marker = if index == selected { ">" } else { " " };
+            let name = format!("{} {}", command.name, command.argument);
+            let line = Line::from(format!("{marker} {name:<16} {}", command.summary));
+            if index == selected && app.use_color {
+                line.style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        lines.push(Line::from("No command matches."));
+    }
+    let height = (lines.len() as u16 + 2).min(composer.y);
+    let area = Rect {
+        x: composer.x,
+        y: composer.y - height,
+        width: composer.width.min(MIN_TERMINAL_COLUMNS),
+        height,
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(titled_block(frame.area(), area, "Commands")),
+        area,
+    );
+}
+
+/// The provider and the model of the latest turn. Before the first one, those
+/// the settings name.
+fn status_provider_and_model(app: &App) -> (String, String) {
+    if !app.provider.is_empty() {
+        return (app.provider.clone(), app.model.clone());
+    }
+    let set = |name| env::var(name).ok().filter(|value| !value.trim().is_empty());
+    let saved = app
+        .provider_state
+        .saved_settings()
+        .filter(|_| !app.provider_state.environment_decides);
+    let provider = saved
+        .map(|settings| settings.provider.clone())
+        .or_else(|| set("LEG_PROVIDER"))
+        .unwrap_or_else(|| "known after the first turn".to_string());
+    let model = saved
+        .filter(|_| set("LEG_MODEL").is_none())
+        .and_then(|settings| settings.model.clone())
+        .unwrap_or_else(|| app.model.clone());
+    (provider, model)
+}
+
+fn draw_status(frame: &mut Frame<'_>, app: &App) {
+    let area = dialog_rect(80, 70, frame.area());
+    let width = area.width.saturating_sub(2) as usize;
+    let (provider, model) = status_provider_and_model(app);
+    let folder = app
+        .workspace
+        .as_deref()
+        .map_or_else(|| "not set".to_string(), |path| path.display().to_string());
+    let mut values = vec![
+        format!("Provider: {provider}"),
+        format!("Model: {model}"),
+        format!("Session: {}", app.current_record_id().unwrap_or("not set")),
+        format!("Folder: {folder}"),
+    ];
+    match app.additional_directories.len() {
+        0 => values.push("Added folders: none".to_string()),
+        count => values.push(format!("Added folders: {count}")),
+    }
+    values.extend(
+        app.additional_directories
+            .iter()
+            .map(|path| format!("  {}", path.display())),
+    );
+    let rows = values
+        .iter()
+        .flat_map(|value| wrap_phrases(&sanitize::terminal_safe_text(value), width))
+        .collect();
+    // Two borders, a blank row and the hint.
+    let mut rows = elide_rows(rows, area.height.saturating_sub(4) as usize, width);
+    rows.extend([String::new(), "Esc close".to_string()]);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>()).block(titled_block(
+            frame.area(),
+            area,
+            "Status",
+        )),
+        area,
+    );
 }
 
 fn draw_command_palette(frame: &mut Frame<'_>, app: &App) {
@@ -9801,6 +10086,448 @@ mod narrow_layout_tests {
         let rows = vec!["12345".to_string(), "12345".to_string()];
         assert_eq!(elide_rows(rows.clone(), 1, 5), ["1234…"]);
         assert_eq!(elide_rows(rows.clone(), 2, 5), rows);
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use leg_ui_client::{SessionInterface, StreamEvent, TurnOutcome};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::commands::COMMANDS;
+    use super::image_draft_tests::{Fixture, fixture, key};
+    use super::{
+        ADD_DIR_USAGE, App, PaletteAction, ProviderState, Screen, TranscriptTurn, TurnStatus,
+        draw_terminal,
+    };
+
+    fn screen(app: &mut App, columns: u16) -> String {
+        app.set_terminal_size(columns, 24);
+        let mut terminal =
+            Terminal::new(TestBackend::new(columns, 24)).expect("test terminal opens");
+        draw_terminal(&mut terminal, app).expect("headless draw succeeds");
+        let buffer = terminal.backend().buffer();
+        (0..24)
+            .map(|row| {
+                (0..columns)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The screen with its wrapped rows joined.
+    fn flat(app: &mut App, columns: u16) -> String {
+        screen(app, columns)
+            .replace(['│', '─', '┌', '┐', '└', '┘'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+    }
+
+    fn enter(app: &mut App, text: &str) {
+        type_text(app, text);
+        app.handle_key(key(KeyCode::Enter));
+    }
+
+    fn turn(answer: &str) -> TranscriptTurn {
+        let mut turn = TranscriptTurn::new("question");
+        turn.observe(&StreamEvent::TextDelta {
+            seq: 0,
+            round_index: 0,
+            block_index: 0,
+            text: answer.to_string(),
+        });
+        turn
+    }
+
+    /// An app whose sends reach the catalog and then fail, so that a send is
+    /// seen as `start_error` and no `leg` runs.
+    fn unstartable(name: &str) -> Fixture {
+        let mut fixture = fixture(name);
+        let missing = fixture.workspace.join("no-such-leg");
+        fixture.app.catalog = super::SessionCatalog::open(super::SessionCatalogConfig {
+            leg_bin: Some(missing.clone()),
+            supervisor_bin: Some(missing),
+            state_dir: Some(fixture.app.catalog.state_dir().to_path_buf()),
+        })
+        .expect("the catalog opens again");
+        fixture
+    }
+
+    fn assert_not_sent(app: &App) {
+        assert!(app.transcript.is_empty() && app.start_error.is_none());
+        assert!(!app.turn_status.is_active());
+    }
+
+    #[test]
+    fn a_slash_in_an_empty_composer_lists_every_command() {
+        let mut fixture = fixture("command-list");
+        let app = &mut fixture.app;
+        type_text(app, "/");
+        for columns in [80, 48] {
+            let shown = screen(app, columns);
+            for command in &COMMANDS {
+                let name = format!("{} {}", command.name, command.argument);
+                let row = format!("{name:<16} {}", command.summary);
+                assert!(shown.contains(&row), "{row:?} is not in\n{shown}");
+            }
+            for text in [
+                "> /new",
+                "Composer (Enter send)",
+                "↑/↓ move · Tab complete · Enter run · Esc close",
+            ] {
+                assert!(shown.contains(text), "{text:?} is not in\n{shown}");
+            }
+            for alias in ["/clear", "/exit"] {
+                assert!(!shown.contains(alias), "{alias} in\n{shown}");
+            }
+        }
+
+        // A slash that is not the first character is text.
+        app.handle_key(key(KeyCode::Esc));
+        app.composer.set_text("a".to_string());
+        type_text(app, "/");
+        assert_eq!(app.command_list, None);
+    }
+
+    #[test]
+    fn letters_filter_the_list_and_the_keys_choose() {
+        let mut fixture = fixture("command-keys");
+        let app = &mut fixture.app;
+        type_text(app, "/re");
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.command_list, Some(0));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        let shown = screen(app, 48);
+        assert!(shown.contains("> /rename"), "{shown}");
+        assert!(!shown.contains("/status"), "{shown}");
+
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.composer.text(), "/rename");
+        assert_eq!(app.command_list, Some(0));
+
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.composer.text(), "/renam");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.command_list, None);
+        assert_eq!(app.composer.text(), "/renam");
+        type_text(app, "e");
+        assert_eq!(app.command_list, None, "Esc closes it for this text");
+
+        app.composer.clear();
+        type_text(app, "/tmp");
+        assert!(screen(app, 48).contains("No command matches."));
+        type_text(app, "/x");
+        assert_eq!(app.command_list, None, "a path is not a command");
+
+        // Without a workspace a bare W opens the workspace form, not here.
+        app.composer.clear();
+        app.workspace = None;
+        type_text(app, "/new");
+        assert!(app.screen == Screen::Conversation);
+        assert_eq!(app.composer.text(), "/new");
+    }
+
+    #[test]
+    fn every_command_runs_from_the_list() {
+        for (row, command) in COMMANDS.iter().enumerate() {
+            let mut fixture = fixture(&format!("command-run-{row}"));
+            let app = &mut fixture.app;
+            app.transcript.push(turn("the answer"));
+            let session = app.state_key.clone();
+            type_text(app, "/");
+            for _ in 0..row {
+                app.handle_key(key(KeyCode::Down));
+            }
+            app.handle_key(key(KeyCode::Enter));
+            let ran = match command.name {
+                "/new" => app.state_key != session && app.screen == Screen::Conversation,
+                "/resume" => app.screen == Screen::SessionPicker,
+                "/rename" => app.screen == Screen::Rename,
+                "/status" => app.show_status,
+                "/copy" => app.copy_text.as_deref() == Some("the answer"),
+                "/export" => app.screen == Screen::Export,
+                "/settings" => app.screen == Screen::ProviderSettings,
+                "/add-dir" => app.status == ADD_DIR_USAGE,
+                "/help" => app.show_help,
+                "/quit" => app.quit,
+                other => panic!("{other} has no check"),
+            };
+            assert!(ran, "{} did not run: {}", command.name, app.status);
+            let left = if command.name == "/add-dir" {
+                "/add-dir "
+            } else {
+                ""
+            };
+            assert_eq!(app.composer.text(), left, "{}", command.name);
+            assert_eq!(app.command_list, None);
+        }
+    }
+
+    #[test]
+    fn a_path_after_add_dir_from_the_list_adds_the_folder() {
+        let mut fixture = fixture("command-add-dir");
+        std::fs::create_dir(fixture.workspace.join("extra")).unwrap();
+        let app = &mut fixture.app;
+        enter(app, "/add");
+        enter(app, "extra");
+        assert!(app.status.starts_with("Added directory"), "{}", app.status);
+        assert_eq!(app.additional_directories.len(), 1);
+    }
+
+    #[test]
+    fn the_other_names_work_and_the_left_draft_is_empty() {
+        let mut fixture = fixture("command-aliases");
+        let app = &mut fixture.app;
+        let first = app.state_key.clone();
+        enter(app, "/clear");
+        assert_ne!(app.state_key, first);
+        assert_eq!(app.views[&first].composer.text(), "");
+        let saved = app.catalog.get(&first).expect("the first session loads");
+        assert_eq!(
+            saved
+                .drafts
+                .get(&SessionInterface::Tui)
+                .map_or("", |text| text),
+            ""
+        );
+        enter(app, "/exit");
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn an_unknown_command_is_named_and_not_sent() {
+        let mut fixture = unstartable("command-unknown");
+        let app = &mut fixture.app;
+        // The detail of a failed turn does not hide the message.
+        app.terminal_detail = Some("an earlier failure".to_string());
+        for columns in [80, 48] {
+            for paste in [false, true] {
+                app.composer.clear();
+                if paste {
+                    app.handle_paste("/hepl");
+                    app.handle_key(key(KeyCode::Enter));
+                } else {
+                    enter(app, "/hepl");
+                }
+                let shown = flat(app, columns);
+                assert!(
+                    shown.contains(
+                        "Unknown command /hepl: not sent. / on an empty line lists the commands."
+                    ),
+                    "{shown}"
+                );
+                assert_eq!(app.composer.text(), "/hepl");
+                assert_not_sent(app);
+            }
+        }
+        app.composer.clear();
+        enter(app, "/a-very-long-command-name with text");
+        assert!(
+            screen(app, 80)
+                .contains("/a-very-long-…: not sent. / on an empty line lists the commands."),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn a_command_with_other_text_says_why_it_did_not_run() {
+        let mut fixture = unstartable("command-argument");
+        let app = &mut fixture.app;
+        enter(app, "/help me");
+        assert!(flat(app, 48).contains("/help takes no other text: not sent."));
+        assert_eq!(app.composer.text(), "/help me");
+        assert!(!app.show_help);
+        assert_not_sent(app);
+    }
+
+    #[test]
+    fn prompts_that_start_with_a_slash_are_sent_unchanged() {
+        for (index, prompt) in ["/tmp/x.md", "/home/a do this", "/help\nme", "/hepl\n"]
+            .into_iter()
+            .enumerate()
+        {
+            for paste in [false, true] {
+                let mut fixture = unstartable(&format!("command-prompt-{index}-{paste}"));
+                let app = &mut fixture.app;
+                if paste {
+                    app.handle_paste(prompt);
+                    assert_eq!(app.command_list, None);
+                } else {
+                    for (line, text) in prompt.split('\n').enumerate() {
+                        if line > 0 {
+                            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+                        }
+                        type_text(app, text);
+                    }
+                }
+                app.handle_key(key(KeyCode::Enter));
+                assert!(app.start_error.is_some(), "{prompt:?} was not sent");
+                let id = app.current_record_id().unwrap().to_string();
+                let sent = app.catalog.get(&id).expect("the session loads").drafts;
+                assert_eq!(sent.get(&SessionInterface::Tui).unwrap(), prompt);
+            }
+        }
+    }
+
+    #[test]
+    fn a_paste_never_opens_the_list_and_closes_an_open_one() {
+        let mut fixture = fixture("command-paste");
+        let app = &mut fixture.app;
+        for pasted in ["/", "/help"] {
+            app.composer.clear();
+            app.handle_paste(pasted);
+            assert_eq!(app.command_list, None);
+        }
+        app.composer.clear();
+        type_text(app, "/");
+        assert_eq!(app.command_list, Some(0));
+        app.handle_paste("help");
+        assert_eq!(app.command_list, None);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.show_help, "a pasted command still runs");
+    }
+
+    #[test]
+    fn commands_during_a_turn_do_what_the_palette_does() {
+        let mut fixture = fixture("command-busy");
+        std::fs::create_dir(fixture.workspace.join("extra")).unwrap();
+        let app = &mut fixture.app;
+        app.transcript.push(turn("finished answer"));
+        app.transcript.push(turn("half of an ans"));
+        app.turn_status = TurnStatus::Running;
+
+        enter(app, "/status");
+        assert!(app.show_status);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.show_status);
+        enter(app, "/help");
+        assert!(app.show_help);
+        app.handle_key(key(KeyCode::Esc));
+        enter(app, "/copy");
+        assert_eq!(app.copy_text.as_deref(), Some("finished answer"));
+        app.screen = Screen::Conversation;
+        enter(app, "/add-dir extra");
+        assert_eq!(app.additional_directories.len(), 1);
+
+        for (command, action) in [
+            ("/rename", PaletteAction::Rename),
+            ("/quit", PaletteAction::Exit),
+        ] {
+            enter(app, command);
+            assert_eq!(app.status, app.action_disabled_reason(action).unwrap());
+            assert_eq!(app.composer.text(), command);
+            assert!(screen(app, 80).contains(&app.status.clone()));
+            assert!(app.screen == Screen::Conversation && !app.quit);
+            app.composer.clear();
+        }
+        for (command, opened) in [
+            ("/export", Screen::Export),
+            ("/resume", Screen::SessionPicker),
+            ("/settings", Screen::ProviderSettings),
+        ] {
+            enter(app, command);
+            assert!(app.screen == opened, "{command}: {}", app.status);
+            app.screen = Screen::Conversation;
+        }
+        let running = app.state_key.clone();
+        enter(app, "/new");
+        assert_ne!(app.state_key, running);
+        assert!(app.views[&running].turn_status.is_active());
+    }
+
+    #[test]
+    fn copy_without_a_finished_answer_says_so() {
+        let mut fixture = fixture("command-copy-none");
+        let app = &mut fixture.app;
+        enter(app, "/copy");
+        assert_eq!(app.status, "No answer to copy yet.");
+        assert_eq!(app.composer.text(), "/copy");
+        assert_eq!(app.copy_text, None);
+    }
+
+    #[test]
+    fn status_shows_the_settings_and_the_whole_folders() {
+        let mut fixture = fixture("command-status");
+        let app = &mut fixture.app;
+        let folder = "/work/".to_string() + &"deep/".repeat(12) + "the-end";
+        app.workspace = Some(folder.clone().into());
+        app.additional_directories = vec!["/work/first".into(), "/work/second".into()];
+        app.provider_state = ProviderState::with(|_| None);
+        app.provider_state.environment_decides = true;
+        app.provider = "openai-responses".to_string();
+        app.model = "openai-responses/gpt-6.2-sol".to_string();
+        let id = app.current_record_id().unwrap().to_string();
+        enter(app, "/status");
+        for columns in [80, 48] {
+            let shown = flat(app, columns);
+            for text in [
+                "Provider: openai-responses",
+                "Model: openai-responses/gpt-6.2-sol",
+                "Added folders: 2 /work/first /work/second Esc close",
+            ] {
+                assert!(shown.contains(text), "{text:?} is not in {shown}");
+            }
+            let joined = shown.replace(' ', "");
+            assert!(joined.contains(&format!("Session:{id}")), "{shown}");
+            assert!(joined.contains(&format!("Folder:{folder}")), "{shown}");
+        }
+
+        // Folders that do not fit leave the hint on the screen.
+        app.additional_directories = vec!["/work/folder".into(); 40];
+        let shown = flat(app, 48);
+        assert!(shown.contains("… Esc close"), "{shown}");
+        assert!(shown.contains("Added folders: 40"), "{shown}");
+
+        // The text pasted under the overlay does not reach the draft.
+        app.handle_paste("lost");
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn status_before_the_first_turn_shows_the_saved_settings() {
+        let mut fixture = fixture("command-status-first");
+        let app = &mut fixture.app;
+        let config = fixture.workspace.join("config");
+        app.provider_state = ProviderState::with(|name| {
+            (name == "XDG_CONFIG_HOME" || name == "APPDATA").then(|| config.display().to_string())
+        });
+        let path = app.provider_state.path.clone().expect("a folder resolves");
+        let mut draft = super::ProviderDraft::default();
+        draft.next_provider();
+        for character in "not-a-real-key".chars() {
+            draft.push(super::ProviderField::ApiKey, character);
+        }
+        super::provider_settings::save(&draft, None, Some(&path)).expect("the settings are saved");
+        enter(app, "/status");
+        let shown = flat(app, 80);
+        assert!(shown.contains("Provider: openai-responses"), "{shown}");
+        assert!(!shown.contains("not-a-real-key"), "{shown}");
+    }
+
+    #[test]
+    fn a_failed_turn_with_text_still_has_an_answer() {
+        let mut fixture = fixture("command-copy-failed");
+        let app = &mut fixture.app;
+        app.transcript.push(turn("as far as it got"));
+        app.finish_turn(Ok(TurnOutcome::Failed {
+            response: None,
+            message: "broken".to_string(),
+        }));
+        enter(app, "/copy");
+        assert_eq!(app.copy_text.as_deref(), Some("as far as it got"));
     }
 }
 
