@@ -969,6 +969,9 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a tests <<<"${TESTS}"
+          if [[ "${{ matrix.shard }}" == ui-chat-actions ]]; then
+            export CHAT_ACTION_RESULTS="$PWD/build/chat-actions"
+          fi
           ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" \
             --class "LegHostUITests/${TEST_CLASS}" "${tests[@]}"
 
@@ -978,6 +981,7 @@ jobs:
         with:
           name: ios-bridge-lifecycle-${{ matrix.shard }}-xcresult-${{ github.sha }}
           path: |
+            build/chat-actions/*.xcresult
             build/dd/Logs/Test/*.xcresult
             ~/Library/Logs/DiagnosticReports/LegHost*
           if-no-files-found: warn

@@ -169,25 +169,27 @@ final class ChatUITests: XCTestCase {
         XCTAssertEqual(field.value as? String, "Please\nImport a file from Files")
     }
 
-    func testChatVideoExample() {
+    private func requestPhotos(allow: Bool) {
         app.resetAuthorizationStatus(for: .photos)
         launch()
-        example("videos", "Find recent videos in Photos")
         let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let allow = system.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'Full Access' OR label == 'Allow Access to All Photos'")).firstMatch
-        XCTAssertTrue(allow.waitForExistence(timeout: startTimeout))
-        allow.tap()
+        // Query only the permission alert. Walking the entire SpringBoard tree
+        // twice can outlast the bridge deadline on a busy simulator.
+        let buttons = system.alerts.firstMatch.buttons
+        let choice = allow ? buttons["kTCCServicePhotos-allow-button"] :
+            buttons.matching(NSPredicate(format: "identifier == 'kTCCServicePhotos-deny-button' OR label CONTAINS[c] 'Don'")).firstMatch
+        example("videos", "Find recent videos in Photos")
+        requireSheet(choice)
+        choice.tap()
+    }
+
+    func testChatVideoExample() {
+        requestPhotos(allow: true)
         completed()
     }
 
     func testDeniedVideosStayHidden() {
-        app.resetAuthorizationStatus(for: .photos)
-        launch()
-        example("videos", "Find recent videos in Photos")
-        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let deny = system.buttons.matching(NSPredicate(format: "label LIKE 'Don?t Allow'")).firstMatch
-        XCTAssertTrue(deny.waitForExistence(timeout: startTimeout))
-        deny.tap()
+        requestPhotos(allow: false)
         app.terminate()
         launch()
         XCTAssertTrue(app.buttons["example-files"].waitForExistence(timeout: 30))
@@ -218,7 +220,8 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(name.waitForExistence(timeout: 10))
         if kind != "Text" {
             app.buttons["shortcut-input-kind"].tap()
-            app.buttons[kind].tap()
+            let option = NSPredicate(format: "label == %@ AND identifier != 'attach-files'", kind)
+            app.buttons.matching(option).firstMatch.tap()
         }
         name.tap()
         name.typeText("Example")
@@ -227,12 +230,15 @@ final class ChatUITests: XCTestCase {
         example("Example", prompt)
         if kind == "File" { pickDocument() }
         let allow = app.alerts["Run Shortcut?"].buttons["Allow"]
-        XCTAssertTrue(allow.waitForExistence(timeout: startTimeout))
+        requireSheet(allow)
         allow.tap()
         completed()
     }
 
     private func example(_ id: String, _ prompt: String) {
+        let add = app.buttons["chat-add"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"), object: add)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: startTimeout), .completed)
         let button = app.buttons["example-\(id)"]
         XCTAssertTrue(button.waitForExistence(timeout: 30))
         button.tap()
@@ -242,9 +248,24 @@ final class ChatUITests: XCTestCase {
         app.buttons["chat-send"].tap()
     }
 
+    private func requireSheet(_ item: XCUIElement, line: UInt = #line) {
+        guard !item.waitForExistence(timeout: 45) else { return }
+        attachScreenshot("Missing native control")
+        XCTFail("Expected native control missing: \(item)", line: line)
+    }
+
     private func pickDocument() {
         let item = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
-        XCTAssertTrue(item.waitForExistence(timeout: startTimeout))
+        // Files sometimes restores Recents instead of the requested directory.
+        if !item.waitForExistence(timeout: 4) {
+            let browse = app.buttons["Browse"].firstMatch
+            if browse.exists { browse.tap() }
+            for location in ["On My iPhone", "LegHost"] where !item.exists {
+                let folder = app.staticTexts[location].firstMatch
+                if folder.waitForExistence(timeout: 2) { folder.tap() }
+            }
+        }
+        requireSheet(item)
         item.tap()
         let open = app.buttons["Open"]
         if open.waitForExistence(timeout: 2) { open.tap() }
@@ -272,7 +293,7 @@ final class ChatUITests: XCTestCase {
             let ready = XCTNSPredicateExpectation(predicate: enabled, object: add)
             XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: startTimeout), .completed)
             add.tap()
-            app.buttons[source].tap()
+            app.buttons["chat-add-\(source)"].tap()
             if source == "File" { pickDocument() }
             let item = app.staticTexts["chat-preview"]
             XCTAssertTrue(item.waitForExistence(timeout: 10))
@@ -287,7 +308,10 @@ final class ChatUITests: XCTestCase {
     }
 
     private func completed() {
-        XCTAssertTrue(reply("IOS_FIXTURE_FINAL_RESPONSE").waitForExistence(timeout: startTimeout))
+        if !reply("IOS_FIXTURE_FINAL_RESPONSE").waitForExistence(timeout: turnTimeout) {
+            attachScreenshot("Unconfirmed turn")
+            XCTFail("Fixture did not confirm the turn.")
+        }
     }
 
     // MARK: Helpers

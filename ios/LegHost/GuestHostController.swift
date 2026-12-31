@@ -2086,6 +2086,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guard scenario == .delayed || scenario == .chat else { return environment }
         environment.removeAll { $0.hasPrefix("LEG_TIMEOUT_SECS=")
             || $0.hasPrefix("LEG_STREAM_IDLE_TIMEOUT_SECS=") }
+        if scenario == .chat {
+            // A file Shortcut can open Files and then ask for approval.
+            environment.removeAll { $0.hasPrefix("LEG_BASH_TIMEOUT_SECS=") }
+            environment.append("LEG_BASH_TIMEOUT_SECS=100")
+        }
         environment.append("LEG_TIMEOUT_SECS=120")
         environment.append("LEG_STREAM_IDLE_TIMEOUT_SECS=120")
         return environment

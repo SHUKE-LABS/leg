@@ -178,8 +178,11 @@ struct ChatScreen: View {
         HStack(alignment: .bottom, spacing: 9) {
             Menu {
                 Button("Photo") { pick(photo: true) }
+                    .accessibilityIdentifier("chat-add-Photo")
                 Button("File") { pick(photo: false) }
+                    .accessibilityIdentifier("chat-add-File")
                 Button("Paste") { chat.paste(UIPasteboard.general.string) }
+                    .accessibilityIdentifier("chat-add-Paste")
             } label: {
                 Image(systemName: "plus.circle").font(.title2).frame(width: 38, height: 38)
             }

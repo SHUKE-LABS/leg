@@ -957,7 +957,8 @@ NO_COLOR=1
 The zero retry budget makes the number of provider requests the same on
 every run. The delayed and the chat scenario raise the two timeouts of the
 turn to 120 seconds, so the turn is still running when the host stops the
-session.
+session. The chat fixture gives bash 100 seconds to cover the sequential
+Files picker, Shortcut confirmation and invocation deadlines.
 
 ### The turn
 
