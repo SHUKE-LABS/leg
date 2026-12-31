@@ -25,6 +25,26 @@ See [Usage](#usage) and [Sessions](#sessions) below for the full flag set
 (model selection, alternate credential env vars, `--session <id>` when a
 trail holds more than one session, etc).
 
+### Commands in leg-tui
+
+Type `/` on an empty line to list the commands. A command is never sent to the
+model, and neither is an unknown one.
+
+| Command | What it does |
+| --- | --- |
+| `/new` or `/clear` | Starts a new session |
+| `/resume` | Opens the session list |
+| `/rename` | Renames this session |
+| `/status` | Shows provider, model, session id, folder and added folders |
+| `/copy` | Copies the last answer |
+| `/export` | Exports the transcript |
+| `/settings` | Opens the provider settings |
+| `/add-dir <path>` | Adds a folder to the session |
+| `/help` | Shows the keys |
+| `/quit` or `/exit` | Saves drafts and exits |
+
+[docs/companion-client.md](docs/companion-client.md) has the details.
+
 ## Install
 
 ```

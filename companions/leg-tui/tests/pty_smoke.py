@@ -864,6 +864,27 @@ def start_prompt(
             "opening or filtering the command palette started a provider request"
         )
 
+        os.write(master_fd, b"/")
+        read_until(master_fd, child, capture, "Add a folder")
+        for name in ("/new", "/resume", "/status", "/add-dir <path>", "/quit"):
+            assert name in capture.text(), f"the command list omitted {name}: {capture.text()!r}"
+        os.write(master_fd, b"hepl")
+        read_until(master_fd, child, capture, "No command matches")
+        os.write(master_fd, b"\r")
+        read_until(master_fd, child, capture, "Unknown command /hepl: not sent")
+        assert "/ on an empty line lists the commands" in capture.text(), capture.text()
+        os.write(master_fd, b"\x7f" * len("/hepl"))
+        read_until_not_contains(master_fd, child, capture, "hepl")
+        os.write(master_fd, b"/stat\r")
+        read_until(master_fd, child, capture, "Provider: anthropic")
+        assert "Model: trial-fixture" in capture.text(), capture.text()
+        os.write(master_fd, b"\x1b")
+        read_until_not_contains(master_fd, child, capture, "Provider: anthropic")
+        drain_for(master_fd, capture, 0.15, child)
+        assert request_status(status_url)["requests"] == expected_requests, (
+            "a command started a provider request"
+        )
+
         os.write(master_fd, b"typed line?")
         os.write(master_fd, b"\x1b\r")
         os.write(master_fd, "first line: 中文".encode())
