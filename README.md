@@ -174,9 +174,9 @@ target (`i686-unknown-linux-musl`), the pinned Alpine release the bundle is
 tested against (Alpine 3.20.3, image `alpine:3.20.3`, run under `linux/386`),
 and the size, SHA-256 and `--version` command of each binary.
 
-The ios-mobile archive holds exactly six files: `leg`, `leg-tui`,
-`leg-ui-supervisor`, `leg-bridge`, `ish-compatibility-v1.json`, and
-`SHA256SUMS`. It drops `leg-web` and adds the capability bridge, and its
+The ios-mobile archive holds exactly seven files: `leg`, `leg-tui`,
+`leg-web`, `leg-ui-supervisor`, `leg-bridge`, `ish-compatibility-v1.json`, and
+`SHA256SUMS`. It adds the capability bridge to the generic programs, and its
 manifest declares `"bundle_kind": "ios-mobile"`; the generic manifest has no
 `bundle_kind`. Check either archive against the release helpers:
 
