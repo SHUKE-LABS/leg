@@ -431,6 +431,35 @@ use the shared turn controller to stop an active turn, wait for process
 cleanup, save the draft, and restore the terminal. Editing stays available
 during a turn, but another Enter is rejected while busy.
 
+Typing `/` in an empty composer opens the command list above it. More letters
+filter it, Up/Down choose, Tab completes the name, Enter runs the command, and
+Esc closes the list and keeps the text. Pasted text never opens it.
+
+| Command | What it does |
+| --- | --- |
+| `/new` or `/clear` | Starts a new session |
+| `/resume` | Opens the session list |
+| `/rename` | Renames this session |
+| `/status` | Shows provider, model, session id, folder and added folders |
+| `/copy` | Copies the last answer |
+| `/export` | Exports the transcript |
+| `/settings` | Opens the provider settings |
+| `/add-dir <path>` | Adds a folder to the session |
+| `/help` | Shows the keys |
+| `/quit` or `/exit` | Saves drafts and exits |
+
+A one-line draft is a command when its first word is `/` and lowercase letters
+or `-`, alone or before a space. Commands run in the TUI and are never sent. An
+unknown command, a command with text it does not take, and one that cannot run
+now stay in the composer, and the footer says why. Everything else is a prompt:
+`/tmp/x.md`, `/home/a do this`, and any text with a line break.
+
+The commands do what the palette entry of the same purpose does, also while a
+turn runs: `/rename` and `/quit` then give the palette's reason. `/copy` takes
+the latest finished turn that has an answer and copies it as F5 does; F7 saves
+it to a file. Before the first turn, `/status` shows the provider and model of
+the environment or the provider file, when they name one.
+
 Sending a draft of exactly `/add-dir <path>` adds a directory to the session's
 workspace context instead of sending a prompt. A relative path starts at the
 primary workspace and keeps interior spaces; there is no shell expansion. On
@@ -580,7 +609,8 @@ with a long unbroken Chinese and emoji line. The native Linux/macOS PTY smoke
 test uses the local fake provider and explicit binary paths. It covers 48x24,
 80x24, and 120x40 layouts, responsive rail and inspector, resize recovery, signal cleanup,
 non-TTY startup, color-disabled output, session creation/rename/reopen after
-restart, palette filtering/cancellation/availability and stale-action races,
+restart, the command list and an unknown command,
+palette filtering/cancellation/availability and stale-action races,
 enabled-action footer hints, command-palette captures at 48x24, 80x24, and 120x40,
 history search and inspection, cross-interface busy rejection, named
 background Stop selection, draft and scroll retention, copy/export
