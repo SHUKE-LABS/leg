@@ -61,6 +61,8 @@ static guest_output_notify_callback output_notify = NULL;
 static void *output_notify_context = NULL;
 static guest_exit_notify_callback exit_notify = NULL;
 static void *exit_notify_context = NULL;
+static guest_exit_notify_callback service_exit_notify = NULL;
+static void *service_exit_notify_context = NULL;
 
 /* The callbacks of the runtime are registered by the host and called by the
  * guest thread. The lock keeps a registration from racing a call: the
@@ -84,6 +86,10 @@ static struct winsize_ session_size = {.col = 80, .row = 24};
  * helper process the guest program spawns exits on its own, and the session
  * has to keep running then. */
 static int session_pid = 0;
+
+/* The pid of the program of the service, or 0. The service starts while the
+ * guest runs, so the exit hook can read the pid at that time. */
+static atomic_int service_pid = 0;
 
 /* The console driver owns its terminals, the pseudo terminal driver gets the
  * slave terminals from pty_open_fake. */
@@ -201,6 +207,13 @@ void guest_runtime_set_exit_notify(guest_exit_notify_callback callback, void *co
     pthread_mutex_unlock(&notify_mutex);
 }
 
+void guest_runtime_set_service_exit_notify(guest_exit_notify_callback callback, void *context) {
+    pthread_mutex_lock(&notify_mutex);
+    service_exit_notify = callback;
+    service_exit_notify_context = context;
+    pthread_mutex_unlock(&notify_mutex);
+}
+
 /* ------------------------------------------------------------ tty drivers */
 
 static int guest_tty_init(struct tty *tty) {
@@ -234,20 +247,26 @@ static const struct tty_driver_ops guest_tty_ops = {
  * processes the guest program spawns as well. Only the exit of the session
  * itself ends the session, so the group leader of the exiting task is
  * compared with the pid of the session: a helper has its own group and its
- * own leader. */
+ * own leader. The exit of the service is told apart the same way. */
 static void guest_exit_hook(struct task *task, int code) {
     struct task *leader = task->group->leader;
     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO,
                      "[LegHost] the guest task %d (%s) exited with %d", leader->pid, leader->comm, code);
-    if (leader->pid != session_pid)
+    int service = leader->pid;
+    bool service_ended = atomic_compare_exchange_strong(&service_pid, &service, 0);
+    if (leader->pid != session_pid && !service_ended)
         return;
 
     /* The callback runs under the lock of the callbacks: a registration that
      * comes while it runs waits for it, so the host releases the context of
      * the callback only after the callback is done with it. */
     pthread_mutex_lock(&notify_mutex);
-    if (exit_notify != NULL)
+    if (service_ended) {
+        if (service_exit_notify != NULL)
+            service_exit_notify(code, service_exit_notify_context);
+    } else if (exit_notify != NULL) {
         exit_notify(code, exit_notify_context);
+    }
     pthread_mutex_unlock(&notify_mutex);
 }
 
@@ -412,6 +431,69 @@ int guest_runtime_start_session(const char *program, const char *arguments,
      * that is gone must not be reached through it. */
     current = NULL;
     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "[LegHost] guest task %d started", pid);
+    return 0;
+}
+
+/* Gives the current task its standard files: /dev/null to read from, and the
+ * write end of a host pipe for the output and the errors. The files of the
+ * task own `output` afterwards, or it is closed. */
+static int service_open_stdio(int output) {
+    struct fd *input = generic_open("/dev/null", O_RDONLY_, 0);
+    int err = IS_ERR(input) ? (int) PTR_ERR(input) : f_install(input, 0);
+    struct fd *file = err < 0 ? NULL : adhoc_fd_create(&realfs_fdops);
+    if (file == NULL) {
+        close(output);
+        return err < 0 ? err : -ENOMEM;
+    }
+    file->real_fd = output;
+    file->stat.mode = S_IFIFO | 0600;
+    fd_retain(file);
+    err = f_install(file, 0);
+    if (err < 0)
+        fd_close(file);
+    else
+        err = f_install(file, 0);
+    return err < 0 ? err : 0;
+}
+
+int guest_runtime_start_service(const char *program, const char *arguments,
+                                size_t argument_count, const char *environment, int *output_fd) {
+    if (program == NULL || arguments == NULL || argument_count == 0 || output_fd == NULL)
+        return -EINVAL;
+    if (!runtime_booted)
+        return -ENODEV;
+    if (service_pid != 0)
+        return -EBUSY;
+
+    int output[2];
+    if (pipe(output) < 0)
+        return -errno;
+    int err = become_new_init_child();
+    if (err < 0) {
+        close(output[0]);
+        close(output[1]);
+        return err;
+    }
+
+    err = service_open_stdio(output[1]);
+    if (err == 0) {
+        enter_start_directory();
+        err = do_execve(program, argument_count, arguments, environment);
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "[LegHost] exec %{public}s returned %d", program, err);
+    }
+    if (err < 0) {
+        /* The task never ran. The kernel closes its files, and the write end
+         * of the pipe with them. */
+        task_abandon(current);
+        current = NULL;
+        close(output[0]);
+        return err;
+    }
+
+    service_pid = current->pid;
+    task_start(current);
+    current = NULL;
+    *output_fd = output[0];
     return 0;
 }
 
@@ -1285,6 +1367,31 @@ static struct proc_dir_entry *proc_check_entry(const char *name) {
 static void *proc_check_exit(void *context) {
     current = context;
     do_exit(0);
+}
+
+bool guest_runtime_kill_service(void) {
+    lock(&pids_lock);
+    struct task *task = service_pid != 0 ? pid_get_task((dword_t) service_pid) : NULL;
+    if (task != NULL)
+        send_signal(task, SIGKILL_, SIGINFO_NIL);
+    unlock(&pids_lock);
+    return task != NULL;
+}
+
+int guest_runtime_count_arguments(const char *text) {
+    struct proc_dir_entry *cmdline = proc_check_entry("cmdline");
+    if (cmdline == NULL)
+        return -1;
+    int count = 0;
+    for (int pid = 2; pid <= MAX_PID; pid++) {
+        struct proc_entry entry = {.meta = cmdline, .pid = pid};
+        struct proc_data data = {0};
+        if (cmdline->show(&entry, &data) == 0 && data.size > 0 &&
+            memmem(data.data, data.size, text, strlen(text)) != NULL)
+            count++;
+        free(data.data);
+    }
+    return count;
 }
 
 int guest_runtime_check_proc_stat(bool leader_ended, int *pid, char *line, size_t size,

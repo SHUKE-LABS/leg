@@ -71,7 +71,7 @@ app code is compiled or linked.
 ## Guest programs
 
 The app carries one pinned bundle with the programs `leg`, `leg-tui`,
-`leg-ui-supervisor` and `leg-bridge`. They are built from the source at the tag
+`leg-web`, `leg-ui-supervisor` and `leg-bridge`. They are built from the source at the tag
 of the pinned release and run inside the emulated guest as separate programs.
 `GuestNotices/leg-THIRD_PARTY_NOTICES.txt` in the app lists the Rust crates in
 them with their license texts. `ios/scripts/archive-release.sh` generates that

@@ -10,11 +10,11 @@
 			<key>name</key>
 			<string>leg_guest_bundle</string>
 			<key>url</key>
-			<string>https://github.com/SHUKE-LABS/leg/releases/download/v0.54.0/leg-0.54.0-i686-unknown-linux-musl-mobile.tar.gz</string>
+			<string>https://github.com/SHUKE-LABS/leg/releases/download/v0.66.0/leg-0.66.0-i686-unknown-linux-musl-mobile.tar.gz</string>
 			<key>filename</key>
-			<string>leg-0.54.0-i686-unknown-linux-musl-mobile.tar.gz</string>
+			<string>leg-0.66.0-i686-unknown-linux-musl-mobile.tar.gz</string>
 			<key>sha256</key>
-			<string>04cb0ff12cf4dabc59c216c66c53ba8df25bfb0d1ab631d714fe58e4c70d9374</string>
+			<string>85b1ce8c521babe6b009729930cf3dcbfc404d1a1cdd63a21c1ad74f8e5b97e4</string>
 		</dict>
 		<dict>
 			<key>name</key>
@@ -32,7 +32,7 @@
 		<key>bundle_kind</key>
 		<string>ios-mobile</string>
 		<key>leg_version</key>
-		<string>0.54.0</string>
+		<string>0.66.0</string>
 		<key>target</key>
 		<string>i686-unknown-linux-musl</string>
 		<key>architecture</key>

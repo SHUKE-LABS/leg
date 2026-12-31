@@ -13,8 +13,8 @@ pinned guest bundle and the pinned Alpine root. On launch it
    app container,
 2. verifies both pinned archives against their SHA-256 digests,
 3. checks the guest bundle manifest, its file set, the ELF32 i386 headers of
-   the four guest programs and the inner `SHA256SUMS`,
-4. merges the verified Alpine root and the four guest programs into one
+   the five guest programs and the inner `SHA256SUMS`,
+4. merges the verified Alpine root and the five guest programs into one
    staging archive and imports it into a fresh fakefs root with the vendored
    iSH importer,
 5. verifies the imported root and publishes it as the persistent active root,
@@ -337,14 +337,14 @@ keyboard as text.
   after its session ended is `session_ended`. The catalog cleanup removes the
   images of a deleted guest session.
 
-The pinned `v0.54.0` guest's `leg-tui` carries the receiver. The state line
+The pinned guest's `leg-tui` carries the receiver. The state line
 shows `attachments=<n>` (images waiting) and `handoffs=<n>`.
 `-leghost-image-fixture <scenario>` (Debug builds) replaces all three sources
 with `png`, `jpeg`, `mismatch`, `unsupported`, `oversized`, `cancel`,
 `denied`, `revoked`, or `unreadable`. `-leghost-fixture image` serves one
 turn that the loopback fixture accepts only as text, one `image/png` block
 of that fixture PNG (by SHA-256), and text, in that order, answered without
-a tool round. The pinned v0.54.0 `leg` sends exactly those three content
+a tool round. The pinned `leg` sends exactly those three content
 blocks; `ImageAttachmentsTests` runs with the host tests; the UI tests and the
 device run:
 
@@ -375,22 +375,45 @@ downloads exactly those files.
 
 | Input | URL | SHA-256 |
 | --- | --- | --- |
-| leg ios-mobile bundle `v0.54.0` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.54.0/leg-0.54.0-i686-unknown-linux-musl-mobile.tar.gz` | `04cb0ff12cf4dabc59c216c66c53ba8df25bfb0d1ab631d714fe58e4c70d9374` |
+| leg ios-mobile bundle `v0.66.0` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.66.0/leg-0.66.0-i686-unknown-linux-musl-mobile.tar.gz` | `85b1ce8c521babe6b009729930cf3dcbfc404d1a1cdd63a21c1ad74f8e5b97e4` |
 | Alpine i386 root `3.20.3` | `https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-minirootfs-3.20.3-x86.tar.gz` | `4c7ba1c9e6642692dd5cb302e5e58943221901f2e15991af7d5cb4ded80dc7b9` |
 
 The guest bundle is the ios-mobile release asset, not the generic iSH bundle.
-It holds exactly six files: `leg`, `leg-tui`, `leg-ui-supervisor`,
-`leg-bridge`, `ish-compatibility-v1.json` and `SHA256SUMS`. Its manifest has
+It holds exactly seven files: `leg`, `leg-tui`, `leg-web`,
+`leg-ui-supervisor`, `leg-bridge`, `ish-compatibility-v1.json` and
+`SHA256SUMS`. Its manifest has
 to declare the `bundle_kind` `ios-mobile` and the `leg_version` of the pins,
 the target `i686-unknown-linux-musl`, the architecture `i386`, the operating
 system `linux`, the C library `musl`, the Alpine release `3.20.3`, the
-platform `linux/386`, and for each of the four programs its size, its SHA-256
+platform `linux/386`, and for each of the five programs its size, its SHA-256
 and the version command `<name> --version`. `SHA256SUMS` has to list every
 other file exactly once and nothing else. The pins carry `bundle_kind` and
 `leg_version` under `compatibility`, and the guest bundle marker records them,
 so a root staged from another bundle is imported again. The host stages the
-programs under `/usr/local/bin`, `leg-bridge` among them; `leg-web` is not
-part of the guest.
+programs under `/usr/local/bin`.
+
+## Session API
+
+The host starts the guest's `leg-web` next to `leg-tui`, on a free port of
+`127.0.0.1`. `GuestSessionClient.swift` lists, creates and selects sessions,
+reads snapshots, submits prompts, stops a turn and follows the events through
+its [HTTP API](../docs/leg-web.md). No screen uses it yet.
+
+The host reads the launch token from the output of `leg-web` and keeps it in
+memory; the rest of that output is dropped. The token is in no log, file or
+process argument, and a request without it gets `401`.
+
+`leg-web` stops with the guest, in the background too. The next start of the
+session has a new port and token, and the same client uses them. When `leg-web`
+does not start or exits, every call throws a `GuestSessionError` within 10
+seconds and the terminal keeps working.
+
+The tests run the pinned guest against the loopback fixture. They need a booted
+simulator without a saved provider:
+
+```
+ios/tests/run-lifecycle-tests.sh --session-client
+```
 
 ## Shortcuts
 
@@ -450,7 +473,7 @@ requested, or the `copy_id` and `relative_path` of the managed copy it named
 for a file, the approval review, and the structured Shortcut result or error.
 It never receives Shortcut source or an unregistered automation list.
 
-The pinned SHA-256 is the `SHA256SUMS` entry the `v0.54.0` release publishes
+The pinned SHA-256 is the `SHA256SUMS` entry the `v0.66.0` release publishes
 for the ios-mobile asset. The build and `ios/tests/run-pinned-inputs.sh` fail
 closed on an archive that does not match it.
 
@@ -1038,7 +1061,7 @@ The provisioner is covered by host side fixtures that need neither the
 network nor a simulator: they build their own pinned inputs and exercise the
 valid path, a root kept and repaired when its Shortcut Skill is missing,
 changed, outdated or blocked, a one byte corruption of each input, every bundle off the
-ios-mobile contract (a missing manifest or `leg-bridge`, an extra file, the
+ios-mobile contract (a missing manifest, `leg-web` or `leg-bridge`, an extra file, the
 generic bundle, a wrong target, `leg_version`, `bundle_kind` or version
 command, a manifest digest that disagrees with the archive, a malformed,
 incomplete, duplicate, unknown or self-listing `SHA256SUMS`, a program that
@@ -1086,7 +1109,7 @@ grep -iE 'leg_tui|leg_ui|src/main\.rs|companions/' \
 The first two commands show the vendored runtime: its symbols in the host
 binary and its objects in the link map. The last two must print nothing,
 because no proprietary leg crate or source is linked into the host. The host
-names the four guest programs by file name, so the strings `leg-tui` and
+names the five guest programs by file name, so the strings `leg-tui` and
 `leg-bridge` are in the binary; they are the names of the programs the guest
 root must hold, not code of them.
 

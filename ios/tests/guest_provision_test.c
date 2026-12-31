@@ -6,7 +6,7 @@
  * one byte corruption of each input, a bundle for the wrong target, a
  * checksum failure, a failed import, stale staging cleanup, a reload with no
  * partial state, and a verified reuse of an existing root. The ios-mobile
- * contract cases reject every bundle that differs from the six-file mobile
+ * contract cases reject every bundle that differs from the seven-file mobile
  * bundle the pins describe, including the generic iSH bundle. The mobile
  * Shortcut Skill is also staged and checked as part of the valid path, and a
  * root whose Skill is missing, changed, outdated or not writable is kept.
@@ -231,10 +231,9 @@ static bool write_fixture_alpine(const char *path) {
 #define FIXTURE_LEG_VERSION "0.44.0"
 #define FIXTURE_MANIFEST "ish-compatibility-v1.json"
 
-/* The programs of the generic iSH bundle, which LegHost must not import. */
-static const char *const generic_program_names[GUEST_PROGRAM_COUNT] = {
-    "leg", "leg-tui", "leg-web", "leg-ui-supervisor",
-};
+/* The generic iSH bundle, which LegHost must not import, has the programs of
+ * the mobile bundle up to leg-bridge, the last one. */
+#define GENERIC_PROGRAM_COUNT (GUEST_PROGRAM_COUNT - 1)
 
 /*
  * What a fixture bundle looks like. The zero value plus a target is the valid
@@ -257,13 +256,14 @@ struct fixture_bundle {
 };
 
 /*
- * A guest bundle with the four programs, the compatibility manifest and the
+ * A guest bundle with the five programs, the compatibility manifest and the
  * inner SHA256SUMS, shaped by `fixture`.
  */
 static bool write_fixture_bundle(const char *path, const struct fixture_bundle *fixture,
                                  const char program_sha256[GUEST_PROGRAM_COUNT][SHA256_HEX_LEN + 1],
                                  const uint64_t program_size[GUEST_PROGRAM_COUNT]) {
-    const char *const *names = fixture->generic ? generic_program_names : guest_program_names;
+    const char *const *names = guest_program_names;
+    const int count = fixture->generic ? GENERIC_PROGRAM_COUNT : GUEST_PROGRAM_COUNT;
     uint8_t program[FIXTURE_PROGRAM_SIZE];
     char manifest[4096];
     size_t manifest_length = 0;
@@ -283,7 +283,7 @@ static bool write_fixture_bundle(const char *path, const struct fixture_bundle *
                                          fixture->leg_version != NULL ? fixture->leg_version
                                                                       : FIXTURE_LEG_VERSION,
                                          fixture->target, fixture->elf64 ? "x86_64" : "i386");
-    for (int i = 0; i < GUEST_PROGRAM_COUNT; i++) {
+    for (int i = 0; i < count; i++) {
         bool wrong_command = fixture->wrong_version_command != NULL &&
                              strcmp(fixture->wrong_version_command, names[i]) == 0;
         manifest_length += (size_t) snprintf(
@@ -292,7 +292,7 @@ static bool write_fixture_bundle(const char *path, const struct fixture_bundle *
             "\"sha256\": \"%s\"}%s\n",
             names[i], names[i], wrong_command ? "--help" : "--version",
             (unsigned long long) program_size[i], program_sha256[i],
-            i + 1 < GUEST_PROGRAM_COUNT ? "," : "");
+            i + 1 < count ? "," : "");
     }
     manifest_length += (size_t) snprintf(manifest + manifest_length,
                                          sizeof(manifest) - manifest_length, "  ]\n}\n");
@@ -302,9 +302,9 @@ static bool write_fixture_bundle(const char *path, const struct fixture_bundle *
 
     char sums[2048];
     size_t sums_length = 0;
-    for (int i = 0; i <= GUEST_PROGRAM_COUNT; i++) {
-        const char *name = i < GUEST_PROGRAM_COUNT ? names[i] : FIXTURE_MANIFEST;
-        const char *sha = i < GUEST_PROGRAM_COUNT ? program_sha256[i] : manifest_sha;
+    for (int i = 0; i <= count; i++) {
+        const char *name = i < count ? names[i] : FIXTURE_MANIFEST;
+        const char *sha = i < count ? program_sha256[i] : manifest_sha;
         if (fixture->omit_sum != NULL && strcmp(fixture->omit_sum, name) == 0)
             continue;
         int copies = fixture->duplicate_sum != NULL && strcmp(fixture->duplicate_sum, name) == 0 ? 2 : 1;
@@ -331,7 +331,7 @@ static bool write_fixture_bundle(const char *path, const struct fixture_bundle *
     if (ok && (fixture->omit_file == NULL || strcmp(fixture->omit_file, FIXTURE_MANIFEST) != 0))
         ok = write_archive_entry(archive, FIXTURE_MANIFEST, manifest, manifest_length, AE_IFREG, 0644,
                                  NULL);
-    for (int i = 0; ok && i < GUEST_PROGRAM_COUNT; i++) {
+    for (int i = 0; ok && i < count; i++) {
         if (fixture->omit_file != NULL && strcmp(fixture->omit_file, names[i]) == 0)
             continue;
         write_elf_header(program, fixture->elf64);
@@ -666,11 +666,6 @@ static int run_pinned_mode(int argc, char **argv) {
                  guest_program_names[i]);
         CHECK(path_exists(path), "%s is missing from the pinned root", guest_program_names[i]);
     }
-    {
-        char path[1024];
-        snprintf(path, sizeof(path), "%s/root.active/data%s/leg-web", argv[5], GUEST_PROGRAMS_DIR);
-        CHECK(!path_exists(path), "the pinned root must not stage leg-web");
-    }
     CHECK(path_under(argv[5], "root.active/data/etc/leg/guest-bundle.json"),
           "the guest bundle marker is missing");
 
@@ -908,8 +903,8 @@ int main(int argc, char **argv) {
           "leg-ui-supervisor is missing from the guest");
     CHECK(path_exists("roots/root.active/data/usr/local/bin/leg-bridge"),
           "leg-bridge is missing from the guest");
-    CHECK(!path_exists("roots/root.active/data/usr/local/bin/leg-web"),
-          "the mobile guest must not stage leg-web");
+    CHECK(path_exists("roots/root.active/data/usr/local/bin/leg-web"),
+          "leg-web is missing from the guest");
     CHECK(path_exists("roots/root.active/data/etc/leg/guest-bundle.json"),
           "the guest bundle marker is missing");
     CHECK(path_exists("roots/root.active/data/root/.agents/skills/shortcuts/SKILL.md"),
@@ -926,6 +921,8 @@ int main(int argc, char **argv) {
                   "the marker does not record the leg version");
             CHECK(strstr(marker, "/usr/local/bin/leg-bridge") != NULL,
                   "the marker does not record leg-bridge");
+            CHECK(strstr(marker, "/usr/local/bin/leg-web") != NULL,
+                  "the marker does not record leg-web");
             CHECK(strstr(marker, inputs[GUEST_INPUT_LEG_BUNDLE].sha256) != NULL,
                   "the marker does not record the guest bundle digest");
             CHECK(strstr(marker, inputs[GUEST_INPUT_ALPINE_ROOT].sha256) != NULL,
@@ -1010,7 +1007,7 @@ int main(int argc, char **argv) {
         snprintf(self_listed, sizeof(self_listed), "%s  SHA256SUMS\n", other_hex);
         char wrong_digest[GUEST_PROGRAM_COUNT][SHA256_HEX_LEN + 1];
         memcpy(wrong_digest, program_sha256, sizeof(wrong_digest));
-        memcpy(wrong_digest[3], other_hex, sizeof(other_hex));
+        memcpy(wrong_digest[GUEST_PROGRAM_COUNT - 1], other_hex, sizeof(other_hex));
 
         struct {
             const char *label;
@@ -1022,10 +1019,12 @@ int main(int argc, char **argv) {
              GUEST_PROVISION_ERR_ARCHIVE, "is missing ish-compatibility-v1.json"},
             {"missing-bridge", {.target = target, .omit_file = "leg-bridge"},
              GUEST_PROVISION_ERR_ARCHIVE, "is missing leg-bridge"},
-            {"extra-file", {.target = target, .extra_file = "leg-web"},
-             GUEST_PROVISION_ERR_ARCHIVE, "unexpected file: leg-web"},
+            {"missing-web", {.target = target, .omit_file = "leg-web"},
+             GUEST_PROVISION_ERR_ARCHIVE, "is missing leg-web"},
+            {"extra-file", {.target = target, .extra_file = "leg-extra"},
+             GUEST_PROVISION_ERR_ARCHIVE, "unexpected file: leg-extra"},
             {"generic-bundle", {.target = target, .generic = true},
-             GUEST_PROVISION_ERR_ARCHIVE, "unexpected file: leg-web"},
+             GUEST_PROVISION_ERR_ARCHIVE, "is missing leg-bridge"},
             {"wrong-target", {.target = "x86_64-unknown-linux-musl"},
              GUEST_PROVISION_ERR_MANIFEST, "declares target = x86_64-unknown-linux-musl"},
             {"stale-version", {.target = target, .leg_version = "0.43.6"},
@@ -1044,8 +1043,8 @@ int main(int argc, char **argv) {
              GUEST_PROVISION_ERR_MANIFEST, "does not list ish-compatibility-v1.json"},
             {"duplicate-sums", {.target = target, .duplicate_sum = "leg"},
              GUEST_PROVISION_ERR_MANIFEST, "lists leg twice"},
-            {"unknown-sums", {.target = target, .unknown_sum = "leg-web"},
-             GUEST_PROVISION_ERR_MANIFEST, "lists the unknown file leg-web"},
+            {"unknown-sums", {.target = target, .unknown_sum = "leg-extra"},
+             GUEST_PROVISION_ERR_MANIFEST, "lists the unknown file leg-extra"},
             {"self-listed-sums", {.target = target, .sums_suffix = self_listed},
              GUEST_PROVISION_ERR_MANIFEST, "lists the unknown file SHA256SUMS"},
             {"elf64", {.target = target, .elf64 = true},

@@ -7,7 +7,7 @@
  *   2. verify the guest bundle: exact file set, compatibility manifest,
  *      ELF32/i386 program headers, per-file digests and the inner SHA256SUMS;
  *   3. verify the Alpine root is a readable archive;
- *   4. merge the root entries, the four guest programs and the bundle marker
+ *   4. merge the root entries, the five guest programs and the bundle marker
  *      into one staging archive;
  *   5. import that archive once with the vendored iSH importer into a staging
  *      directory;
@@ -38,11 +38,12 @@
 #include "tools/fakefs.h"
 
 const char *const guest_program_names[GUEST_PROGRAM_COUNT] = {
-    "leg", "leg-tui", "leg-ui-supervisor", "leg-bridge",
+    "leg", "leg-tui", "leg-web", "leg-ui-supervisor", "leg-bridge",
 };
 
 const char *const guest_bundle_file_names[GUEST_BUNDLE_FILE_COUNT] = {
-    "SHA256SUMS", "ish-compatibility-v1.json", "leg", "leg-tui", "leg-ui-supervisor", "leg-bridge",
+    "SHA256SUMS", "ish-compatibility-v1.json",
+    "leg", "leg-tui", "leg-web", "leg-ui-supervisor", "leg-bridge",
 };
 
 /*
@@ -994,7 +995,7 @@ static bool check_compatibility_manifest(const struct guest_bundle *bundle,
 
     const struct json_value *binaries = json_member_get(root, "binaries");
     if (binaries == NULL || binaries->type != JSON_ARRAY || binaries->count != GUEST_PROGRAM_COUNT) {
-        set_error(error, error_size, "the guest bundle manifest does not list the four guest programs");
+        set_error(error, error_size, "the guest bundle manifest does not list the five guest programs");
         json_free(root);
         return false;
     }
@@ -1462,7 +1463,7 @@ static bool read_shortcut_skill(const char *path, char **out, size_t *out_length
 }
 
 /*
- * Merges the Alpine root, the four guest programs and the guest bundle marker
+ * Merges the Alpine root, the five guest programs and the guest bundle marker
  * into one staging archive. The Alpine entries are streamed straight through,
  * so the archive is never held in memory.
  */
@@ -1592,7 +1593,7 @@ static bool build_staging_archive(const char *alpine_path, const char *bundle_pa
     archive_read_free(alpine);
     alpine = NULL;
 
-    /* The four guest programs, taken from the verified bundle. */
+    /* The five guest programs, taken from the verified bundle. */
     struct archive *bundle_archive = open_read_archive(bundle_path, error, error_size);
     if (bundle_archive == NULL)
         goto done;
@@ -1798,7 +1799,7 @@ static bool marker_matches_pins(const struct json_value *marker, const struct gu
 
 /*
  * Verifies a staged or active root: the fakefs database has to be there, the
- * four guest programs have to be there with the expected digests, and the
+ * five guest programs have to be there with the expected digests, and the
  * marker has to match the pins.
  */
 static bool verify_root(const char *root, const struct guest_pins *pins,
@@ -1886,7 +1887,7 @@ enum reuse_state { REUSE_ABSENT, REUSE_VALID, REUSE_INVALID };
 
 /*
  * Checks whether the active root can be reused: the marker has to match the
- * pins and the four guest programs have to have the digests the marker and
+ * pins and the five guest programs have to have the digests the marker and
  * the guest bundle manifest recorded. The Shortcut Skill has no say: the user
  * can change it from the guest, and replacing the root would take every file
  * of the user with it. restore_shortcut_skill() repairs it instead.
@@ -2314,7 +2315,7 @@ int guest_provision(const struct guest_pins *pins, const char *guest_bundle_path
     char active[GUEST_PATH_MAX];
     snprintf(active, sizeof(active), "%s/%s", roots_dir, GUEST_ACTIVE_DIR_NAME);
 
-    /* 5. An existing root is reused when the marker and the four guest
+    /* 5. An existing root is reused when the marker and the five guest
      * programs still verify against the pins. */
     char marker_sha[SHA256_HEX_LEN + 1] = {0};
     enum reuse_state reuse = check_active_root(active, pins, &bundle, marker_sha, status_message,

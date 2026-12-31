@@ -797,7 +797,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The session client tests need a simulator without a saved provider.
           - shard: host
+            device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-17
           - shard: ui-transport
             tests: >-
               testTheGuestReachesTheListener
@@ -900,6 +902,11 @@ jobs:
         if: ${{ matrix.shard == 'host' }}
         shell: bash
         run: ios/tests/run-lifecycle-tests.sh --udid "${SIMULATOR_UDID}"
+
+      - name: Run the session client tests
+        if: ${{ matrix.shard == 'host' }}
+        shell: bash
+        run: ios/tests/run-lifecycle-tests.sh --udid "${SIMULATOR_UDID}" --session-client
 
       - name: Run the provisioner fixtures
         if: ${{ matrix.shard == 'host' }}
