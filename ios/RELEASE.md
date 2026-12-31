@@ -65,6 +65,17 @@ copies of a good build and checks that each one is refused.
 Add a permission, an entitlement or an API reason only with the feature that
 uses it, and change the inspection with it.
 
+## Size
+
+[#482](https://github.com/SHUKE-LABS/leg/issues/482) moved the guest from
+v0.54.0 to v0.66.0 and added `leg-web` to it. Measured on the app in the
+`--unsigned` archive:
+
+| | Before (`ea1fbd5`) | After (`3ce882a`) | Change |
+| --- | --- | --- | --- |
+| Files of the app | 12,633,600 bytes | 14,752,219 bytes | +2.1 MB |
+| The same, as a zip | 9,159,248 bytes | 11,253,488 bytes | +2.1 MB |
+
 ## Device checklist
 
 Run it on a phone with no earlier install, from the TestFlight build when there
