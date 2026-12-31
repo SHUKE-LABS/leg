@@ -4874,6 +4874,7 @@ fn build_transcript_rows_with_focus(
                     match block.text.as_str() {
                         "interrupted" => "Stopped",
                         "failed" => "Failed",
+                        "incomplete" => "Incomplete",
                         other => other,
                     },
                     &anchor,
@@ -6302,6 +6303,9 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     let title = app.current_session_title();
     let catalog_state = app
         .current_catalog_session()
+        .filter(|session| {
+            session.run_state != CatalogRunState::Active || !app.turn_status.is_active()
+        })
         .map(session_state_label)
         .filter(|state| *state != "Ready");
     let width = frame_area.width as usize;
@@ -10300,6 +10304,11 @@ mod narrow_layout_tests {
         );
         assert_eq!(screen.matches("draft").count(), 4);
         assert!(screen.matches("line").count() >= 10, "{screen}");
+
+        app.sessions[0].run_state = super::CatalogRunState::Active;
+        assert!(!flat_size(app, 80, 22).contains("catalog: Busy"));
+        app.turn_status = TurnStatus::Idle;
+        assert_shows(&flat_size(app, 80, 22), &["catalog: Busy"]);
     }
 
     #[test]

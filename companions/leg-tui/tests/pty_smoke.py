@@ -2006,7 +2006,7 @@ def run_fallback_routes_smoke(args: argparse.Namespace) -> None:
             master_fd, slave_fd, child, initial_termios, output = launch_conversation(
                 args, env, workspace
             )
-            assert "model: trial-fixture" in output.text(), output.text()
+            read_until(master_fd, child, output, "model: trial-fixture")
 
             os.write(master_fd, b"TRIAL-FALLBACK\r")
             read_until(master_fd, child, output, "The fallback route answered.")
