@@ -132,8 +132,8 @@ final class LegHostUITests: XCTestCase {
         attachScreenshot("first launch")
     }
 
-    /// The guest program runs in the terminal, the keyboard reaches it, and a
-    /// rotation changes the size the guest was told about.
+    /// The guest program runs in the terminal, the keyboard reaches its
+    /// composer, Backspace edits existing text, and rotation updates its size.
     func testTheTerminalTakesInputAndFollowsTheRotation() {
         XCTAssertTrue(app.staticTexts["guest-root-state"].waitForExistence(timeout: startTimeout),
                       "the host did not reach the running state")
@@ -141,23 +141,17 @@ final class LegHostUITests: XCTestCase {
         let terminal = app.otherElements["guest-terminal"]
         XCTAssertTrue(terminal.waitForExistence(timeout: 60), "the terminal is missing")
 
-        // A fresh guest opens on the first-run warning. Esc leads to the
-        // question for the workspace, which shows what is typed.
-        XCTAssertTrue(waitForTerminalText(GuestScreen.warningPrompt, timeout: 60),
-                      "the guest program did not open on the first-run warning")
-        app.buttons["guest-key-escape"].tap()
-        XCTAssertTrue(waitForTerminalText(GuestScreen.workspacePrompt, timeout: 60),
-                      "Esc on the first-run warning did not ask for a workspace")
+        GuestScreen.openComposer(app, input: "hello")
 
         let portraitSize = settledTerminalSize()
 
-        // The keyboard reaches the guest program. The tap gives the keyboard
-        // to the terminal, then the keys are typed the way a user types them.
+        // The hidden field stays empty, so Backspace must be forwarded even
+        // when there is no field text for UIKit to delete.
         GuestKeyboard.focus(app)
-        app.typeText("hello")
-        let typed = app.staticTexts
-            .matching(NSPredicate(format: "label CONTAINS %@", "hello")).firstMatch
-        XCTAssertTrue(typed.waitForExistence(timeout: 60), "the typed text did not reach the guest")
+        app.keys["delete"].tap()
+        app.typeText("!")
+        XCTAssertTrue(waitForTerminalText("hell!", timeout: 60),
+                      "Backspace did not remove the existing final character from the composer")
         attachScreenshot("typed input")
 
         // The rotation changes the size the guest was told about.
