@@ -461,10 +461,11 @@ explicit resend. Removing an image changes the draft, so the next Enter is a
 new send. When the provider or model rejects images, the turn fails as
 `image_input_unsupported`, naming the provider and model. That failure is not
 retryable. The draft keeps its images; restart with an image-capable
-`LEG_MODEL` or remove the image, then send again. Images are never stripped or
-resent automatically. Transcript rows show `[image: MIME · size]`; no image
-bytes or local paths reach PTY input, supervisor records, events, or
-diagnostics.
+`LEG_MODEL` or remove the image, then send again. The failed turn in the
+conversation gives this advice in full; after a rejected key it names Provider
+settings (F2). Images are never stripped or resent automatically. Transcript
+rows show `[image: MIME · size]`; no image bytes or local paths reach PTY input,
+supervisor records, events, or diagnostics.
 
 The TUI image fixtures use an injected clipboard. On Linux and macOS, the
 controller contract also sends an ordered text/image/text turn and an

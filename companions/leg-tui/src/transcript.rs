@@ -119,6 +119,21 @@ struct TranscriptRound {
     tool_order: Vec<String>,
 }
 
+/// Adds the next action to an unsupported-image failure; the draft keeps
+/// its images for an explicit model switch or removal. A rejected key names
+/// the screen where the key is kept.
+pub fn failure_detail(message: &str) -> String {
+    if message.starts_with("image_input_unsupported") {
+        format!(
+            "{message}. Switch to an image-capable model (LEG_MODEL) or remove the image (F2 → Remove draft image), then send again."
+        )
+    } else if message.starts_with("authentication error:") {
+        format!("{message}. Open Provider settings (F2) to change the key.")
+    } else {
+        message.to_string()
+    }
+}
+
 /// One submitted prompt and its streamed assistant/tool history.
 #[derive(Clone, Debug)]
 pub struct TranscriptTurn {
@@ -128,6 +143,7 @@ pub struct TranscriptTurn {
     timestamp_ms: Option<u64>,
     outcome_timestamp_ms: Option<u64>,
     outcome: Option<String>,
+    /// The recorded message; the conversation adds the advice when it draws it.
     failure: Option<String>,
     completion_warning: Option<String>,
     /// One sanitized line per provider route switch, in order.
@@ -504,7 +520,11 @@ impl TranscriptTurn {
             blocks.push(TranscriptBlock {
                 source_id: TranscriptSourceId::Failure,
                 kind: TranscriptBlockKind::Error,
-                text: failure.clone(),
+                text: if self.outcome.as_deref() == Some("failed") {
+                    failure_detail(failure)
+                } else {
+                    failure.clone()
+                },
             });
         }
         if let Some(warning) = &self.completion_warning {

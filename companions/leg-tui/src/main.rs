@@ -51,7 +51,7 @@ use signal_hook::SigId;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 use signal_hook::low_level::unregister;
-use transcript::{TranscriptBlockKind, TranscriptSourceId, TranscriptTurn};
+use transcript::{TranscriptBlockKind, TranscriptSourceId, TranscriptTurn, failure_detail};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -4879,21 +4879,6 @@ fn content_image_identity(content: Option<&[ContentBlock]>) -> Vec<(String, u64,
         .collect()
 }
 
-/// Adds the next action to an unsupported-image failure; the draft keeps
-/// its images for an explicit model switch or removal. A rejected key names
-/// the screen where the key is kept.
-fn failure_detail(message: &str) -> String {
-    if message.starts_with("image_input_unsupported") {
-        format!(
-            "{message}. Switch to an image-capable model (LEG_MODEL) or remove the image (F2 → Remove draft image), then send again."
-        )
-    } else if message.starts_with("authentication error:") {
-        format!("{message}. Open Provider settings (F2) to change the key.")
-    } else {
-        message.to_string()
-    }
-}
-
 fn restored_draft(current: &str, submitted: Option<String>, draft_edited: bool) -> String {
     if draft_edited {
         current.to_string()
@@ -8439,7 +8424,16 @@ mod image_draft_tests {
             "describe [image: image/png · 11 B]"
         );
         assert!(!turn.retryable());
-        assert!(!turn.searchable_text().contains("iVBORw0KGgp"));
+        // A reopened turn shows the advice; the exported record stays as written.
+        let recorded =
+            "image_input_unsupported: provider anthropic model m does not accept image input";
+        let searchable = turn.searchable_text();
+        assert!(
+            searchable.contains(&super::failure_detail(recorded)),
+            "{searchable}"
+        );
+        assert_eq!(turn.export_value(0)["failure"], recorded);
+        assert!(!searchable.contains("iVBORw0KGgp"));
     }
 
     /// A host handoff directory with the receiver open on it.
@@ -8937,7 +8931,7 @@ mod workspace_directory_tests {
 #[cfg(test)]
 mod narrow_layout_tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use leg_ui_client::{SessionInterface, StreamEvent};
+    use leg_ui_client::{SessionInterface, StreamEvent, TurnOutcome};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -8945,9 +8939,9 @@ mod narrow_layout_tests {
 
     use super::image_draft_tests::{fixture, key, write_retryable_trail};
     use super::{
-        App, NARROW_HELP, SESSION_PICKER_TITLE, Screen, StopTarget, TranscriptTurn, TurnStatus,
-        WARNING, chooser_window, draw_terminal, elide_rows, narrow_header_rows, titled_block,
-        wrap_phrases,
+        App, NARROW_HELP, SESSION_PICKER_TITLE, Screen, StopTarget, TranscriptBlockKind,
+        TranscriptTurn, TurnStatus, WARNING, chooser_window, draw_terminal, elide_rows,
+        narrow_header_rows, titled_block, wrap_phrases,
     };
 
     fn rows(app: &mut App, columns: u16, rows: u16) -> Vec<String> {
@@ -9098,6 +9092,82 @@ mod narrow_layout_tests {
         let screen = flat(app);
         assert_shows(&screen, &["Could not save the prompt draft: "]);
         assert!(!screen.contains(CREDENTIAL_ERROR), "{screen}");
+    }
+
+    /// The conversation's text with the frame and every space removed, because
+    /// the conversation wraps inside words.
+    fn unwrapped(app: &mut App, columns: u16) -> String {
+        flat_at(app, columns).replace(' ', "")
+    }
+
+    fn finish_with(app: &mut App, outcome: Result<TurnOutcome, String>) {
+        app.transcript = vec![TranscriptTurn::new("hello")];
+        app.finish_turn(outcome);
+    }
+
+    #[test]
+    fn a_failed_turn_shows_its_whole_advice_in_the_conversation() {
+        let mut fixture = fixture("failure-advice");
+        let app = &mut fixture.app;
+        for (message, advice) in [
+            (
+                "authentication error: authentication_error: invalid x-api-key",
+                "Open Provider settings (F2) to change the key.",
+            ),
+            (
+                "image_input_unsupported: provider openai model o3-mini does not accept image input",
+                "Switch to an image-capable model (LEG_MODEL) or remove the image (F2 → Remove draft image), then send again.",
+            ),
+        ] {
+            finish_with(
+                app,
+                Ok(TurnOutcome::Failed {
+                    response: None,
+                    message: message.into(),
+                }),
+            );
+            let expected = format!("Error: {message}. {advice}").replace(' ', "");
+            for columns in [80, 48] {
+                assert_shows(&unwrapped(app, columns), &[&expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn other_failures_show_only_their_message_in_the_conversation() {
+        let mut fixture = fixture("failure-plain");
+        let app = &mut fixture.app;
+        let auth = "authentication error: invalid x-api-key";
+        for (message, outcome) in [
+            (
+                "rate limited: slow down",
+                Ok(TurnOutcome::Failed {
+                    response: None,
+                    message: "rate limited: slow down".into(),
+                }),
+            ),
+            (
+                auth,
+                Ok(TurnOutcome::Incomplete {
+                    message: auth.into(),
+                    forced: false,
+                }),
+            ),
+            (auth, Err(auth.to_string())),
+        ] {
+            finish_with(app, outcome);
+            let errors = app.transcript[0]
+                .source_blocks()
+                .into_iter()
+                .filter(|block| block.kind == TranscriptBlockKind::Error)
+                .map(|block| block.text)
+                .collect::<Vec<_>>();
+            assert_eq!(errors, [message]);
+            let expected = format!("Error: {message}").replace(' ', "");
+            for columns in [80, 48] {
+                assert_shows(&unwrapped(app, columns), &[&expected]);
+            }
+        }
     }
 
     #[test]
