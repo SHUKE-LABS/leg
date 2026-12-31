@@ -4029,7 +4029,11 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
 
             prompt = "terminal size recovery draft"
             os.write(master_fd, prompt.encode())
-            drain_for(master_fd, output, 0.1)
+            # The prompt is on the screen before the window shrinks, so that
+            # the key that is ignored is the one that is sent.
+            read_until_screen_text(
+                master_fd, child, output, prompt, rows=24, columns=80
+            )
             resize_pty(slave_fd, 23, 79)
             read_until_screen_text(
                 master_fd,
@@ -4042,14 +4046,11 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
             small_screen = terminal_screen_text(bytes(output), 23, 79)
             assert "Minimum supported size: 48 columns x 24 rows" in small_screen, small_screen
             os.write(master_fd, b"\r")
-            read_until_screen_text(
-                master_fd,
-                child,
-                output,
-                "Send rejected",
-                rows=23,
-                columns=79,
-            )
+            # The key is ignored while the window is too small, so the notice
+            # stays and the send does not happen.
+            drain_for(master_fd, output, 0.3)
+            small_screen = terminal_screen_text(bytes(output), 23, 79)
+            assert "Terminal too small" in small_screen, small_screen
             assert request_status(status_url)["requests"] == 0, (
                 "a below-minimum send attempt invoked the provider"
             )
@@ -4143,14 +4144,21 @@ def run_resize_and_non_tty_smoke(args: argparse.Namespace) -> None:
 
             narrow_prompt = "a prompt from a phone"
             os.write(master_fd, narrow_prompt.encode())
+            # The prompt is on the screen before the window shrinks, so that
+            # the key that is ignored is the one that is sent.
+            read_until_screen_text(
+                master_fd, child, output, narrow_prompt, rows=40, columns=120
+            )
             resize_pty(slave_fd, 24, 47)
             read_until_screen_text(
                 master_fd, child, output, "Terminal too small", rows=24, columns=47
             )
             os.write(master_fd, b"\r")
-            read_until_screen_text(
-                master_fd, child, output, "Send rejected", rows=24, columns=47
-            )
+            # The key is ignored while the window is too small, so the notice
+            # stays and the send does not happen.
+            drain_for(master_fd, output, 0.3)
+            small_screen = terminal_screen_text(bytes(output), 24, 47)
+            assert "Terminal too small" in small_screen, small_screen
             assert request_status(status_url)["requests"] == 1, (
                 "a send at 47 columns invoked the provider"
             )

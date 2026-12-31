@@ -241,8 +241,12 @@ def check_resize(args: argparse.Namespace) -> dict[str, Any]:
         terminal.wait_contains(draft)
         terminal.resize(23, 79)
         terminal.wait_contains("Terminal too small")
+        # The key is ignored while the window is too small, so the notice
+        # stays and the send does not happen.
         terminal.write("\r")
-        terminal.wait_contains("Send rejected")
+        time.sleep(0.3)
+        if "Terminal too small" not in terminal.capture.text():
+            raise AssertionError("the too-small notice did not stay")
         if server.fixture.status()["requests"] != 0:
             raise AssertionError("below-minimum send reached the fixture")
         terminal.resize(24, 80)
