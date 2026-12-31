@@ -1448,7 +1448,7 @@ impl App {
         };
         // The empty draft of the launch folder is taken again, so a second
         // start does not leave a second draft behind.
-        if let Some(session) = self
+        let session = match self
             .sessions
             .iter()
             .find(|session| {
@@ -1461,56 +1461,26 @@ impl App {
             })
             .cloned()
         {
-            let draft_id = session.id.clone();
-            self.adopt_initial_draft(session);
-            if !self.warning_acknowledged {
-                // Esc on the warning re-targets this draft instead of
-                // leaving an unused launch-directory draft behind.
-                self.workspace_flow = WorkspaceFlow::ReplaceSession(draft_id);
-            }
-            return;
-        }
-        match self
-            .catalog
-            .create_draft(SessionInterface::Tui, None, Some(&launch_dir))
-        {
-            Ok(session) => {
-                let draft_id = session.id.clone();
-                self.adopt_initial_draft(session);
-                if !self.warning_acknowledged {
-                    self.workspace_flow = WorkspaceFlow::ReplaceSession(draft_id);
+            Some(session) => session,
+            None => match self
+                .catalog
+                .create_draft(SessionInterface::Tui, None, Some(&launch_dir))
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    self.screen = Screen::Workspace;
+                    self.set_blocking_status(format!("Could not create a session draft: {error}"));
+                    return;
                 }
-            }
-            Err(error) => {
-                self.screen = Screen::Workspace;
-                self.set_blocking_status(format!("Could not create a session draft: {error}"));
-            }
-        }
-    }
-
-    /// Takes the session into the view, so that its draft and its images are
-    /// in the composer, and shows the warning or the composer.
-    fn adopt_initial_draft(&mut self, session: CatalogSession) {
-        let mut incoming = ConversationState::from_catalog(&session);
-        incoming.state_key = session.id.clone();
-        let outgoing = std::mem::replace(&mut self.view, incoming);
-        if let Some(session_id) = outgoing.session_id.as_ref() {
-            self.view_aliases
-                .insert(session_id.clone(), outgoing.state_key.clone());
-        }
-        self.views.insert(outgoing.state_key.clone(), outgoing);
-        self.workspace_flow = WorkspaceFlow::Initial;
-        self.screen = if self.warning_acknowledged {
-            Screen::Conversation
-        } else {
-            Screen::Warning
+            },
         };
-        self.status = if self.warning_acknowledged {
-            "New session draft. Rename it with F3, then type a prompt.".to_string()
-        } else {
-            "Review and acknowledge the first-run warning".to_string()
-        };
-        self.refresh_sessions();
+        let draft_id = session.id.clone();
+        self.activate_new_session(session);
+        if !self.warning_acknowledged {
+            // Esc on the warning re-targets this draft instead of leaving an
+            // unused launch-directory draft behind.
+            self.workspace_flow = WorkspaceFlow::ReplaceSession(draft_id);
+        }
     }
 
     fn create_session(&mut self) {
@@ -2983,7 +2953,7 @@ impl App {
         };
         match result {
             Ok(session) => match flow {
-                WorkspaceFlow::Initial => self.adopt_initial_draft(session),
+                WorkspaceFlow::Initial => self.activate_new_session(session),
                 WorkspaceFlow::NewSession => self.activate_new_session(session),
                 WorkspaceFlow::ReplaceSession(expected_id) => {
                     debug_assert_eq!(session.id, expected_id);
@@ -5204,7 +5174,7 @@ fn draw_workspace(frame: &mut Frame<'_>, app: &App) {
             .map(|line| line.width())
             .unwrap_or_default();
         lines.extend(path_rows);
-        (lines.len().saturating_sub(1), column + 1)
+        (lines.len(), column + 1)
     };
     lines.push(Line::from(""));
     lines.extend(wrapped_line_rows(
@@ -5555,12 +5525,12 @@ fn wide_picker_session_lines(
     } else {
         " "
     };
-    let first = Line::from(format!(
-        "{marker} {}  [{}]  {}",
+    let first = format!(
+        "{}  [{}]  {}",
         sanitize::terminal_safe_text(title),
         session_state_label(session),
         relative_time(session.updated_at_ms),
-    ));
+    );
     let workspace = session
         .cwd
         .as_deref()
@@ -5577,25 +5547,30 @@ fn wide_picker_session_lines(
         1 => " +1 dir".to_string(),
         count => format!(" +{count} dirs"),
     };
-    let second = Line::from(format!(
-        "    {}{additions}  ·  {} turns  ·  {}{}",
+    let second = format!(
+        "{}{additions}  ·  {} turns  ·  {}{}",
         sanitize::terminal_safe_text(&workspace),
         session.turns.len(),
         sanitize::terminal_safe_text(&session.id),
         model,
+    );
+    // The marker is on the first row of the title only; the rows of a wrapped
+    // title keep the column of the text.
+    let style = if selected && app.use_color {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    let mut lines = prefixed_rows(&first, &format!("{marker} "), "  ", width, style);
+    lines.extend(prefixed_rows(
+        &second,
+        "    ",
+        "    ",
+        width,
+        Style::default(),
     ));
-    let mut lines = wrapped_line_rows(&first, width);
-    if selected
-        && app.use_color
-        && let Some(line) = lines.first_mut()
-    {
-        *line = line.clone().style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
-    }
-    lines.extend(wrapped_line_rows(&second, width));
     if selected && !session.additional_directories.is_empty() {
         let directories = session
             .additional_directories
@@ -5606,15 +5581,40 @@ fn wide_picker_session_lines(
             })
             .collect::<Vec<_>>()
             .join("  ·  ");
-        lines.extend(wrapped_line_rows(
-            &Line::from(format!(
-                "    also: {}",
-                sanitize::terminal_safe_text(&directories)
-            )),
+        lines.extend(prefixed_rows(
+            &format!("also: {}", sanitize::terminal_safe_text(&directories)),
+            "    ",
+            "    ",
             width,
+            Style::default(),
         ));
     }
     lines
+}
+
+/// The rows of a line: the text is wrapped at the width without the prefix,
+/// and every row starts with the prefix. The first row may carry another
+/// prefix, so that a marker stays on the first row only.
+fn prefixed_rows(
+    text: &str,
+    first_prefix: &str,
+    rest_prefix: &str,
+    width: usize,
+    style: Style,
+) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(first_prefix.chars().count());
+    wrap_phrases(text, room)
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let prefix = if index == 0 {
+                first_prefix
+            } else {
+                rest_prefix
+            };
+            Line::from(format!("{prefix}{row}")).style(style)
+        })
+        .collect()
 }
 
 fn draw_search(frame: &mut Frame<'_>, app: &App) {
@@ -5644,11 +5644,7 @@ fn draw_search(frame: &mut Frame<'_>, app: &App) {
             app.search_index + 1,
             app.search_hits.len()
         );
-        if narrow {
-            lines.extend(wrap_phrases(&hint, width).into_iter().map(Line::from));
-        } else {
-            lines.push(Line::from(hint));
-        }
+        lines.extend(wrap_phrases(&hint, width).into_iter().map(Line::from));
         lines.push(Line::from(""));
         // A hit takes two rows, the label and the excerpt.
         let page_size = ((area.height as usize).saturating_sub(2 + lines.len()) / 2).max(1);
@@ -9121,14 +9117,19 @@ mod workspace_directory_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use leg_ui_client::{DraftBlock, SessionCatalog, SessionCatalogConfig, SessionInterface};
+    use leg_ui_client::{
+        DraftBlock, SessionCatalog, SessionCatalogConfig, SessionInterface, draft_images,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     use super::{
-        App, ConversationState, MAX_STARTUP_ERROR_CHARS, Screen, TurnStatus, add_dir_argument,
-        draw_terminal, image_draft_tests::write_retryable_trail, resolve_launch_directory,
+        App, ConversationState, MAX_STARTUP_ERROR_CHARS, ProviderState, Screen, TurnStatus,
+        add_dir_argument, draw_terminal, image_draft_tests::write_retryable_trail,
+        resolve_launch_directory,
     };
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\npng";
 
     struct Root(PathBuf);
 
@@ -9157,6 +9158,17 @@ mod workspace_directory_tests {
         std::fs::canonicalize(path).expect("fixture directory canonicalizes")
     }
 
+    /// The provider state of a machine whose per-user folder is the root and
+    /// whose environment names no credential.
+    fn provider_state(root: &Root) -> ProviderState {
+        let config = root.0.join("config");
+        std::fs::create_dir_all(&config).expect("the config folder is created");
+        ProviderState::with(|name| match name {
+            "XDG_CONFIG_HOME" | "APPDATA" => Some(config.display().to_string()),
+            _ => None,
+        })
+    }
+
     fn open_app(root: &Root) -> App {
         let catalog = SessionCatalog::open(SessionCatalogConfig {
             state_dir: Some(root.0.join("state")),
@@ -9166,8 +9178,16 @@ mod workspace_directory_tests {
         let mut app = App::new(catalog);
         app.use_color = false;
         app.set_terminal_size(80, 24);
+        app.provider_state = provider_state(root);
         app.refresh_sessions();
         app
+    }
+
+    /// Types text into the field that has the focus.
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
     }
 
     /// An acknowledged app viewing a new draft in `workspace`.
@@ -9362,6 +9382,90 @@ mod workspace_directory_tests {
     }
 
     #[test]
+    fn an_image_only_draft_opens_the_list_and_keeps_its_image() {
+        let root = root("image-draft");
+        let launch = directory(&root, "launch");
+        let mut app = open_app(&root);
+
+        // A draft with an image and no text.
+        let image = app
+            .catalog
+            .create_draft(SessionInterface::Tui, None, Some(&launch))
+            .expect("the draft is created");
+        let staged = app
+            .catalog
+            .stage_draft_image(PNG, None, "photo.png", &[])
+            .expect("the image is staged");
+        app.catalog
+            .save_draft_content(
+                &image.id,
+                SessionInterface::Tui,
+                vec![DraftBlock::Image(staged)],
+            )
+            .expect("the image is saved");
+
+        // A draft of the web interface with text, beside it.
+        let web = app
+            .catalog
+            .create_draft(SessionInterface::Web, None, Some(&launch))
+            .expect("the web draft is created");
+        app.catalog
+            .save_draft_content(
+                &web.id,
+                SessionInterface::Web,
+                vec![DraftBlock::text("from the web")],
+            )
+            .expect("the web text is saved");
+        app.refresh_sessions();
+
+        // There is something to choose, so the list opens.
+        app.open_initial_screen(Ok(launch.clone()));
+        assert!(app.screen == Screen::SessionPicker);
+
+        // The image is still in the draft of the catalog.
+        let kept = app.catalog.get(&image.id).expect("the draft loads");
+        let blocks = kept
+            .draft_blocks
+            .get(&SessionInterface::Tui)
+            .expect("the draft has blocks");
+        assert_eq!(draft_images(blocks).count(), 1);
+    }
+
+    #[test]
+    fn a_start_after_a_saved_key_reaches_the_warning_and_the_composer() {
+        let root = root("key-then-start");
+        let launch = directory(&root, "launch");
+
+        // The first start asks for the key, and the user leaves it.
+        let mut app = open_app(&root);
+        app.open_initial_screen(Ok(launch.clone()));
+        app.begin_provider_setup();
+        assert!(app.screen == Screen::ProviderSettings);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.screen == Screen::Warning);
+
+        // The second start saves the key and goes on to the warning.
+        let mut app = open_app(&root);
+        app.open_initial_screen(Ok(launch.clone()));
+        app.begin_provider_setup();
+        assert!(app.screen == Screen::ProviderSettings);
+        type_text(&mut app, "sk-saved-once");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.screen == Screen::Warning);
+        assert_eq!(app.catalog.list().expect("catalog lists").len(), 1);
+
+        // The warning is acknowledged, and the composer is there.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.screen == Screen::Conversation);
+
+        // A third start goes on to the composer right away.
+        let mut app = open_app(&root);
+        app.open_initial_screen(Ok(launch.clone()));
+        assert!(app.screen == Screen::Conversation);
+        assert_eq!(app.catalog.list().expect("catalog lists").len(), 1);
+    }
+
+    #[test]
     fn add_dir_persists_ordered_canonical_directories_without_starting_a_turn() {
         let root = root("add");
         let workspace = directory(&root, "workspace");
@@ -9502,7 +9606,7 @@ mod workspace_directory_tests {
 #[cfg(test)]
 mod narrow_layout_tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use leg_ui_client::{SessionInterface, StreamEvent, TurnOutcome};
+    use leg_ui_client::{AttachmentRef, DraftImage, SessionInterface, StreamEvent, TurnOutcome};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -10166,6 +10270,172 @@ mod narrow_layout_tests {
         assert_eq!((cursor.x, cursor.y), (21, 6));
         assert_eq!(terminal.backend().buffer()[(20, 6)].symbol(), "p");
         assert_eq!(terminal.backend().buffer()[(21, 6)].symbol(), " ");
+    }
+
+    #[test]
+    fn the_workspace_cursor_sits_after_the_path_in_the_wide_layout() {
+        let mut fixture = fixture("wide-workspace-cursor");
+        let app = &mut fixture.app;
+        app.screen = Screen::Workspace;
+        let short = "/tmp/abc".to_string();
+        let long = format!("/{}", "p".repeat(60)) + "/tail-marker";
+        for (columns, height) in [(80u16, 22u16), (80, 24), (120, 40)] {
+            for path in [&short, &long] {
+                app.workspace_input = path.clone();
+                app.set_terminal_size(columns, height);
+                let mut terminal = Terminal::new(TestBackend::new(columns, height)).unwrap();
+                draw_terminal(&mut terminal, app).unwrap();
+                let cursor = terminal.get_cursor_position().unwrap();
+                let screen = rows(app, columns, height);
+                // The cursor is right after the last character of the path,
+                // in the row that holds it.
+                let buffer = terminal.backend().buffer();
+                let last = path.chars().last().expect("the path has a character");
+                assert_eq!(
+                    buffer[(cursor.x - 1, cursor.y)].symbol(),
+                    last.to_string(),
+                    "{screen:?}"
+                );
+                assert_eq!(buffer[(cursor.x, cursor.y)].symbol(), " ", "{screen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_search_keeps_the_last_hit_and_its_excerpt_on_screen() {
+        let mut fixture = fixture("wide-search");
+        let app = &mut fixture.app;
+        for index in 0..20 {
+            app.catalog
+                .create_draft(
+                    SessionInterface::Tui,
+                    Some(format!("needle {index} {}", "long ".repeat(20))),
+                    Some(&fixture.workspace),
+                )
+                .unwrap();
+        }
+        app.refresh_sessions();
+        app.begin_search();
+        type_text(app, "needle");
+        assert!(app.search_hits.len() >= 20);
+        let last = app.search_hits.len() - 1;
+        app.search_index = last;
+        let label = app.search_hits[last].label.clone();
+        for (columns, height) in [(80u16, 22u16), (80, 23), (80, 24)] {
+            let screen = rows(app, columns, height);
+            let selected = screen
+                .iter()
+                .position(|row| row.contains("│> "))
+                .unwrap_or_else(|| panic!("the last hit is off screen: {screen:?}"));
+            assert!(
+                screen[selected].contains(&label[..12]),
+                "{:?}",
+                screen[selected]
+            );
+            // The excerpt of the hit is under it, and the hints are whole.
+            let excerpt = screen
+                .get(selected + 1)
+                .unwrap_or_else(|| panic!("the excerpt is cut: {screen:?}"));
+            assert!(excerpt.trim_matches('│').trim().len() > 4, "{excerpt}");
+            assert_shows(
+                &screen.join(" "),
+                &[
+                    "Up/Down select",
+                    "Enter opens",
+                    "Ctrl-U clears",
+                    "Esc closes",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_list_shows_the_selected_session() {
+        let mut fixture = fixture("wide-picker");
+        let app = &mut fixture.app;
+        for index in 0..12 {
+            app.catalog
+                .create_draft(
+                    SessionInterface::Tui,
+                    Some(format!("session {index}")),
+                    Some(&fixture.workspace),
+                )
+                .unwrap();
+        }
+        app.refresh_sessions();
+        app.begin_session_picker();
+        let visible = app.visible_session_indices();
+        let last = visible.len() - 1;
+        app.picker_index = last;
+        let name = app.sessions[visible[last]].name.clone().unwrap_or_default();
+        for (columns, height) in [(80u16, 22u16), (80, 24), (120, 40)] {
+            let screen = rows(app, columns, height);
+            let selected = screen
+                .iter()
+                .find(|row| row.contains("> "))
+                .unwrap_or_else(|| panic!("the selected session is off screen: {screen:?}"));
+            assert!(selected.contains(&name), "{selected}");
+            assert_shows(
+                &screen.join(" "),
+                &[
+                    "/ filter titles",
+                    "↑/↓ select",
+                    "Enter reopen",
+                    "N new",
+                    "R rename",
+                    "W workspace",
+                    "S search transcript",
+                    "F3/Esc back",
+                    "browse is read-only and never sends",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn the_attachment_chooser_shows_the_selected_image() {
+        let mut fixture = fixture("wide-attachments");
+        let app = &mut fixture.app;
+        for index in 0..8 {
+            let marker = app
+                .register_draft_image(DraftImage {
+                    attachment: AttachmentRef::new(
+                        format!("image-{index}"),
+                        "image/png",
+                        1024 + index as u64,
+                        "a".repeat(64),
+                    ),
+                    label: format!("photo-{index}.png"),
+                })
+                .expect("the image is registered");
+            app.composer.insert_image_marker(marker);
+        }
+        app.attachment_chooser = Some(7);
+        for (columns, height) in [(80u16, 22u16), (80, 24)] {
+            let screen = rows(app, columns, height);
+            let selected = screen
+                .iter()
+                .find(|row| row.contains("> [image 8]"))
+                .unwrap_or_else(|| panic!("the selected image is off screen: {screen:?}"));
+            assert!(selected.contains("photo-7.png"), "{selected}");
+            assert_shows(
+                &screen.join(" "),
+                &["↑/↓ select", "Enter/Delete remove", "Esc cancel"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_at_eighty_by_twenty_one_is_ready_after_a_resize() {
+        let mut fixture = fixture("wide-resize");
+        let app = &mut fixture.app;
+        type_text(app, "draft");
+        rows(app, 80, 21);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.status.starts_with("Send rejected"), "{}", app.status);
+        // A width that needs the taller screen, and a height that is enough.
+        rows(app, 79, 24);
+        assert_eq!(app.status, "Ready");
     }
 
     #[test]

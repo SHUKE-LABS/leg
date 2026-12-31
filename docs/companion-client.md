@@ -362,9 +362,9 @@ the warning and the workspace, then the composer; Esc on the warning chooses
 another workspace for that draft. F1 lists the keys. If the launch directory
 cannot be resolved, the TUI shows the error, creates no session, and asks for a
 workspace path. Later starts open the session picker when a session has a
-turn, a draft with text or an image, or a run of its own; otherwise the start
-goes on with the empty draft of the launch folder, and makes one when there is
-none. Reopened sessions keep their recorded workspace, and N creates a session
+turn, a draft with text or an image, or an active run of its own; otherwise
+the start goes on with the empty draft of the launch folder, and makes one
+when there is none. Reopened sessions keep their recorded workspace, and N creates a session
 in the launch directory. The first-run warning reads exactly:
 
 > Leg can run shell commands and modify files as your OS user. The workspace is its working directory, not a sandbox.
