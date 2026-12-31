@@ -516,7 +516,8 @@ final class BridgeListenerTests: XCTestCase {
 
         gate.open()
         let released = Date().addingTimeInterval(5)
-        while registrar.events.last != "unregister 7" && Date() < released {
+        // The staging goes last.
+        while FileManager.default.fileExists(atPath: staging.path) && Date() < released {
             Thread.sleep(forTimeInterval: 0.05)
         }
         XCTAssertEqual(registrar.events.last, "unregister 7")
