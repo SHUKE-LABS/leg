@@ -3631,13 +3631,18 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             assert "F2/Ctrl-P actions" not in footer_120, footer_120
             os.write(master_fd, b"\x1bOQ")
             read_until(master_fd, child, output, "Command palette")
-            drain_for(master_fd, output, 0.1, child)
+            # The palette is drawn over the workbench and its bottom border is
+            # the last row it writes. Wait for the covered row to disappear and
+            # for that border row to be complete before reading the screen back.
+            read_until_not_contains(master_fd, child, output, "Composer focused")
+            read_until_screen_text(master_fd, child, output, "─┘")
             os.write(master_fd, b"\x1b[B")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "> New conversation")
             selected_120 = terminal_screen_text(bytes(output.raw), 40, 120)
             assert "> New conversation" in selected_120, selected_120
             os.write(master_fd, b"\x1b[A")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "> Browse/switch sessions")
+            read_until_not_contains(master_fd, child, output, "> New conversation")
             palette_120 = terminal_screen_text(bytes(output.raw), 40, 120)
             assert "Browse/switch sessions" in palette_120, palette_120
             assert "Choose/replace workspace" in palette_120, palette_120
@@ -3649,19 +3654,23 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
                 getattr(args, "update_workbench_captures", False),
             )
             os.write(master_fd, b"retry")
+            read_until(master_fd, child, output, "Filter: retry")
             read_until(master_fd, child, output, "No eligible failed or incomplete latest turn")
             os.write(master_fd, b"\x15")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "Filter: ▏")
+            read_until(master_fd, child, output, "> Browse/switch sessions")
             reset_palette = terminal_screen_text(bytes(output.raw), 40, 120)
             assert "Filter: ▏" in reset_palette, reset_palette
             assert "> Browse/switch sessions" in reset_palette, reset_palette
             os.write(master_fd, b"\x1b")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "Composer focused")
             os.write(master_fd, b"\x10")
             read_until(master_fd, child, output, "Command palette")
+            read_until_not_contains(master_fd, child, output, "Composer focused")
+            read_until_screen_text(master_fd, child, output, "─┘")
             assert "Browse/switch sessions" in output.text(), output.text()
             os.write(master_fd, b"\x1b")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "Composer focused")
             os.write(master_fd, b"\x7f")
             drain_for(master_fd, output, 0.1, child)
             os.write(master_fd, b"\x1bOS")
@@ -3670,7 +3679,13 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             read_until_not_contains(master_fd, child, output, "Inspector · Up/Down field")
 
             resize_pty(slave_fd, 24, 80)
-            drain_for(master_fd, output, 0.2, child)
+            # The resize clears the screen and redraws it. The session rail only
+            # exists in the 120-column frame, so it is the last text of the old
+            # frame to disappear; the 80-column frame ends with the model
+            # footer.
+            read_until_not_contains(master_fd, child, output, "Sessions")
+            read_until(master_fd, child, output, "model: trial-fixture · unknown context left")
+            read_until(master_fd, child, output, "/workspace")
             screen_80 = terminal_screen_text(bytes(output.raw), 24, 80)
             footer_80 = screen_80.rstrip().splitlines()[-1]
             assert all(hint in footer_80 for hint in footer_hints), footer_80
@@ -3691,7 +3706,8 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             )
             os.write(master_fd, b"\x1bOQ")
             read_until(master_fd, child, output, "Command palette")
-            drain_for(master_fd, output, 0.1, child)
+            read_until_not_contains(master_fd, child, output, "model: trial-fixture")
+            read_until_screen_text(master_fd, child, output, "─┘")
             palette_80 = terminal_screen_text(bytes(output.raw), 24, 80)
             assert "Browse/switch sessions" in palette_80, palette_80
             assert "Show/hide session rail" in palette_80, palette_80
@@ -3702,17 +3718,25 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
                 getattr(args, "update_workbench_captures", False),
             )
             os.write(master_fd, b"rAiL")
+            read_until(master_fd, child, output, "Filter: rAiL")
             read_until(master_fd, child, output, "Available at 105 columns and wider")
             os.write(master_fd, b"\x1b")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "model: trial-fixture")
             os.write(master_fd, b"\x10")
             read_until(master_fd, child, output, "Command palette")
+            read_until_not_contains(master_fd, child, output, "model: trial-fixture")
+            read_until_screen_text(master_fd, child, output, "─┘")
             assert "Browse/switch sessions" in output.text(), output.text()
             os.write(master_fd, b"\x1b")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "model: trial-fixture")
 
             resize_pty(slave_fd, 24, 48)
-            drain_for(master_fd, output, 0.2, child)
+            # The 48-column frame drops the "model: " prefix, so that prefix is
+            # the last text of the old frame to disappear; the 48-column frame
+            # ends with the model footer.
+            read_until_not_contains(master_fd, child, output, "model: trial-fixture")
+            read_until(master_fd, child, output, "trial-fixture · unknown context left")
+            read_until(master_fd, child, output, "…orkspace")
             screen_48 = terminal_screen_text(bytes(output.raw), 24, 48)
             assert "Alpha draft survives session changes" in screen_48, screen_48
             assert "bash · exit 7 · check nonzero status" in screen_48, screen_48
@@ -3723,7 +3747,8 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             )
             os.write(master_fd, b"\x1bOQ")
             read_until(master_fd, child, output, "Command palette")
-            drain_for(master_fd, output, 0.1, child)
+            read_until_not_contains(master_fd, child, output, "trial-fixture · unknown context left")
+            read_until_screen_text(master_fd, child, output, "─┘")
             palette_48 = terminal_screen_text(bytes(output.raw), 24, 48)
             assert "Exit and save drafts  [Ctrl-C]" in palette_48, palette_48
             compare_workbench_capture(
@@ -3732,10 +3757,15 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
                 getattr(args, "update_workbench_captures", False),
             )
             os.write(master_fd, b"\x1b")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "trial-fixture · unknown context left")
 
             resize_pty(slave_fd, 40, 120)
-            drain_for(master_fd, output, 0.2, child)
+            # The 48-column frame truncates the tool row, so that ellipsis is
+            # the last text of the old frame to disappear; the 120-column frame
+            # ends with the model footer.
+            read_until_not_contains(master_fd, child, output, "lim…")
+            read_until(master_fd, child, output, "model: trial-fixture · unknown context left")
+            read_until(master_fd, child, output, "/workspace")
             screen_120 = terminal_screen_text(bytes(output.raw), 40, 120)
             for summary in (
                 "bash · exit 7 · check nonzero status",
@@ -3765,6 +3795,7 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "› write · missing result · missing-result.txt")
             os.write(master_fd, b"\x1bOS")
             read_until(master_fd, child, output, "Tool write · id missing-result · status")
+            read_until(master_fd, child, output, "missing result")
             assert "missing result" in output.text(), output.text()
             os.write(master_fd, b"\x1b")
             read_until(master_fd, child, output, "› write · missing result · missing-result.txt")
@@ -3776,10 +3807,11 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Tool bash · id bash-exit-7 · status")
             os.write(master_fd, b"\x1b[B\x1b[B")
             read_until(master_fd, child, output, "Tool bash · stdout")
+            read_until(master_fd, child, output, "HIDDEN_BASH_STDOUT_Ω")
             assert "HIDDEN_BASH_STDOUT_Ω" in output.text(), output.text()
             before_copy = bytes(output.raw)
             os.write(master_fd, b"\x1b[15~")
-            drain_for(master_fd, output, 0.1, child)
+            read_until(master_fd, child, output, "Clipboard request sent")
             assert b"\x1b]52;c;" in bytes(output.raw[len(before_copy) :]), (
                 "F5 did not copy the readable bash stdout field"
             )
@@ -3792,6 +3824,7 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
 
             os.write(master_fd, b"\x1b[B" * 6)
             read_until(master_fd, child, output, "Tool bash · result (literal)")
+            read_until(master_fd, child, output, '"exit_code": 7')
             assert '"exit_code": 7' in output.text(), output.text()
             os.write(master_fd, b"\x1b[15~")
             read_until(master_fd, child, output, "Clipboard request sent")
@@ -3807,12 +3840,14 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Tool lookup · id unknown-tool · status")
             os.write(master_fd, b"\x1b[B")
             read_until(master_fd, child, output, "Tool lookup · input")
+            read_until(master_fd, child, output, "HIDDEN_UNKNOWN_INPUT")
             assert "HIDDEN_UNKNOWN_INPUT" in output.text(), output.text()
 
             os.write(master_fd, b"\x06READ_OUTPUT_SENTINEL\r")
             read_until(master_fd, child, output, "Tool read · id read-output · status")
             os.write(master_fd, b"\x1b[B\x1b[B")
             read_until(master_fd, child, output, "Tool read · result")
+            read_until(master_fd, child, output, "READ_OUTPUT_SENTINEL")
             assert "READ_OUTPUT_SENTINEL" in output.text(), output.text()
             assert "stdout" not in output.text(), output.text()
 
@@ -3820,6 +3855,7 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Tool bash · id bash-malformed · status")
             os.write(master_fd, b"\x1b[B\x1b[B")
             read_until(master_fd, child, output, "Tool bash · result")
+            read_until(master_fd, child, output, '{"status":"exited","exit_code":0,"stdout":')
             assert '{"status":"exited","exit_code":0,"stdout":' in output.text()
             assert "Tool bash · stdout" not in output.text()
 
@@ -3827,6 +3863,7 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Tool bash · id bash-unknown-envelope · status")
             os.write(master_fd, b"\x1b[B\x1b[B")
             read_until(master_fd, child, output, "Tool bash · result")
+            read_until(master_fd, child, output, '"status": "future"')
             assert '"status": "future"' in output.text(), output.text()
             assert "Tool bash · stdout" not in output.text()
 
@@ -3834,19 +3871,23 @@ def run_tool_summary_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Tool bash · id bash-truncated · status")
             os.write(master_fd, b"\x1b[B\x1b[B")
             read_until(master_fd, child, output, "Tool bash · stdout")
+            read_until(master_fd, child, output, "120 bytes omitted")
             assert "120 bytes omitted" in output.text(), output.text()
             os.write(master_fd, b"\x1b[B" * 4)
             read_until(master_fd, child, output, "Tool bash · stdout_omitted_bytes")
+            read_until(master_fd, child, output, "120")
             assert "120" in output.text(), output.text()
 
             os.write(master_fd, b"\x06hook denied\r")
             read_until(master_fd, child, output, "Tool bash · id denied-call · status")
+            read_until(master_fd, child, output, "denied")
             assert "denied" in output.text(), output.text()
 
             os.write(master_fd, b"\x06edit.txt\r")
             read_until(master_fd, child, output, "Tool edit · id edit-diff · status")
             os.write(master_fd, b"\x1b[B\x1b[B")
             read_until(master_fd, child, output, "Tool edit · diff")
+            read_until(master_fd, child, output, "... [diff truncated: 2 more lines]")
             assert "... [diff truncated: 2 more lines]" in output.text(), output.text()
 
             os.write(master_fd, b"\x03")
@@ -4423,6 +4464,8 @@ def run_start_error_smoke(args: argparse.Namespace) -> None:
                 read_until(master_fd, child, output, "Ask leg to do anything")
                 os.write(master_fd, b"hello\r")
                 read_until(master_fd, child, output, "Turn not started; the reason is above.")
+                read_until(master_fd, child, output, expected)
+                read_until(master_fd, child, output, "hello")
                 screen = output.text()
                 assert screen_contains(screen, expected), screen
                 assert "hello" in screen, screen
