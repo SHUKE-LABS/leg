@@ -8,6 +8,9 @@ import SwiftUI
 struct ProviderSetupView: View {
     @ObservedObject private var controller: GuestHostController
     private let required: Bool
+    /// Whether the form shows the diagnostics of the host, as the terminal
+    /// screen does.
+    private let showsHostState: Bool
     private let onDismiss: (() -> Void)?
     private let onAbout: (() -> Void)?
 
@@ -17,10 +20,12 @@ struct ProviderSetupView: View {
 
     init(controller: GuestHostController,
          required: Bool,
+         showsHostState: Bool = false,
          onDismiss: (() -> Void)? = nil,
          onAbout: (() -> Void)? = nil) {
         self.controller = controller
         self.required = required
+        self.showsHostState = showsHostState
         self.onDismiss = onDismiss
         self.onAbout = onAbout
         _draft = State(initialValue: controller.providerDraft)
@@ -32,20 +37,22 @@ struct ProviderSetupView: View {
                 Text("Provider setup")
                     .font(.largeTitle.bold())
                 Text(required
-                     ? "Add an Anthropic provider before the guest can start."
-                     : "Replace or clear the provider used by the next launch.")
+                     ? "leg answers through your own Anthropic account. Add its key and a model to start."
+                     : "Replace or clear the provider leg uses.")
                     .font(.headline)
-                if required && !controller.detail.isEmpty {
+                if showsHostState && required && !controller.detail.isEmpty {
                     Text(controller.detail)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .accessibilityIdentifier("guest-status-detail")
                 }
-                Text(controller.state.summary)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("guest-fixture-state")
+                if showsHostState {
+                    Text(controller.state.summary)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("guest-fixture-state")
+                }
                 Text("The API key is stored only in this device's protected Keychain item and is never shown in host diagnostics.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -94,8 +101,8 @@ struct ProviderSetupView: View {
     /// The only provider protocol this host exposes.
     private var providerField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Picker("Provider", selection: $draft.provider) {
-                Text("Anthropic Messages").tag(HostProvider.anthropic)
+            Picker("Protocol", selection: $draft.provider) {
+                Text(verbatim: "Anthropic Messages").tag(HostProvider.anthropic)
             }
             .accessibilityIdentifier("provider-choice")
             fieldError(.provider)
@@ -104,21 +111,27 @@ struct ProviderSetupView: View {
 
     /// A text or secure field with its field-level validation message.
     @ViewBuilder
-    private func textField(_ title: String,
+    private func textField(_ title: LocalizedStringKey,
                            value: Binding<String>,
                            identifier: String,
                            secure: Bool = false,
                            field: ProviderConfigurationField) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if secure {
-                SecureField(title, text: value)
-                    .accessibilityIdentifier(identifier)
-            } else {
-                TextField(title, text: value)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier(identifier)
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .accessibilityHidden(true)
+            Group {
+                if secure {
+                    SecureField("", text: value)
+                } else {
+                    TextField("", text: value)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
             }
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel(title)
+            .accessibilityIdentifier(identifier)
             fieldError(field)
         }
     }

@@ -11,17 +11,17 @@ enum ShortcutInputKind: String, CaseIterable, Codable, Identifiable {
 
     var title: String {
         switch self {
-        case .text: return "Text"
-        case .json: return "JSON"
-        case .file: return "File"
+        case .text: return String(localized: "Text")
+        case .json: return String(localized: "JSON")
+        case .file: return String(localized: "File")
         }
     }
 
     var explanation: String {
         switch self {
-        case .text: return "A bounded text value supplied by the guest."
-        case .json: return "A bounded JSON object supplied by the guest."
-        case .file: return "A file of the guest workspace, handed over through the clipboard."
+        case .text: return String(localized: "A bounded text value supplied by the guest.")
+        case .json: return String(localized: "A bounded JSON object supplied by the guest.")
+        case .file: return String(localized: "A file of the guest workspace, handed over through the clipboard.")
         }
     }
 }
@@ -46,15 +46,15 @@ enum ShortcutRegistrationError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .emptyName:
-            return "Enter the exact name of an existing Shortcut."
+            return String(localized: "Enter the exact name of an existing Shortcut.")
         case .nameTooLong:
-            return "The Shortcut name is too long. Keep it to 256 UTF-8 bytes."
+            return String(localized: "The Shortcut name is too long. Keep it to 256 UTF-8 bytes.")
         case .controlCharacter:
-            return "The Shortcut name cannot contain control characters."
+            return String(localized: "The Shortcut name cannot contain control characters.")
         case .duplicateName:
-            return "That Shortcut name is already registered."
+            return String(localized: "That Shortcut name is already registered.")
         case .invalidStore:
-            return "The saved Shortcut registrations could not be read."
+            return String(localized: "The saved Shortcut registrations could not be read.")
         }
     }
 }
