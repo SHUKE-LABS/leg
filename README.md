@@ -43,6 +43,9 @@ model, and neither is an unknown one.
 | `/help` | Shows the keys |
 | `/quit` or `/exit` | Saves drafts and exits |
 
+Type `@` at the start of a word to list the files of the workspace. More letters
+filter the list, and Enter puts the path in the prompt.
+
 [docs/companion-client.md](docs/companion-client.md) has the details.
 
 ## Install

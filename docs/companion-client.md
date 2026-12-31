@@ -475,6 +475,22 @@ the latest finished turn that has an answer and copies it as F5 does; F7 saves
 it to a file. Before the first turn, `/status` shows the provider and model of
 the environment or the provider file, when they name one.
 
+Typing `@` at the start of the draft or after white space opens a list of the
+workspace files above the composer. More letters filter it by any part of the
+path, in any case; names that start with them come first. Up/Down choose, Tab or
+Enter puts the path in the draft, and Esc closes the list and keeps the text.
+The path is written as `@src/main.rs`, relative to the workspace, or as
+`@"a b/c.txt"` when it has white space. The prompt is sent as written; the model
+reads the file with its own tool. Pasted text and `a@b.c` do not open the list.
+When no file matches, the list says so and Enter sends the prompt.
+
+In a git work tree the list has the tracked files and the new ones that are not
+ignored. Elsewhere, or without git, it has every file outside hidden folders;
+linked folders are not entered. Names with control characters or invalid UTF-8
+are left out. Each `@` reads the files again on a thread of its own. Until that
+ends the list says that it is not complete, and Enter does nothing. It holds at
+most 20,000 files and says so when there are more.
+
 Sending a draft of exactly `/add-dir <path>` adds a directory to the session's
 workspace context instead of sending a prompt. A relative path starts at the
 primary workspace and keeps interior spaces; there is no shell expansion. On

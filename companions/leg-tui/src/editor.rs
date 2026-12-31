@@ -62,6 +62,11 @@ impl ComposerEditor {
         true
     }
 
+    /// Replaces the text from `start` to the cursor, as one edit.
+    pub(super) fn replace_to_cursor(&mut self, start: usize, value: &str) {
+        self.replace(start..self.cursor, value);
+    }
+
     pub(super) fn insert_image_marker(&mut self, marker: char) {
         self.replace(self.cursor..self.cursor, marker.encode_utf8(&mut [0; 4]));
     }

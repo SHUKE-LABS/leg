@@ -1,6 +1,7 @@
 mod attachments;
 mod commands;
 mod editor;
+mod files;
 mod host_attachments;
 mod provider_settings;
 mod sanitize;
@@ -35,6 +36,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use editor::{ComposerEditor, normalize_paste};
+use files::{FileList, FileSource};
 use host_attachments::HostAttachmentInbox;
 use leg_ui_client::{
     AttachmentRef, CatalogRunState, CatalogSession, CatalogTurn, ContentBlock, DirectoryAddition,
@@ -86,6 +88,7 @@ const ADD_DIR_USAGE: &str =
 const MAX_STARTUP_ERROR_CHARS: usize = 240;
 /// Leaves room for the rest of the message in an 80-column footer.
 const MAX_UNKNOWN_COMMAND_WIDTH: usize = 14;
+const MAX_FILE_LIST_ROWS: usize = 8;
 static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -160,7 +163,7 @@ fn print_help() {
          New sessions use the directory leg-tui was launched from as their workspace.\n\
          Review the first-run warning, then compose a prompt. `/add-dir <path>` adds a\n\
          directory to the session's workspace context for later turns; `/` lists every\n\
-         command.\n\
+         command, and `@` lists the files of the workspace.\n\
          Enter sends. Alt-Enter/Ctrl-J insert a newline. Esc stops a running turn.\n\
          Up brings back the last prompt. `?` in an empty composer shows the keys.\n\
          Ctrl-C stops a running turn or exits when idle.\n\
@@ -199,6 +202,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         app.begin_turn_message_cycle();
         let received_turn_messages = app.receive_turn_messages(MAX_TURN_MESSAGES_PER_CYCLE);
         if received_turn_messages > 0 {
+            redraw.request();
+        }
+        if app.file_list.as_mut().is_some_and(FileList::receive) {
             redraw.request();
         }
         if let Some(signal) = signals.take() {
@@ -518,6 +524,10 @@ struct App {
     /// The selected row of the command list, while it is open. The composer
     /// text is its filter.
     command_list: Option<usize>,
+    /// The list of workspace files, while `@` has it open. The draft from the
+    /// `@` to the cursor is its filter.
+    file_list: Option<FileList>,
+    file_source: FileSource,
     stop_chooser_open: bool,
     stop_targets: Vec<StopTarget>,
     stop_picker_index: usize,
@@ -1102,6 +1112,8 @@ impl App {
             show_status: false,
             palette: None,
             command_list: None,
+            file_list: None,
+            file_source: Arc::new(files::scan),
             stop_chooser_open: false,
             stop_targets: Vec::new(),
             stop_picker_index: 0,
@@ -2417,6 +2429,7 @@ impl App {
             && !self.show_help
             && !self.show_status
             && self.command_list.is_none()
+            && self.file_list.is_none()
             && !self.stop_chooser_open
             && self.palette.is_none()
             && self.attachment_chooser.is_none()
@@ -2470,6 +2483,9 @@ impl App {
         }
         if self.command_list.is_some() {
             return Some("↑/↓ move · Tab complete · Enter run · Esc close".to_string());
+        }
+        if self.file_list.is_some() {
+            return Some("↑/↓ move · Tab/Enter insert · Esc close".to_string());
         }
         let detail = self
             .terminal_detail
@@ -2986,6 +3002,7 @@ impl App {
             self.show_status = false;
             self.palette = None;
             self.command_list = None;
+            self.file_list = None;
             self.attachment_chooser = None;
             self.handle_ctrl_c();
             return;
@@ -3164,9 +3181,17 @@ impl App {
         if self.command_list.is_some() && self.handle_command_list_key(key) {
             return;
         }
+        if self.file_list.is_some() && self.handle_file_list_key(key) {
+            return;
+        }
         let opens_list = self.composer.text().is_empty() && key.code == KeyCode::Char('/');
         let filter = self.composer.text().to_string();
+        let cursor = self.composer.cursor();
         self.handle_composer_key(key);
+        if key.code == KeyCode::Char('@') && self.composer.cursor() == cursor + 1 {
+            self.open_file_list(cursor);
+        }
+        self.filter_file_list();
         if opens_list && self.composer.text() == "/" {
             self.command_list = Some(0);
         } else if self.command_list.is_some() {
@@ -3211,6 +3236,74 @@ impl App {
                     Some(command) if command.argument.is_empty() => self.run_command(command),
                     Some(command) => self.complete_command(command),
                     None => self.submit(),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Opens the file list for the `@` just typed at `start`, when that is the
+    /// start of a word.
+    fn open_file_list(&mut self, start: usize) {
+        let starts_word = self.composer.text()[..start]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
+        if starts_word && let Some(workspace) = self.workspace.clone() {
+            let source = Arc::clone(&self.file_source);
+            self.file_list = Some(FileList::open(start, workspace, source));
+        }
+    }
+
+    /// Filters the file list by the draft, and closes it when the cursor left
+    /// the word of the `@` or something else opened.
+    fn filter_file_list(&mut self) {
+        let Some(start) = self.file_list.as_ref().map(|list| list.start) else {
+            return;
+        };
+        let query = self
+            .composer
+            .text()
+            .get(start..self.composer.cursor())
+            .and_then(|word| word.strip_prefix('@'))
+            .filter(|query| !query.contains(char::is_whitespace))
+            .map(str::to_string);
+        let composing =
+            self.screen == Screen::Conversation && !self.show_help && self.palette.is_none();
+        match (query, self.file_list.as_mut()) {
+            (Some(query), Some(list)) if composing => list.set_query(query),
+            _ => self.file_list = None,
+        }
+    }
+
+    /// Handles the keys of the open file list. The other keys edit the draft,
+    /// which filters it.
+    fn handle_file_list_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers != KeyModifiers::NONE || self.terminal_too_small() {
+            return false;
+        }
+        let Some(list) = self.file_list.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.file_list = None;
+                self.status = "Composer focused".to_string();
+            }
+            KeyCode::Up | KeyCode::Down => list.move_selection(key.code == KeyCode::Down),
+            KeyCode::Tab | KeyCode::Enter => {
+                if let Some(path) = list.selected_file() {
+                    let mention = format!("{} ", files::mention(path));
+                    let start = list.start;
+                    self.file_list = None;
+                    self.composer.replace_to_cursor(start, &mention);
+                    self.mark_active_draft_edited(true);
+                    self.status = "Ready".to_string();
+                } else if key.code == KeyCode::Enter && !list.is_reading() {
+                    // While the files are read, Enter would send half a path.
+                    self.file_list = None;
+                    self.submit();
                 }
             }
             _ => return false,
@@ -3317,8 +3410,9 @@ impl App {
         }
         match key.code {
             KeyCode::Esc if self.inspector_open => self.inspector_open = false,
-            // The list leaves the keys of a frame that is too small to show it.
+            // The lists leave the keys of a frame that is too small to show them.
             KeyCode::Esc if self.command_list.is_some() => self.command_list = None,
+            KeyCode::Esc if self.file_list.is_some() => self.file_list = None,
             KeyCode::Esc => self.stop_with_esc(),
             KeyCode::F(1) => self.show_help = true,
             KeyCode::F(2) => self.begin_palette(),
@@ -3443,6 +3537,7 @@ impl App {
 
     fn handle_paste(&mut self, pasted: &str) {
         self.command_list = None;
+        self.file_list = None;
         if self.host_attachments.is_some()
             && let Some(notice) = host_attachments::parse_notice(pasted)
         {
@@ -5906,7 +6001,7 @@ fn provider_notices(app: &App) -> Vec<String> {
 /// whole list fits the 22 rows a 24-row frame leaves inside its border.
 const NARROW_HELP: [&str; 22] = [
     "Enter send · Alt-Enter/Ctrl-J newline",
-    "/ on an empty line lists the commands",
+    "/ on an empty line: commands · @ lists files",
     "Esc/Ctrl-C stop a turn · Ctrl-C exit when idle",
     "Up/Down draft line, or previous/next prompt",
     "PageUp/PageDown scroll · Ctrl-End newest",
@@ -6340,7 +6435,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
                     "Up/Down move by line; in an empty or recalled draft they show the previous/next prompt.",
                 ),
                 Line::from(
-                    "Left/Right move · Home/End line · Backspace/Delete remove · Ctrl-Z/Y undo/redo.",
+                    "Left/Right move · Home/End line · Backspace/Delete remove · Ctrl-Z/Y undo/redo · @ lists files.",
                 ),
                 Line::from(
                     "PageUp/Down browse transcript rows · Ctrl-End follows the tail · Esc closes the current overlay.",
@@ -6397,6 +6492,9 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     } else {
         if let Some(selected) = app.command_list {
             draw_command_list(frame, app, selected, chunks[2]);
+        }
+        if let Some(list) = &app.file_list {
+            draw_file_list(frame, app, list, chunks[2]);
         }
         let visible_row = cursor_row.saturating_sub(composer_scroll);
         let x = chunks[2]
@@ -6527,6 +6625,45 @@ fn draw_command_list(frame: &mut Frame<'_>, app: &App, selected: usize, composer
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines).block(titled_block(frame.area(), area, "Commands")),
+        area,
+    );
+}
+
+/// The file list, on top of the conversation and against the composer. A long
+/// path keeps its end, where the name is.
+fn draw_file_list(frame: &mut Frame<'_>, app: &App, list: &FileList, composer: Rect) {
+    let notes = list.notes();
+    let rows = (composer.y as usize)
+        .saturating_sub(2 + notes.len())
+        .clamp(1, MAX_FILE_LIST_ROWS);
+    let first = (list.selected + 1).saturating_sub(rows);
+    let width = composer.width.saturating_sub(4) as usize;
+    let mut lines = (first..first + rows)
+        .map_while(|row| Some((row, list.file(row)?)))
+        .map(|(row, path)| {
+            let marker = if row == list.selected { ">" } else { " " };
+            let line = Line::from(format!("{marker} {}", tail_to_width(path, width)));
+            if row == list.selected && app.use_color {
+                line.style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>();
+    lines.extend(notes.into_iter().map(Line::from));
+    let height = (lines.len() as u16 + 2).min(composer.y);
+    let area = Rect {
+        y: composer.y - height,
+        height,
+        ..composer
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(titled_block(frame.area(), area, "Files")),
         area,
     );
 }
@@ -10264,7 +10401,7 @@ mod command_tests {
         draw_terminal,
     };
 
-    fn screen(app: &mut App, columns: u16) -> String {
+    pub(super) fn screen(app: &mut App, columns: u16) -> String {
         app.set_terminal_size(columns, 24);
         let mut terminal =
             Terminal::new(TestBackend::new(columns, 24)).expect("test terminal opens");
@@ -10289,7 +10426,7 @@ mod command_tests {
             .join(" ")
     }
 
-    fn type_text(app: &mut App, text: &str) {
+    pub(super) fn type_text(app: &mut App, text: &str) {
         for character in text.chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
@@ -10313,7 +10450,7 @@ mod command_tests {
 
     /// An app whose sends reach the catalog and then fail, so that a send is
     /// seen as `start_error` and no `leg` runs.
-    fn unstartable(name: &str) -> Fixture {
+    pub(super) fn unstartable(name: &str) -> Fixture {
         let mut fixture = fixture(name);
         let missing = fixture.workspace.join("no-such-leg");
         fixture.app.catalog = super::SessionCatalog::open(super::SessionCatalogConfig {
@@ -10325,7 +10462,7 @@ mod command_tests {
         fixture
     }
 
-    fn assert_not_sent(app: &App) {
+    pub(super) fn assert_not_sent(app: &App) {
         assert!(app.transcript.is_empty() && app.start_error.is_none());
         assert!(!app.turn_status.is_active());
     }
@@ -11687,6 +11824,280 @@ mod composer_key_tests {
             "?/F1 this help",
         ] {
             assert!(narrow.contains(text), "{text:?} is not in {narrow}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_list_tests {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use crossterm::event::KeyCode;
+
+    use super::command_tests::{assert_not_sent, screen, type_text, unstartable};
+    use super::files::{FileList, FileScan};
+    use super::image_draft_tests::{Fixture, fixture, key};
+    use super::{App, ESC_STOPS_TURN, TurnStatus};
+
+    /// A fixture whose workspace has these files, as the source gives them.
+    fn listing(name: &str, files: &[&str]) -> Fixture {
+        let mut fixture = unstartable(name);
+        set_files(&mut fixture.app, files, true);
+        fixture
+    }
+
+    fn set_files(app: &mut App, files: &[&str], complete: bool) {
+        let files = files
+            .iter()
+            .map(|file| file.to_string())
+            .collect::<Vec<_>>();
+        app.file_source = Arc::new(move |_, _| FileScan {
+            files: files.clone(),
+            complete,
+        });
+    }
+
+    /// Waits for the scan as the main loop does.
+    fn receive(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !app.file_list.as_mut().expect("the list is open").receive() {
+            assert!(Instant::now() < deadline, "the scan did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(key(code));
+    }
+
+    fn selected(app: &App) -> Option<&str> {
+        app.file_list.as_ref().and_then(FileList::selected_file)
+    }
+
+    #[test]
+    fn a_file_of_the_workspace_is_listed_and_enter_puts_it_in_the_draft() {
+        let mut fixture = unstartable("file-list");
+        std::fs::create_dir(fixture.workspace.join("src")).unwrap();
+        std::fs::write(fixture.workspace.join("src/main.rs"), "").unwrap();
+        std::fs::write(fixture.workspace.join("other"), "").unwrap();
+        let app = &mut fixture.app;
+        type_text(app, "@mai");
+        receive(app);
+        for columns in [80, 48] {
+            let shown = screen(app, columns);
+            assert!(shown.contains("> src/main.rs"), "{shown}");
+            assert!(!shown.contains("other"), "{shown}");
+        }
+        press(app, KeyCode::Enter);
+        assert_eq!(app.composer.text(), "@src/main.rs ");
+        assert!(app.file_list.is_none());
+        assert_not_sent(app);
+
+        // The path is one edit.
+        app.composer.undo();
+        assert_eq!(app.composer.text(), "@mai");
+    }
+
+    #[test]
+    fn the_keys_choose_and_only_the_word_before_the_cursor_is_replaced() {
+        let mut fixture = listing("file-keys", &["a b/one.txt", "two.txt"]);
+        let app = &mut fixture.app;
+        type_text(app, "read now");
+        for _ in 0..3 {
+            press(app, KeyCode::Left);
+        }
+        type_text(app, "@");
+        receive(app);
+        press(app, KeyCode::Up);
+        assert_eq!(selected(app), Some("a b/one.txt"));
+        press(app, KeyCode::Down);
+        press(app, KeyCode::Down);
+        assert_eq!(selected(app), Some("two.txt"));
+        type_text(app, "ONE");
+        press(app, KeyCode::Tab);
+        assert_eq!(app.composer.text(), "read @\"a b/one.txt\" now");
+        assert_not_sent(app);
+    }
+
+    #[test]
+    fn only_an_at_sign_typed_at_the_start_of_a_word_opens_the_list() {
+        let mut fixture = listing("file-open", &["b.c"]);
+        let app = &mut fixture.app;
+        type_text(app, "a@b.c");
+        assert!(app.file_list.is_none());
+        for pasted in ["@", " @b"] {
+            app.composer.clear();
+            app.handle_paste(pasted);
+            assert!(app.file_list.is_none(), "{pasted:?}");
+        }
+        for before in ["", "see ", "line\n"] {
+            app.composer.set_text(before.to_string());
+            type_text(app, "@");
+            assert!(app.file_list.is_some(), "{before:?}");
+            app.handle_paste("b");
+            assert!(app.file_list.is_none(), "a paste closes it");
+        }
+    }
+
+    #[test]
+    fn the_list_closes_when_the_cursor_leaves_the_word() {
+        let mut fixture = listing("file-close", &["one"]);
+        let app = &mut fixture.app;
+        for code in [
+            KeyCode::Char(' '),
+            KeyCode::Backspace,
+            KeyCode::Home,
+            KeyCode::F(1),
+            KeyCode::F(2),
+            KeyCode::F(3),
+        ] {
+            let mut fixture = listing("file-close-key", &["one"]);
+            let app = &mut fixture.app;
+            type_text(app, "@");
+            press(app, code);
+            assert!(app.file_list.is_none(), "{code:?}");
+        }
+
+        type_text(app, "@on");
+        press(app, KeyCode::Esc);
+        assert!(app.file_list.is_none());
+        assert_eq!(app.composer.text(), "@on");
+        type_text(app, "e");
+        assert!(app.file_list.is_none(), "Esc closes it for this word");
+    }
+
+    #[test]
+    fn with_no_match_the_list_says_so_and_enter_sends() {
+        let mut fixture = listing("file-no-match", &["one"]);
+        let app = &mut fixture.app;
+        type_text(app, "ask @bob");
+        receive(app);
+        for columns in [80, 48] {
+            assert!(screen(app, columns).contains("No file matches."));
+        }
+        press(app, KeyCode::Tab);
+        assert_eq!(app.composer.text(), "ask @bob");
+        assert!(app.start_error.is_none());
+        press(app, KeyCode::Enter);
+        assert!(app.file_list.is_none());
+        assert!(app.start_error.is_some(), "the prompt was sent");
+    }
+
+    #[test]
+    fn typing_goes_on_during_a_slow_scan() {
+        let mut fixture = unstartable("file-slow");
+        let app = &mut fixture.app;
+        let (finish, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        app.file_source = Arc::new(move |_: &Path, _: &dyn Fn() -> bool| {
+            let _ = gate.lock().unwrap().recv();
+            FileScan {
+                files: (0..20_000).map(|file| format!("dir/{file}.txt")).collect(),
+                complete: false,
+            }
+        });
+        type_text(app, "@123");
+        for columns in [80, 48] {
+            let shown = screen(app, columns);
+            assert!(shown.contains("@123"), "{shown}");
+            assert!(shown.contains("not complete yet"), "{shown}");
+        }
+        // Enter does not send half a path.
+        press(app, KeyCode::Enter);
+        assert_eq!(app.composer.text(), "@123");
+        assert!(app.file_list.is_some());
+        assert_not_sent(app);
+
+        type_text(app, "45");
+        finish.send(()).unwrap();
+        receive(app);
+        for columns in [80, 48] {
+            let shown = screen(app, columns);
+            assert!(shown.contains("> dir/12345.txt"), "{shown}");
+            let note = "Not complete: only the first 20000 files.";
+            assert!(shown.contains(note), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_closed_list_ends_its_scan() {
+        let mut fixture = fixture("file-cancel");
+        let app = &mut fixture.app;
+        let (sender, ended) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        app.file_source = Arc::new(move |_: &Path, wanted: &dyn Fn() -> bool| {
+            while wanted() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = sender.lock().unwrap().send(());
+            FileScan::default()
+        });
+        type_text(app, "@");
+        press(app, KeyCode::Esc);
+        ended
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the scan ends");
+    }
+
+    #[test]
+    fn the_selection_and_the_end_of_a_long_path_stay_on_the_screen() {
+        let deep = "folder/".repeat(20);
+        let files = (10..40)
+            .map(|file| format!("{deep}{file}.txt"))
+            .collect::<Vec<_>>();
+        let files = files.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut fixture = listing("file-window", &files);
+        let app = &mut fixture.app;
+        set_files(app, &files, false);
+        // The composer at its full height leaves the fewest rows.
+        app.composer.set_text("one\ntwo\nthree\nfour\n".to_string());
+        type_text(app, "@");
+        receive(app);
+        for file in 10..40 {
+            for columns in [80, 48] {
+                let shown = screen(app, columns);
+                let row = shown
+                    .lines()
+                    .find(|row| row.contains("> "))
+                    .unwrap_or_else(|| panic!("no selection in\n{shown}"));
+                assert!(row.contains(&format!("/{file}.txt")), "{shown}");
+                for text in ["Files", "Not complete: only", "Composer", "Esc close"] {
+                    assert!(shown.contains(text), "{text:?} is not in\n{shown}");
+                }
+            }
+            press(app, KeyCode::Down);
+        }
+    }
+
+    #[test]
+    fn during_a_turn_esc_closes_the_list_before_it_stops_the_turn() {
+        let mut fixture = listing("file-turn", &["one"]);
+        let app = &mut fixture.app;
+        app.turn_status = TurnStatus::Running;
+        type_text(app, "@");
+        receive(app);
+        assert!(!screen(app, 80).contains(ESC_STOPS_TURN));
+        press(app, KeyCode::Esc);
+        assert_eq!(app.turn_status, TurnStatus::Running);
+        assert!(screen(app, 80).contains(ESC_STOPS_TURN));
+        app.composer.clear();
+        type_text(app, "@");
+        receive(app);
+        press(app, KeyCode::Enter);
+        assert_eq!(app.composer.text(), "@one ");
+        assert!(app.active_draft_edited);
+    }
+
+    #[test]
+    fn the_help_names_the_at_sign() {
+        let mut fixture = fixture("file-help");
+        let app = &mut fixture.app;
+        app.show_help = true;
+        for columns in [120, 80, 48] {
+            let shown = screen(app, columns);
+            assert!(shown.contains("@ lists files"), "{shown}");
         }
     }
 }
