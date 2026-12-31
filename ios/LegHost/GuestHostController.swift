@@ -1,6 +1,9 @@
 import Foundation
 import UIKit
 import WebKit
+#if DEBUG
+import notify
+#endif
 
 /// The phases the guest host goes through.
 enum GuestHostPhase: Equatable {
@@ -105,12 +108,11 @@ struct HostLaunchOptions {
     var unsupportedArchitecture = false
     /// Whether the run reports the container as too small for the import.
     var lowStorage = false
-    /// Whether the start of the guest takes `slowStartDelay` longer.
+    /// Whether the start of the guest waits for a `SlowStartHold`.
     ///
-    /// The control is DEBUG-only: a test needs time to type while the guest
-    /// starts, and a fast Mac starts it in a few seconds.
+    /// The control is DEBUG-only: a test types while the guest starts, and
+    /// neither a fast Mac nor a slow one may decide what comes first.
     var slowStart = false
-    static let slowStartDelay: TimeInterval = 20
     /// Whether the run resets the state of the fixture.
     var fixtureReset = false
     /// Whether the start directory of the session is missing.
@@ -568,6 +570,54 @@ struct FixtureResetControl {
     }
 }
 
+#if DEBUG
+/// Holds the start of the guest until a UI test releases it.
+///
+/// The test runs in another process of the same simulator, so the release is
+/// a Darwin notification. One release counts for every later wait.
+@MainActor
+final class SlowStartHold {
+    /// The notification that releases the hold. `ChatUITests` posts the same
+    /// name.
+    static let releaseName = "com.shukelabs.leg.slow-start.release"
+    /// The time after which a start without a release goes on.
+    static let limit: TimeInterval = 120
+
+    private let token: Int32
+    private var isReleased = false
+
+    /// Registers for the release. Only a post after this call counts.
+    init(name: String = SlowStartHold.releaseName) {
+        var token: Int32 = -1
+        notify_register_check(name, &token)
+        // The first check of a token reports a post that did not happen.
+        var ignored: Int32 = 0
+        notify_check(token, &ignored)
+        self.token = token
+    }
+
+    deinit {
+        notify_cancel(token)
+    }
+
+    /// Waits for the release, but not longer than `limit`, and returns
+    /// whether it came. A cancelled wait throws, even after a release.
+    @discardableResult
+    func wait(limit: TimeInterval = SlowStartHold.limit) async throws -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + limit
+        while true {
+            try Task.checkCancellation()
+            var posted: Int32 = 0
+            notify_check(token, &posted)
+            if posted != 0 { isReleased = true }
+            if isReleased { return true }
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+}
+#endif
+
 /// The guest host: it provisions the pinned root, boots the vendored iSH
 /// runtime and keeps the terminal in sync with the guest.
 @MainActor
@@ -635,6 +685,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 #if DEBUG
     /// The bounded DEBUG-only host resize loop used by the tty lock regression.
     private var resizeRaceTask: Task<Void, Never>?
+    /// The hold of a slow start. It is made with the host, so it exists before
+    /// the first screen a test can act on.
+    private let slowStartHold: SlowStartHold?
 #endif
     private var terminalReady = false
     /// The output the guest produced before the terminal was ready. It is
@@ -773,8 +826,12 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     ]
 
     init(launchOptions: HostLaunchOptions? = nil) {
+        let launchControls = launchOptions ?? HostLaunchOptions.current()
         fixedOptions = launchOptions
-        options = launchOptions ?? HostLaunchOptions.current()
+        options = launchControls
+        #if DEBUG
+        slowStartHold = launchControls.slowStart ? SlowStartHold() : nil
+        #endif
         super.init()
     }
 
@@ -1010,9 +1067,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             try resetGuestRootIfRequested()
             phase = .provisioning
             detail = "Verifying the pinned guest inputs"
-            if options.slowStart {
-                try await Task.sleep(nanoseconds: UInt64(HostLaunchOptions.slowStartDelay * 1_000_000_000))
-            }
+            #if DEBUG
+            try await slowStartHold?.wait()
+            #endif
             guard let pins else {
                 throw HostPreflightDiagnostic.runtimeFilesMissing
             }
