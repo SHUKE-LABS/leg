@@ -500,7 +500,9 @@ remain silent between received chunks.
 (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`), defaulting to
 `high`. Leg maps the level through a built-in model capability table and
 clamps unsupported levels down to the nearest supported level; it never raises
-the requested level. `off` omits thinking/reasoning fields. For budget-style
+the requested level. `off` omits thinking/reasoning fields. The `gpt-6` models
+on `openai-responses` use their own default level unless `LEG_THINKING` or
+`LEG_THINKING_MAP` is set. For budget-style
 models, at least 1,024 output tokens remain available for the visible answer.
 For Anthropic's current Claude family, `opus`, `sonnet`, and `haiku` are
 recognized aliases; a trailing `[1m]` is ignored for capability lookup. The
@@ -526,7 +528,8 @@ blank; `%APPDATA%\leg\` on Windows.
 ```
 
 `provider` takes the values of `LEG_PROVIDER`. It and `api_key` are required;
-the other three have the same defaults as their environment variables.
+the other three have the same defaults as their environment variables, so
+`openai-chat-completions` needs `model`.
 
 The provider, the key and the base URL always come from the same place:
 
@@ -543,7 +546,9 @@ file that is not valid, or has a field not shown above, is an error too. These
 errors name the file and the fix, never the key.
 
 `leg-tui` writes the file from its **Provider settings** screen (F2), which
-asks for the provider, the base URL, the model and the API key. The screen
+asks for the provider, the base URL, the model and the API key. The providers
+are Anthropic, OpenAI (`openai-responses`) and Another server
+(`openai-chat-completions`), which needs a model. The screen
 shows only dots for the key; the key is never in a trail or in an export. It
 appears at the first start when neither the environment nor the file holds a
 credential.
@@ -682,15 +687,20 @@ Anthropic Messages remains the default provider. OpenAI-compatible endpoints
 can use either streamed wire protocol:
 
 ```
-LEG_PROVIDER=openai-chat-completions OPENAI_API_KEY=sk-... leg ask "hello"
 LEG_PROVIDER=openai-responses OPENAI_API_KEY=sk-... leg ask "hello"
+LEG_PROVIDER=openai-chat-completions OPENAI_API_KEY=... \
+  OPENAI_BASE_URL=https://server.example/v1 LEG_MODEL=their-model leg ask "hello"
 ```
 
 Both OpenAI protocols share `OPENAI_API_KEY` and `OPENAI_BASE_URL`
 (`https://api.openai.com/v1` by default). `OPENAI_BASE_URL` may name the API
 root or end in `/v1`; leg appends the selected endpoint. `LEG_MODEL` is passed
-through unchanged and defaults to `gpt-4.1-mini` for these protocols. OpenAI
-credentials and base URL are independent of the Anthropic settings.
+through unchanged. OpenAI credentials and base URL are independent of the
+Anthropic settings.
+
+Use `openai-responses` for OpenAI; its default model is `gpt-6.2-sol`.
+`openai-chat-completions` is for other servers. It has no default model, so
+without `LEG_MODEL` leg stops with a configuration error.
 
 The Responses protocol also accepts two optional settings:
 

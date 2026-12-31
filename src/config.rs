@@ -34,8 +34,11 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// Default Anthropic model id when `LEG_MODEL` is unset.
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 
-/// Default model id used by either OpenAI wire protocol when `LEG_MODEL` is unset.
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4.1-mini";
+/// Default model id of the OpenAI Responses protocol when `LEG_MODEL` is unset.
+///
+/// Chat Completions has no default: OpenAI limits tools there for its current
+/// models, and the other servers that speak it have model names of their own.
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
 
 /// Default request-phase and buffered-body timeout in seconds when
 /// `LEG_TIMEOUT_SECS` is unset.
@@ -399,13 +402,13 @@ impl LegConfig {
                 resolve_credential(&lookup)?,
                 non_empty(lookup("ANTHROPIC_BASE_URL"))
                     .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
-                DEFAULT_MODEL,
+                Some(DEFAULT_MODEL),
             ),
             Provider::OpenAiChatCompletions | Provider::OpenAiResponses => (
                 resolve_openai_credential(&lookup)?,
                 non_empty(lookup("OPENAI_BASE_URL"))
                     .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string()),
-                DEFAULT_OPENAI_MODEL,
+                (provider == Provider::OpenAiResponses).then_some(DEFAULT_OPENAI_MODEL),
             ),
         };
         let openai_responses_url = non_empty(lookup("OPENAI_RESPONSES_URL"));
@@ -415,7 +418,13 @@ impl LegConfig {
                 "LEG_OPENAI_FLAVOR=chatgpt requires LEG_PROVIDER=openai-responses, got LEG_PROVIDER=openai-chat-completions".to_string(),
             ));
         }
-        let model = non_empty(lookup("LEG_MODEL")).unwrap_or_else(|| default_model.to_string());
+        let model = non_empty(lookup("LEG_MODEL"))
+            .or_else(|| default_model.map(str::to_string))
+            .ok_or_else(|| {
+                LegError::Config(
+                    "openai-chat-completions has no default model: set LEG_MODEL, or use the provider openai-responses for OpenAI".to_string(),
+                )
+            })?;
 
         let thinking = ThinkingConfig::resolve(
             provider,
@@ -1467,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_protocols_use_their_shared_defaults() {
+    fn openai_responses_uses_the_openai_defaults() {
         let cfg = LegConfig::from_lookup(lookup_from(&[
             ("LEG_PROVIDER", "openai-responses"),
             ("OPENAI_API_KEY", "openai-secret"),
@@ -1476,7 +1485,24 @@ mod tests {
 
         assert_eq!(cfg.provider, Provider::OpenAiResponses);
         assert_eq!(cfg.base_url, DEFAULT_OPENAI_BASE_URL);
-        assert_eq!(cfg.model, DEFAULT_OPENAI_MODEL);
+        assert_eq!(cfg.model, "gpt-6.2-sol");
+        assert_eq!(cfg.thinking.request(cfg.max_tokens), None);
+    }
+
+    #[test]
+    fn chat_completions_without_a_model_is_a_config_error() {
+        for model in [None, Some(" ")] {
+            let mut pairs = vec![
+                ("LEG_PROVIDER", "openai-chat-completions"),
+                ("OPENAI_API_KEY", "openai-secret"),
+            ];
+            pairs.extend(model.map(|model| ("LEG_MODEL", model)));
+            let error = LegConfig::from_lookup(lookup_from(&pairs)).unwrap_err();
+            assert!(matches!(error, LegError::Config(_)));
+            let message = error.to_string();
+            assert!(message.contains("LEG_MODEL"), "{message}");
+            assert!(message.contains("openai-responses"), "{message}");
+        }
     }
 
     #[test]
@@ -1510,6 +1536,7 @@ mod tests {
         let cfg = LegConfig::from_lookup(lookup_from(&[
             ("LEG_PROVIDER", "openai-chat-completions"),
             ("OPENAI_API_KEY", "openai-secret"),
+            ("LEG_MODEL", "custom-model"),
             ("LEG_OPENAI_FLAVOR", "api"),
         ]))
         .expect("api flavor is valid for Chat Completions");

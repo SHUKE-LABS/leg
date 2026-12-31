@@ -5448,6 +5448,10 @@ fn draw_provider_settings(frame: &mut Frame<'_>, app: &App) {
         if app.provider_field == field {
             value.push('▏');
         }
+        // The narrow hint has no room for these keys.
+        if narrow && field == ProviderField::Provider {
+            value.push_str(" · ↑/↓ changes it");
+        }
         lines.push(Line::from(format!(
             "{:<width$}{}",
             label,
@@ -10291,6 +10295,89 @@ mod provider_settings_tests {
             assert!(screen.contains("Base URL"), "{columns}x{rows}: {screen}");
             assert!(screen.contains("Enter saves"), "{columns}x{rows}: {screen}");
             assert!(!screen.contains("sk-sized"), "{columns}x{rows}: {screen}");
+        }
+    }
+
+    #[test]
+    fn one_press_of_down_selects_openai() {
+        let root = root("down");
+        let mut app = open_app(&root);
+        app.screen = Screen::Conversation;
+        app.begin_provider_setup();
+        app.handle_key(key(KeyCode::Down));
+        let screen = rendered(&mut app, 80, 24);
+        assert!(screen.contains("Provider   OpenAI "), "{screen}");
+        type_text(&mut app, "sk-openai-only");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            app.screen == Screen::Conversation,
+            "{}",
+            app.provider_notice
+        );
+        let saved = app
+            .provider_state
+            .saved_settings()
+            .expect("the settings were saved");
+        assert_eq!(saved.provider, "openai-responses");
+        assert_eq!(saved.model, None);
+    }
+
+    #[test]
+    fn another_server_without_a_model_is_refused_and_nothing_is_written() {
+        let root = root("no-model");
+        let mut app = open_app(&root);
+        app.screen = Screen::Conversation;
+        app.begin_provider_setup();
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        type_text(&mut app, "sk-another-server");
+        focus_field(&mut app, ProviderField::Model);
+        type_text(&mut app, " ");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.screen == Screen::ProviderSettings);
+        for (columns, rows) in [(48, 24), (80, 24)] {
+            let screen = rendered(&mut app, columns, rows);
+            assert!(
+                folded(&screen).contains("Anotherserverneedsamodel"),
+                "{columns}x{rows}: {screen}"
+            );
+        }
+        let path = app
+            .provider_state
+            .path
+            .clone()
+            .expect("the file has a path");
+        assert!(!path.exists());
+
+        type_text(&mut app, "their-model");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            app.screen == Screen::Conversation,
+            "{}",
+            app.provider_notice
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_narrow_screen_names_the_keys_that_change_the_provider() {
+        let root = root("narrow-provider");
+        let mut app = open_app(&root);
+        app.screen = Screen::Conversation;
+        app.begin_provider_setup();
+        focus_field(&mut app, ProviderField::Provider);
+        for label in ["Anthropic", "OpenAI", "Another server"] {
+            let screen = rendered(&mut app, 48, 24);
+            for text in [
+                format!("Provider   {label}▏ · ↑/↓ changes it").as_str(),
+                "Base URL",
+                "Model",
+                "API key",
+                "Enter saves · Esc leaves · Tab next field",
+            ] {
+                assert!(screen.contains(text), "{text}: {screen}");
+            }
+            app.handle_key(key(KeyCode::Down));
         }
     }
 

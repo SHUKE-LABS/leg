@@ -139,7 +139,16 @@ impl ThinkingConfig {
         raw_level: Option<String>,
         raw_map: Option<String>,
     ) -> Result<Self> {
-        let requested = ThinkingLevel::parse(raw_level.as_deref().unwrap_or("high"))?;
+        // Without a setting of the person, these models use their own default.
+        let default_level = if raw_map.is_none()
+            && provider == Provider::OpenAiResponses
+            && model.starts_with(GPT_6_PREFIX)
+        {
+            "off"
+        } else {
+            "high"
+        };
+        let requested = ThinkingLevel::parse(raw_level.as_deref().unwrap_or(default_level))?;
         let overrides = parse_map(raw_map)?;
         Self::resolve_with(provider, model, requested, overrides)
     }
@@ -308,6 +317,13 @@ const OPENAI_EFFORT_LEVELS: &[ThinkingLevel] = &[
     ThinkingLevel::Medium,
     ThinkingLevel::High,
 ];
+/// The GPT-6 models refuse `none` and `minimal`.
+const GPT_6_EFFORT_LEVELS: &[ThinkingLevel] = &[
+    ThinkingLevel::Low,
+    ThinkingLevel::Medium,
+    ThinkingLevel::High,
+];
+const GPT_6_PREFIX: &str = "gpt-6";
 const BUDGET_LEVELS: &[ThinkingLevel] = &[
     ThinkingLevel::Minimal,
     ThinkingLevel::Low,
@@ -514,6 +530,15 @@ const MODEL_CAPABILITIES: &[ModelCapability] = &[
         image_input: ImageInputCapability::Supported,
         // 400K tokens: https://developers.openai.com/api/docs/models/gpt-5
         context_window_tokens: Some(400_000),
+    },
+    ModelCapability {
+        provider: Provider::OpenAiResponses,
+        prefix: GPT_6_PREFIX,
+        encoding: ThinkingEncoding::Effort,
+        supported: GPT_6_EFFORT_LEVELS,
+        image_input: ImageInputCapability::Supported,
+        // 1,050,000 tokens: https://developers.openai.com/api/docs/models/gpt-6.2-sol
+        context_window_tokens: Some(1_050_000),
     },
     ModelCapability {
         provider: Provider::OpenAiChatCompletions,
@@ -765,6 +790,32 @@ mod tests {
     }
 
     #[test]
+    fn gpt_6_sends_an_effort_only_when_the_person_sets_one() {
+        for (level, map, effort) in [
+            (None, None, None),
+            (Some("off"), None, None),
+            (Some("minimal"), None, None),
+            (Some("low"), None, Some("low")),
+            (Some("high"), None, Some("high")),
+            (Some("max"), None, Some("high")),
+            (None, Some(r#"{"high":"xhigh"}"#), Some("xhigh")),
+        ] {
+            let config = ThinkingConfig::resolve(
+                Provider::OpenAiResponses,
+                "gpt-6.2-sol",
+                level.map(str::to_string),
+                map.map(str::to_string),
+            )
+            .expect("thinking config");
+            assert_eq!(
+                config.request(32_000),
+                effort.map(|effort| ThinkingRequest::Effort(effort.to_string())),
+                "{level:?} {map:?}"
+            );
+        }
+    }
+
+    #[test]
     fn clamps_budget_to_answer_room() {
         let config = ThinkingConfig::resolve(
             Provider::Anthropic,
@@ -842,6 +893,7 @@ mod tests {
             (Provider::Anthropic, "claude-3-7-sonnet", None),
             (Provider::Anthropic, "vendor-unknown-model", None),
             (Provider::OpenAiResponses, "gpt-5", Some(400_000)),
+            (Provider::OpenAiResponses, "gpt-6.2-sol", Some(1_050_000)),
             (Provider::OpenAiResponses, "o1-mini", Some(128_000)),
             (Provider::OpenAiResponses, "o3", Some(200_000)),
             (Provider::OpenAiChatCompletions, "o3-mini", Some(200_000)),
@@ -855,6 +907,10 @@ mod tests {
         assert_eq!(
             image_input_capability(Provider::OpenAiResponses, "o3-mini"),
             Some(ImageInputCapability::Unsupported)
+        );
+        assert_eq!(
+            image_input_capability(Provider::OpenAiResponses, "gpt-6.2-sol"),
+            Some(ImageInputCapability::Supported)
         );
         assert_eq!(
             image_input_capability(Provider::OpenAiResponses, "vendor-vision-model"),

@@ -32,8 +32,8 @@ impl ProviderChoice {
     /// Every choice, in the order the screen lists them.
     pub const ALL: [ProviderChoice; 3] = [
         ProviderChoice::Anthropic,
-        ProviderChoice::OpenAiChatCompletions,
         ProviderChoice::OpenAiResponses,
+        ProviderChoice::OpenAiChatCompletions,
     ];
 
     /// The value the provider file holds.
@@ -49,8 +49,8 @@ impl ProviderChoice {
     pub fn label(self) -> &'static str {
         match self {
             ProviderChoice::Anthropic => "Anthropic",
-            ProviderChoice::OpenAiChatCompletions => "OpenAI (chat completions)",
-            ProviderChoice::OpenAiResponses => "OpenAI (responses)",
+            ProviderChoice::OpenAiChatCompletions => "Another server",
+            ProviderChoice::OpenAiResponses => "OpenAI",
         }
     }
 
@@ -366,6 +366,9 @@ pub fn save(
         return Err("The base URL must be an absolute http(s) URL.".to_string());
     }
     let model = draft.model.trim();
+    if model.is_empty() && draft.provider == ProviderChoice::OpenAiChatCompletions {
+        return Err("Another server needs a model; enter its name.".to_string());
+    }
     let Some(path) = path else {
         return Err(NO_CONFIG_FOLDER.to_string());
     };
@@ -477,6 +480,21 @@ mod tests {
         let error = save(&draft, None, Some(&path)).expect_err("a spaced key is refused");
         assert!(error.contains("space"), "{error}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn every_choice_keeps_its_provider_file_value() {
+        assert_eq!(
+            ProviderChoice::ALL.map(|choice| (choice.label(), choice.id())),
+            [
+                ("Anthropic", "anthropic"),
+                ("OpenAI", "openai-responses"),
+                ("Another server", "openai-chat-completions"),
+            ]
+        );
+        for choice in ProviderChoice::ALL {
+            assert_eq!(ProviderChoice::from_id(choice.id()), Some(choice));
+        }
     }
 
     #[test]

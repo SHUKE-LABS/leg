@@ -4035,6 +4035,51 @@ fn openai_chat_completions_drives_tool_loop_trail_and_resume() {
 }
 
 #[test]
+fn openai_responses_with_a_key_only_uses_the_default_model() {
+    let cwd = fixture_dir("responses-default-model");
+    let (base_url, requests) = spawn_sse_sequence_server(vec![responses_text_reply("hi there")]);
+    let mut command = openai_leg(&cwd, &base_url, "openai-responses");
+    command
+        .env_remove("LEG_MODEL")
+        .env_remove("LEG_THINKING")
+        .env_remove("LEG_THINKING_MAP")
+        .env_remove("LEG_CONTEXT_WINDOW_TOKENS")
+        .env("LEG_SESSION_DIR", cwd.join("sessions"))
+        .arg("session");
+    let output = run(command, Some("hello\n"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("warning:"), "{stderr}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0]).expect("request body is JSON");
+    assert_eq!(body["model"], "gpt-6.2-sol", "{body}");
+    assert!(body.get("reasoning").is_none(), "{body}");
+    std::fs::remove_dir_all(&cwd).ok();
+}
+
+#[test]
+fn chat_completions_without_a_model_fails_before_any_request() {
+    for args in [&["ask", "hello"][..], &["session"]] {
+        let cwd = fixture_dir("chat-no-model");
+        let (base_url, requests) = spawn_sse_sequence_server(vec![chat_text_reply("unused")]);
+        let mut command = openai_leg(&cwd, &base_url, "openai-chat-completions");
+        command
+            .env_remove("LEG_MODEL")
+            .env("LEG_SESSION_DIR", cwd.join("sessions"))
+            .args(args);
+        let output = run(command, None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("configuration error"), "{args:?}: {stderr}");
+        assert!(stderr.contains("LEG_MODEL"), "{args:?}: {stderr}");
+        assert!(stderr.contains("openai-responses"), "{args:?}: {stderr}");
+        assert!(requests.lock().unwrap().is_empty(), "{args:?}: {stderr}");
+        std::fs::remove_dir_all(&cwd).ok();
+    }
+}
+
+#[test]
 fn openai_responses_drives_tool_loop_trail_and_resume() {
     assert_openai_tool_loop_trail_and_resume(
         "openai-responses",

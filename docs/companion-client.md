@@ -352,7 +352,9 @@ cargo run --locked --manifest-path companions/Cargo.toml -p leg-tui -- \
 
 The UI inherits provider configuration from its launching environment. If that
 names none, leg uses the per-user
-[provider file](../README.md#provider-file). The UI
+[provider file](../README.md#provider-file). With only an OpenAI key, choose
+OpenAI (`openai-responses`), whose default model is `gpt-6.2-sol`; Another
+server (`openai-chat-completions`) needs a model name. The UI
 requires terminals on both stdin and stdout; `leg-tui --help` and `--version` work with
 redirected streams. New sessions use the canonical directory leg-tui was
 started from as their workspace. On first use, it opens a draft there and shows

@@ -141,6 +141,38 @@ fn ask_uses_the_provider_file_for_every_provider() {
 }
 
 #[test]
+fn a_chat_completions_file_without_a_model_is_a_config_error() {
+    for args in [&["ask", "hello"][..], &["session"]] {
+        let cwd = common::fixture_dir("provider-file-no-model");
+        let (base_url, requests) = refusing_provider();
+        let mut command = leg_with_file(&cwd, PROVIDERS[1], &base_url);
+        let path = provider_file_path(|_| Some(cwd.join("config").display().to_string()))
+            .expect("file path");
+        let settings = ProviderSettings {
+            provider: PROVIDERS[1].to_string(),
+            api_key: KEY.to_string(),
+            base_url: Some(base_url),
+            model: None,
+            context_window_tokens: None,
+        };
+        write_provider_file(&path, &settings).expect("write provider file");
+        let output = command
+            .args(args)
+            .env("LEG_SESSION_DIR", cwd.join("sessions"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run leg");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("configuration error"), "{args:?}: {stderr}");
+        assert!(stderr.contains("LEG_MODEL"), "{args:?}: {stderr}");
+        assert!(stderr.contains("openai-responses"), "{args:?}: {stderr}");
+        assert!(requests.try_recv().is_err(), "{args:?} sent a request");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+}
+
+#[test]
 fn session_and_exchange_use_the_provider_file() {
     for args in [
         &["session"][..],
