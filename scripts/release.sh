@@ -1500,9 +1500,9 @@ release_ish_mobile_notices_generate() {
     [[ -n "${repo_root}" ]] || repo_root="$(release_repo_root)" || return 1
     release_bundle_notices_generate "${repo_root}" "${target}" \
         'leg iOS guest bundle' \
-        'the leg, leg-tui, leg-ui-supervisor, and leg-bridge binaries in the leg iOS guest bundle' \
+        'the leg, leg-tui, leg-web, leg-ui-supervisor, and leg-bridge binaries in the leg iOS guest bundle' \
         "scripts/release.sh ish-mobile-notices ${target}" \
-        Cargo.toml companions/leg-ui-client/Cargo.toml companions/leg-tui/Cargo.toml
+        Cargo.toml companions/leg-ui-client/Cargo.toml companions/leg-tui/Cargo.toml companions/leg-web/Cargo.toml
 }
 
 release_npm_write_root_manifest() {
@@ -1909,10 +1909,9 @@ release_ish_manifest_name() {
 }
 
 # Two bundles share this machinery. The generic bundle is the interactive iSH
-# install and keeps leg-web. The iOS LegHost imports the "ios-mobile" bundle
-# instead: the programs the host runs plus leg-bridge, and no leg-web. Only
-# the mobile manifest carries `bundle_kind`, so the two cannot stand in for
-# each other.
+# install. The iOS LegHost imports the "ios-mobile" bundle instead: the same
+# programs plus leg-bridge. Only the mobile manifest carries `bundle_kind`, so
+# the two cannot stand in for each other.
 release_ish_mobile_bundle_kind() {
     printf 'ios-mobile\n'
 }
@@ -1927,7 +1926,7 @@ release_ish_validate_kind() {
 
 release_ish_binary_names() {
     case "${1:-generic}" in
-        ios-mobile) printf '%s\n' leg leg-tui leg-ui-supervisor leg-bridge ;;
+        ios-mobile) printf '%s\n' leg leg-tui leg-web leg-ui-supervisor leg-bridge ;;
         *) printf '%s\n' leg leg-tui leg-web leg-ui-supervisor ;;
     esac
 }

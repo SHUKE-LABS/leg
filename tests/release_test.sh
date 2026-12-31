@@ -464,7 +464,7 @@ NODE
 )
 
 # The mobile fixture starts from every binary the i686 build produces, so the
-# bundle has to pick exactly its own four and leave leg-web out.
+# mobile bundle takes all five and the generic one leaves leg-bridge out.
 make_ish_mobile_fixture() {
     local repo="${1}" version="${2}" name
 
@@ -522,8 +522,9 @@ ish-compatibility-v1.json
 leg
 leg-bridge
 leg-tui
-leg-ui-supervisor" "${entries}" \
-        "the mobile archive carries the four mobile binaries, the manifest, and SHA256SUMS"
+leg-ui-supervisor
+leg-web" "${entries}" \
+        "the mobile archive carries the five mobile binaries, the manifest, and SHA256SUMS"
 
     second="${repo}/second.tar.gz"
     release_main ish-mobile-bundle "${version}" "${repo}/binaries" "${second}"
@@ -535,34 +536,35 @@ leg-ui-supervisor" "${entries}" \
     assert_eq "ios-mobile ${version} i686-unknown-linux-musl" \
         "$(node -e 'const m = require(process.argv[1]); console.log(m.bundle_kind, m.leg_version, m.target)' "${manifest}")" \
         "the mobile manifest records its kind, the release version, and the target"
-    assert_eq "leg leg-tui leg-ui-supervisor leg-bridge" \
+    assert_eq "leg leg-tui leg-web leg-ui-supervisor leg-bridge" \
         "$(node -e 'console.log(require(process.argv[1]).binaries.map((b) => b.name).join(" "))' "${manifest}")" \
-        "the mobile manifest lists the four mobile binaries"
-    assert_eq "leg --version leg-tui --version leg-ui-supervisor --version leg-bridge --version" \
+        "the mobile manifest lists the five mobile binaries"
+    assert_eq "leg --version leg-tui --version leg-web --version leg-ui-supervisor --version leg-bridge --version" \
         "$(node -e 'console.log(require(process.argv[1]).binaries.map((b) => b.version_command).join(" "))' "${manifest}")" \
         "the mobile manifest records the exact version command for every binary"
 )
 
 test_ish_mobile_bundle_rejects_wrong_inputs() (
     set -euo pipefail
-    local repo version status output generic
+    local repo version status output generic name
     repo="$(mktemp -d)"
     trap 'rm -rf "${repo}"' EXIT
     version="0.40.0"
 
     make_ish_mobile_fixture "${repo}" "${version}"
 
-    # Packaging needs leg-bridge but never leg-web.
-    mkdir "${repo}/no-bridge"
-    cp "${repo}/binaries/"* "${repo}/no-bridge/"
-    rm "${repo}/no-bridge/leg-bridge" "${repo}/no-bridge/leg-web"
-    status=0
-    output="$(release_ish_bundle "${version}" "${repo}/no-bridge" "${repo}/no-bridge.tar.gz" ios-mobile 2>&1)" \
-        || status="$?"
-    assert_rc_nonzero "${status}"
-    [[ "${output}" == *"iSH binary 'leg-bridge' missing"* ]] || \
-        fail "the mobile bundle must name the missing leg-bridge: ${output}"
-    [[ ! -e "${repo}/no-bridge.tar.gz" ]] || fail "a rejected mobile bundle leaves no archive behind"
+    for name in leg-bridge leg-web; do
+        mkdir "${repo}/no-${name}"
+        cp "${repo}/binaries/"* "${repo}/no-${name}/"
+        rm "${repo}/no-${name}/${name}"
+        status=0
+        output="$(release_ish_bundle "${version}" "${repo}/no-${name}" "${repo}/no-${name}.tar.gz" ios-mobile 2>&1)" \
+            || status="$?"
+        assert_rc_nonzero "${status}"
+        [[ "${output}" == *"iSH binary '${name}' missing"* ]] || \
+            fail "the mobile bundle must name the missing ${name}: ${output}"
+        [[ ! -e "${repo}/no-${name}.tar.gz" ]] || fail "a rejected mobile bundle leaves no archive behind"
+    done
 
     status=0
     output="$(release_ish_bundle "${version}" "${repo}/binaries" "${repo}/unknown.tar.gz" ios 2>&1)" \
@@ -576,7 +578,7 @@ test_ish_mobile_bundle_rejects_wrong_inputs() (
     expect_ish_mobile_rejection "${repo}" missing-manifest "must contain exactly" \
         'rm ish-compatibility-v1.json'
     expect_ish_mobile_rejection "${repo}" extra-file "must contain exactly" \
-        'cp leg leg-web'
+        'cp leg leg-extra'
     expect_ish_mobile_rejection "${repo}" wrong-target "target 'x86_64-unknown-linux-musl'" \
         'edit_ish_manifest . "manifest.target = \"x86_64-unknown-linux-musl\"" && release_ish_write_checksums . ios-mobile'
     expect_ish_mobile_rejection "${repo}" stale-version "leg_version '0.39.0'" \
@@ -586,9 +588,9 @@ test_ish_mobile_bundle_rejects_wrong_inputs() (
     expect_ish_mobile_rejection "${repo}" wrong-kind "bundle_kind 'generic'" \
         'edit_ish_manifest . "manifest.bundle_kind = \"generic\"" && release_ish_write_checksums . ios-mobile'
     expect_ish_mobile_rejection "${repo}" wrong-version-command "must record 'leg-bridge --version'" \
-        'edit_ish_manifest . "manifest.binaries[3].version_command = \"leg-bridge --help\"" && release_ish_write_checksums . ios-mobile'
+        'edit_ish_manifest . "manifest.binaries[4].version_command = \"leg-bridge --help\"" && release_ish_write_checksums . ios-mobile'
     expect_ish_mobile_rejection "${repo}" wrong-binary-digest "binary 'leg-bridge' digest does not match" \
-        'edit_ish_manifest . "manifest.binaries[3].sha256 = \"0\".repeat(64)" && release_ish_write_checksums . ios-mobile'
+        'edit_ish_manifest . "manifest.binaries[4].sha256 = \"0\".repeat(64)" && release_ish_write_checksums . ios-mobile'
     expect_ish_mobile_rejection "${repo}" changed-binary "checksums do not verify" \
         'printf x >>leg-bridge'
     expect_ish_mobile_rejection "${repo}" not-elf32 "is not an ELF32 executable" \
@@ -600,7 +602,7 @@ test_ish_mobile_bundle_rejects_wrong_inputs() (
     expect_ish_mobile_rejection "${repo}" duplicate-sums "must cover every bundle file" \
         'grep "[ *]leg$" SHA256SUMS >sums.tmp; cat sums.tmp >>SHA256SUMS; rm sums.tmp'
     expect_ish_mobile_rejection "${repo}" unknown-sums "checksums do not verify" \
-        'printf "%064d  leg-web\n" 0 >>SHA256SUMS'
+        'printf "%064d  leg-extra\n" 0 >>SHA256SUMS'
     # This unknown name resolves to a bundle file, so its digest verifies and
     # only the coverage check can catch it.
     expect_ish_mobile_rejection "${repo}" aliased-sums "must cover every bundle file" \
@@ -622,7 +624,6 @@ test_ish_mobile_bundle_rejects_wrong_inputs() (
     # Nor can a self-consistent generic bundle that claims the mobile kind.
     cp -R "${repo}/good" "${repo}/kind-in-generic"
     rm "${repo}/kind-in-generic/leg-bridge"
-    cp "${repo}/binaries/leg-web" "${repo}/kind-in-generic/leg-web"
     release_ish_write_manifest "${version}" "${repo}/kind-in-generic" generic
     edit_ish_manifest "${repo}/kind-in-generic" 'manifest.bundle_kind = "ios-mobile"'
     release_ish_write_checksums "${repo}/kind-in-generic"
@@ -2033,6 +2034,7 @@ test_ish_mobile_notices_use_the_given_source() (
     grep -q '^THIRD-PARTY NOTICES FOR leg iOS guest bundle$' "${dir}/first.txt" || \
         fail "iOS guest notice identifies its bundle"
     grep -q '^Crate: crossterm ' "${dir}/first.txt" || fail "iOS guest notice includes terminal dependencies"
+    grep -q '^Crate: axum ' "${dir}/first.txt" || fail "iOS guest notice includes the leg-web dependencies"
     rm -r "${dir}/companions/leg-tui"
     ! bash "${ROOT}/scripts/release.sh" ish-mobile-notices "${target}" "${dir}" >/dev/null 2>&1 || \
         fail "iOS guest notice reads the given source"
