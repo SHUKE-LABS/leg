@@ -6,7 +6,9 @@ import Network
 /// Without the file the C library of the guest asks `127.0.0.1`, where nothing
 /// answers. It reads the file at every lookup, so a guest that runs follows a
 /// new file at once.
-final class GuestNameServers {
+///
+/// The queue does all the work, and only the owner sets the watch.
+final class GuestNameServers: @unchecked Sendable {
     static let guestPath = "/etc/resolv.conf"
 
     /// What iOS reports.
