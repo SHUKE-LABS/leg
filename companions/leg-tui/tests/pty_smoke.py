@@ -3309,7 +3309,7 @@ def run_windowed_history_smoke(args: argparse.Namespace) -> None:
             read_until(master_fd, child, output, "Match 1 of 1")
             os.write(master_fd, b"\r")
             read_until(master_fd, child, output, "Inspector · Up/Down field")
-            assert "Tool bash · id reused-tool-id · status" in output.text(), output.text()
+            read_until(master_fd, child, output, "Tool bash · id reused-tool-id · status")
             assert session_id in json.loads((state_dir / "catalog.json").read_text())["sessions"]
 
             status = drain_until_exit_after_close(
