@@ -359,7 +359,7 @@ requires terminals on both stdin and stdout; `leg-tui --help` and `--version` wo
 redirected streams. New sessions use the canonical directory leg-tui was
 started from as their workspace. On first use, it opens a draft there and shows
 the warning and the workspace, then the composer; Esc on the warning chooses
-another workspace for that draft. F1 lists the keys. If the launch directory
+another workspace for that draft. F1 or `?` lists the keys. If the launch directory
 cannot be resolved, the TUI shows the error, creates no session, and asks for a
 workspace path. Later starts open the session picker when the catalog contains
 sessions; reopened sessions keep their recorded workspace, and N creates a
@@ -414,22 +414,37 @@ visible. Key hints are never shortened.
 
 Enter sends a nonblank prompt. Alt-Enter and Ctrl-J insert a newline at the
 editor cursor. Ctrl-S has no action. Left/Right move by grapheme, Home/End move
-within the current line, and Backspace/Delete remove a grapheme. Ctrl-Z undoes
-and Ctrl-Y redoes; a bracketed paste is one edit,
-preserves Unicode and line breaks, normalizes CRLF/CR to LF, and discards other
-control characters. A literal `?` is prompt text. F1 opens the full keyboard
-guide. F2 and Ctrl-P open the same searchable command palette; type to filter
-action labels case-insensitively, use Up/Down to select, Enter to invoke an
-enabled action, and Esc to return to the unchanged composer draft and cursor.
-Palette typing and paste stay out of the prompt. Ctrl-C first stops the viewed
-active turn. If the viewed session is idle while background turns are active,
-Ctrl-C opens a named Stop chooser; Escape cancels, and Enter stops only the
-selected run while it remains active. If no TUI turns are active, Ctrl-C saves
-drafts and exits. An active turn owned by another interface disables Exit so it
-cannot be abandoned silently. External SIGINT and SIGTERM
-use the shared turn controller to stop an active turn, wait for process
-cleanup, save the draft, and restore the terminal. Editing stays available
-during a turn, but another Enter is rejected while busy.
+within the current line, and Backspace/Delete remove a grapheme.
+
+Up/Down move between the rows of a draft and keep the column where the row is
+long enough. In an empty composer, Up shows the last prompt of this
+conversation, also after the conversation was reopened. Up and Down then go on
+through the prompts, and Down after the newest one leaves the composer empty.
+After the cursor was moved inside such a prompt, they move between its rows
+first. Repeated prompts count once, and images do not come back with the text. A
+draft that was edited is never replaced.
+
+Ctrl-Z undoes and Ctrl-Y redoes; a bracketed paste is one edit, preserves
+Unicode and line breaks, normalizes CRLF/CR to LF, and discards other control
+characters.
+
+F1, or `?` typed into an empty composer, opens the full keyboard guide; the same
+key or Esc closes it. In a draft with text, or pasted, `?` is prompt text. F2
+and Ctrl-P open the same searchable command palette; type to filter action
+labels case-insensitively, use Up/Down to select, Enter to invoke an enabled
+action, and Esc to return to the unchanged composer draft and cursor. Palette
+typing and paste stay out of the prompt.
+
+Esc closes what is open: the guide, the palette, a list, or the inspector. With
+nothing open it stops the viewed active turn and never exits; the footer says so
+while it applies. Ctrl-C also first stops the viewed active turn. If the viewed
+session is idle while background turns are active, Ctrl-C opens a named Stop
+chooser; Escape cancels, and Enter stops only the selected run while it remains
+active. If no TUI turns are active, Ctrl-C saves drafts and exits. An active
+turn owned by another interface disables Exit so it cannot be abandoned
+silently. External SIGINT and SIGTERM use the shared turn controller to stop an
+active turn, wait for process cleanup, save the draft, and restore the terminal.
+Editing stays available during a turn, but another Enter is rejected while busy.
 
 Typing `/` in an empty composer opens the command list above it. More letters
 filter it, Up/Down choose, Tab completes the name, Enter runs the command, and

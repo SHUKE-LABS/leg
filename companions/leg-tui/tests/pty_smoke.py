@@ -39,7 +39,7 @@ WARNING = (
 DEFAULT_ROWS = 40
 DEFAULT_COLUMNS = 120
 PASTED_TEXT = "third line\x13\x03\x1b\x7f\nfourth line?"
-PROMPT = "?typed line\nfirst line: 中文\nsecond: 👩‍👩‍👧‍👦 e\u0301\nthird line\nfourth line?"
+PROMPT = "typed line?\nfirst line: 中文\nsecond: 👩‍👩‍👧‍👦 e\u0301\nthird line\nfourth line?"
 NEXT_DRAFT = "next draft"
 EXCHANGE_SCHEMA = "baton.exchange/v1"
 WARNING_ACK_KEY = "tui_first_run_warning_acknowledged"
@@ -890,7 +890,7 @@ def start_prompt(
             "a command started a provider request"
         )
 
-        os.write(master_fd, b"?typed line")
+        os.write(master_fd, b"typed line?")
         os.write(master_fd, b"\x1b\r")
         os.write(master_fd, "first line: 中文".encode())
         os.write(master_fd, b"\x0a")
@@ -898,11 +898,11 @@ def start_prompt(
         os.write(master_fd, b"\x0a")
         read_until(master_fd, child, capture, "second:")
         question_screen = capture.text()
-        assert "?typed line" in question_screen, (
+        assert "typed line?" in question_screen, (
             "Alt-Enter did not insert a newline in the composer: "
             f"{question_screen[-1800:]!r}"
         )
-        assert "Keyboard help" not in question_screen, "? opened help instead of entering the draft"
+        assert "Keyboard help" not in question_screen, "? opened help inside a draft"
         os.write(master_fd, b"\x1b[200~" + PASTED_TEXT.encode() + b"\x1b[201~")
         drain_for(master_fd, capture, child=child)
         assert child.poll() is None, "a control byte in bracketed paste exited the TUI"
@@ -2145,7 +2145,15 @@ def run_issue82_trial_coverage_smoke(args: argparse.Namespace) -> None:
             pid_file = workspace / "trial-stalled-child.pid"
             wait_for_file(pid_file, master_fd, output, child)
             stopped_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.write(master_fd, b"\x03")
+            # `?` opens the help in the empty composer. The first Esc only closes
+            # it; the next one stops the turn and the program goes on.
+            read_until(master_fd, child, output, "Esc stops the turn")
+            os.write(master_fd, b"?")
+            read_until(master_fd, child, output, "Keyboard help")
+            os.write(master_fd, b"\x1b")
+            read_until_not_contains(master_fd, child, output, "Keyboard help")
+            assert "status: Running" in output.text(), output.text()
+            os.write(master_fd, b"\x1b")
             read_until(master_fd, child, output, "Interrupted")
             wait_for_pid_exit(stopped_pid)
             assert not (workspace / "trial-stall-finished.txt").exists()

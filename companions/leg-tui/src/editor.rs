@@ -11,7 +11,12 @@ pub(super) struct ComposerEditor {
     cursor: usize,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
+    /// The column Up/Down aim for, so a short row does not lose it.
+    goal_column: Option<usize>,
 }
+
+/// Cursor offsets with their display row and column, in text order.
+type Positions = Vec<(usize, (usize, usize))>;
 
 #[derive(Debug)]
 struct Edit {
@@ -27,7 +32,6 @@ impl ComposerEditor {
         &self.text
     }
 
-    #[cfg(test)]
     pub(super) fn cursor(&self) -> usize {
         self.cursor
     }
@@ -35,6 +39,7 @@ impl ComposerEditor {
     pub(super) fn set_text(&mut self, text: String) {
         self.text = text;
         self.cursor = self.text.len();
+        self.goal_column = None;
         self.undo.clear();
         self.redo.clear();
     }
@@ -93,27 +98,58 @@ impl ComposerEditor {
     }
 
     pub(super) fn move_left(&mut self) {
+        self.goal_column = None;
         if let Some((start, _)) = self.text[..self.cursor].grapheme_indices(true).next_back() {
             self.cursor = start;
         }
     }
 
     pub(super) fn move_right(&mut self) {
+        self.goal_column = None;
         if let Some(grapheme) = self.text[self.cursor..].graphemes(true).next() {
             self.cursor += grapheme.len();
         }
     }
 
     pub(super) fn move_home(&mut self) {
+        self.goal_column = None;
         self.cursor = self.text[..self.cursor]
             .rfind('\n')
             .map_or(0, |newline| newline + 1);
     }
 
     pub(super) fn move_end(&mut self) {
+        self.goal_column = None;
         self.cursor = self.text[self.cursor..]
             .find('\n')
             .map_or(self.text.len(), |newline| self.cursor + newline);
+    }
+
+    /// Moves the cursor one displayed row up or down. Returns false when there
+    /// is no such row. `width` and `display` are those of [`Self::layout_with`].
+    pub(super) fn move_row(
+        &mut self,
+        down: bool,
+        width: usize,
+        display: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        let (_, positions) = self.place(width, display);
+        let (row, column) = position_at(&positions, self.cursor);
+        let goal = self.goal_column.unwrap_or(column);
+        let target = if down {
+            Some(row + 1)
+        } else {
+            row.checked_sub(1)
+        };
+        let Some((offset, _)) = positions
+            .iter()
+            .rfind(|(_, (row, column))| Some(*row) == target && *column <= goal)
+        else {
+            return false;
+        };
+        self.cursor = *offset;
+        self.goal_column = Some(goal);
+        true
     }
 
     pub(super) fn undo(&mut self) -> bool {
@@ -146,29 +182,44 @@ impl ComposerEditor {
         width: usize,
         display: impl Fn(&str) -> Option<String>,
     ) -> (Vec<String>, (usize, usize)) {
+        let (lines, positions) = self.place(width, display);
+        let cursor_position = position_at(&positions, self.cursor);
+        (lines, cursor_position)
+    }
+
+    fn place(
+        &self,
+        width: usize,
+        display: impl Fn(&str) -> Option<String>,
+    ) -> (Vec<String>, Positions) {
         let width = width.max(1);
         let mut lines = Vec::new();
         let mut line = String::new();
         let mut row = 0;
         let mut column = 0;
-        let mut cursor_position = (0, 0);
+        // The end of a grapheme is the start of the next one, which may be on
+        // the next row; the later position wins.
+        let mut positions: Positions = vec![(0, (0, 0))];
+        let mut put = |offset: usize, position: (usize, usize)| match positions.last_mut() {
+            Some(last) if last.0 == offset => last.1 = position,
+            _ => positions.push((offset, position)),
+        };
 
         for (start, grapheme) in self.text.grapheme_indices(true) {
             let end = start + grapheme.len();
             if grapheme == "\n" {
-                if self.cursor == start {
-                    cursor_position = if column == width {
+                put(
+                    start,
+                    if column == width {
                         (row + 1, 0)
                     } else {
                         (row, column)
-                    };
-                }
+                    },
+                );
                 lines.push(std::mem::take(&mut line));
                 row += 1;
                 column = 0;
-                if self.cursor == end {
-                    cursor_position = (row, column);
-                }
+                put(end, (row, column));
                 continue;
             }
             let substituted = display(grapheme);
@@ -179,28 +230,24 @@ impl ComposerEditor {
                 row += 1;
                 column = 0;
             }
-            if self.cursor == start {
-                cursor_position = (row, column);
-            }
+            put(start, (row, column));
             line.push_str(shown);
             column += grapheme_width;
-            if self.cursor == end {
-                cursor_position = (row, column);
-            }
+            put(end, (row, column));
         }
 
         if self.cursor == self.text.len() && column == width {
             lines.push(line);
-            row += 1;
-            cursor_position = (row, 0);
+            put(self.text.len(), (row + 1, 0));
             lines.push(String::new());
         } else {
             lines.push(line);
         }
-        (lines, cursor_position)
+        (lines, positions)
     }
 
     fn replace(&mut self, range: Range<usize>, inserted: &str) {
+        self.goal_column = None;
         let removed = self.text[range.clone()].to_string();
         if removed.is_empty() && inserted.is_empty() {
             return;
@@ -228,6 +275,7 @@ impl ComposerEditor {
     }
 
     fn apply_edit(&mut self, edit: &Edit, forward: bool) {
+        self.goal_column = None;
         if forward {
             let end = edit.start + edit.removed.len();
             self.text
@@ -240,6 +288,11 @@ impl ComposerEditor {
             self.cursor = edit.cursor_before;
         }
     }
+}
+
+fn position_at(positions: &Positions, cursor: usize) -> (usize, usize) {
+    let after = positions.partition_point(|(offset, _)| *offset <= cursor);
+    positions[after - 1].1
 }
 
 pub(super) fn normalize_paste(input: &str) -> String {
@@ -300,6 +353,45 @@ mod tests {
         assert_eq!(editor.text(), "base paste\n第二行🙂");
         assert_eq!(editor.cursor(), pasted_cursor);
         assert!(!editor.redo());
+    }
+
+    #[test]
+    fn rows_keep_the_column_where_they_are_long_enough() {
+        let mut editor = ComposerEditor::default();
+        editor.insert("first line\n二\nthird line");
+        for _ in 0..3 {
+            editor.move_left();
+        }
+        let up = |editor: &mut ComposerEditor| editor.move_row(false, 40, |_| None);
+        let down = |editor: &mut ComposerEditor| editor.move_row(true, 40, |_| None);
+
+        assert!(!down(&mut editor));
+        assert_eq!(editor.layout(40).1, (2, 7));
+        assert!(up(&mut editor));
+        assert_eq!(editor.layout(40).1, (1, 2));
+        assert!(up(&mut editor));
+        assert_eq!(editor.layout(40).1, (0, 7));
+        assert!(!up(&mut editor));
+        assert!(down(&mut editor) && down(&mut editor));
+        assert_eq!(editor.layout(40).1, (2, 7));
+
+        // Another move sets a new column.
+        assert!(up(&mut editor));
+        editor.move_left();
+        assert!(up(&mut editor));
+        assert_eq!(editor.layout(40).1, (0, 0));
+    }
+
+    #[test]
+    fn rows_of_a_wrapped_line_are_rows_and_wide_graphemes_stay_whole() {
+        let mut editor = ComposerEditor::default();
+        editor.insert("abcdefgh中文中文xyz");
+        assert_eq!(editor.layout(8).1, (2, 3));
+        assert!(editor.move_row(false, 8, |_| None));
+        assert_eq!(&editor.text()[editor.cursor()..], "文中文xyz");
+        assert!(editor.move_row(false, 8, |_| None));
+        assert_eq!(&editor.text()[editor.cursor()..], "defgh中文中文xyz");
+        assert!(!editor.move_row(false, 8, |_| None));
     }
 
     #[test]
