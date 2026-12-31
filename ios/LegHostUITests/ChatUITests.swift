@@ -176,8 +176,9 @@ final class ChatUITests: XCTestCase {
         // Query only the permission alert. Walking the entire SpringBoard tree
         // twice can outlast the bridge deadline on a busy simulator.
         let buttons = system.alerts.firstMatch.buttons
-        let choice = allow ? buttons["kTCCServicePhotos-allow-button"] :
-            buttons.matching(NSPredicate(format: "identifier == 'kTCCServicePhotos-deny-button' OR label CONTAINS[c] 'Don'")).firstMatch
+        let id = allow ? "kTCCServicePhotos-allow-button" : "kTCCServicePhotos-deny-button"
+        // SpringBoard exposes both the outer button and a nested button with this ID.
+        let choice = buttons.matching(identifier: id).firstMatch
         example("videos", "Find recent videos in Photos")
         requireSheet(choice)
         choice.tap()
@@ -255,18 +256,19 @@ final class ChatUITests: XCTestCase {
     }
 
     private func pickDocument() {
-        let item = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
-        // Files sometimes restores Recents instead of the requested directory.
-        if !item.waitForExistence(timeout: 4) {
-            let browse = app.buttons["Browse"].firstMatch
-            if browse.exists { browse.tap() }
-            for location in ["On My iPhone", "LegHost"] where !item.exists {
-                let folder = app.staticTexts[location].firstMatch
-                if folder.waitForExistence(timeout: 2) { folder.tap() }
-            }
+        // Files opens either in Documents or one level up at On My iPhone.
+        // Tap the cell itself. Tapping its text can leave the folder unopened.
+        let folder = "LegHost, Container"
+        let entry = app.cells.matching(NSPredicate(format: "identifier == %@ OR label BEGINSWITH 'Example'", folder)).firstMatch
+        requireSheet(entry)
+        if entry.identifier == folder {
+            entry.tap()
+            let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
+            requireSheet(file)
+            file.tap()
+        } else {
+            entry.tap()
         }
-        requireSheet(item)
-        item.tap()
         let open = app.buttons["Open"]
         if open.waitForExistence(timeout: 2) { open.tap() }
     }

@@ -368,11 +368,13 @@ final class LoopbackFixture {
 
     /// Only fixed fixture requests and validated generated copy IDs can enter a command.
     private static func exampleCommand(_ prompt: String) -> String? {
-        let files = #"printf '%s\n' '{"version":1,"request_id":"import-'$$'","capability":"files.import","timeout_ms":30000,"input":{"destination":"guest_workspace"}}' | leg-bridge"#
+        // The guest ledger survives simulator restarts, but shell PIDs repeat.
+        let runID = BridgeValidation.newGeneratedID()
+        let files = #"printf '%s\n' '{"version":1,"request_id":"import-\#(runID)","capability":"files.import","timeout_ms":30000,"input":{"destination":"guest_workspace"}}' | leg-bridge"#
         let check = #" | grep -F '"status":"ok"' >/dev/null && printf IOS_FIXTURE_TOOL_RESULT"#
         switch prompt {
         case "Find recent videos in Photos":
-            return #"printf '%s\n' '{"version":1,"request_id":"videos-'$$'","capability":"photos.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"created_desc"}}' | leg-bridge"# + check
+            return #"printf '%s\n' '{"version":1,"request_id":"videos-\#(runID)","capability":"photos.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"created_desc"}}' | leg-bridge"# + check
         case "Import a file from Files": return files + check
         case "Run Example with the text Hello", "Run Example with JSON {\"message\":\"Hello\"}",
              "Import a file from Files and run Example with it, replacing the clipboard":
@@ -389,9 +391,9 @@ final class LoopbackFixture {
             }
             steps += [
                 #"invoke() { printf '{"version":1,"request_id":"%s","capability":"shortcuts.invoke","timeout_ms":30000,"input":{"name":"Example","input":%s}%s}\n' "$1" "$input" "$2" | leg-bridge; }"#,
-                #"token=$(invoke ask-$$ '' | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p')"#,
+                #"token=$(invoke ask-\#(runID) '' | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p')"#,
                 #"test -n "$token" || exit 1"#,
-                #"invoke approved-$$ ',"approval_token":"'"$token"'"' | grep -F 'ios-shortcuts-fixture'"# + check
+                #"invoke approved-\#(runID) ',"approval_token":"'"$token"'"' | grep -F 'ios-shortcuts-fixture'"# + check
             ]
             return steps.joined(separator: "; ")
         default:
