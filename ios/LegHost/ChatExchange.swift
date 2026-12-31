@@ -51,15 +51,22 @@ struct ChatTool: Equatable, Identifiable {
     var title: String {
         let isRunning = status == .running
         let file = input["path"]?.stringValue.map { ($0 as NSString).lastPathComponent }
-        let skill = input["name"]?.stringValue
+            ?? String(localized: "a file")
+        let skill = input["name"]?.stringValue ?? ""
         switch name {
-        case "bash": return isRunning ? "Running a command" : "Ran a command"
-        case "read": return (isRunning ? "Reading " : "Read ") + (file ?? "a file")
-        case "write": return (isRunning ? "Writing " : "Wrote ") + (file ?? "a file")
-        case "edit": return (isRunning ? "Changing " : "Changed ") + (file ?? "a file")
+        case "bash":
+            return isRunning ? String(localized: "Running a command") : String(localized: "Ran a command")
+        case "read":
+            return isRunning ? String(localized: "Reading \(file)") : String(localized: "Read \(file)")
+        case "write":
+            return isRunning ? String(localized: "Writing \(file)") : String(localized: "Wrote \(file)")
+        case "edit":
+            return isRunning ? String(localized: "Changing \(file)") : String(localized: "Changed \(file)")
         case "activate_skill", "read_skill_resource":
-            return (isRunning ? "Opening the skill " : "Opened the skill ") + (skill ?? "")
-        default: return (isRunning ? "Using " : "Used ") + name
+            return isRunning ? String(localized: "Opening the skill \(skill)")
+                             : String(localized: "Opened the skill \(skill)")
+        default:
+            return isRunning ? String(localized: "Using \(name)") : String(localized: "Used \(name)")
         }
     }
 
@@ -67,8 +74,8 @@ struct ChatTool: Equatable, Identifiable {
     var summary: String? {
         switch status {
         case .running: return nil
-        case .failed: return "failed"
-        case .denied: return "not allowed"
+        case .failed: return String(localized: "failed")
+        case .denied: return String(localized: "not allowed")
         case .completed:
             guard name == "bash" else { return nil }
             return outputText.split(whereSeparator: \.isNewline).lazy
@@ -126,19 +133,20 @@ struct ChatFailure: Equatable {
 
     var sentence: String {
         switch cause {
-        case .unreachable: return "The provider cannot be reached: no network, or its host was not found."
-        case .keyRefused: return "The provider refused the API key."
-        case .rateLimited: return "The provider's rate limit is reached."
-        case .other: return "leg could not finish this reply."
+        case .unreachable:
+            return String(localized: "The provider cannot be reached: no network, or its host was not found.")
+        case .keyRefused: return String(localized: "The provider refused the API key.")
+        case .rateLimited: return String(localized: "The provider's rate limit is reached.")
+        case .other: return String(localized: "leg could not finish this reply.")
         }
     }
 
     var hint: String {
         switch cause {
-        case .unreachable: return "Check the connection and the Base URL. Your message is kept."
-        case .keyRefused: return "Check the key in Settings. Your message is kept."
-        case .rateLimited: return "Wait a moment, then retry. Your message is kept."
-        case .other: return "Your message is kept."
+        case .unreachable: return String(localized: "Check the connection and the Base URL. Your message is kept.")
+        case .keyRefused: return String(localized: "Check the key under Provider. Your message is kept.")
+        case .rateLimited: return String(localized: "Wait a moment, then retry. Your message is kept.")
+        case .other: return String(localized: "Your message is kept.")
         }
     }
 }

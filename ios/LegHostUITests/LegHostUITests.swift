@@ -1205,8 +1205,10 @@ final class LegHostFixtureUITests: XCTestCase {
         // the field already contains a saved value.
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
         let current = field.value as? String ?? ""
+        // The number pad calls the key "Delete".
+        let delete = app.keys.matching(NSPredicate(format: "label ==[c] 'delete'")).firstMatch
         for _ in current {
-            app.keys["delete"].tap()
+            delete.tap()
         }
         field.typeText(text)
     }
