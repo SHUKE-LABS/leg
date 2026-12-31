@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// The part of the session API the chat uses.
 protocol ChatSessions {
@@ -16,26 +17,30 @@ protocol ChatSessions {
 
 /// One removable item. Bytes stay in the draft across guest generations.
 enum ChatPreview {
-    case image(Data, String, String)
+    case image(Data, String, String, thumbnail: UIImage?)
     case file(Data, String, String)
     case text(String)
 
     static func picked(_ item: ImageAttachmentCandidate, photo: Bool) throws -> ChatPreview {
         guard item.data.count <= ImageAttachmentLimits.shared.maxBytesPerImage else {
-            throw ImageAttachmentFailure.tooLarge(.shared)
+            throw photo ? ImageAttachmentFailure.tooLarge(.shared) : ImageAttachmentFailure.chatFileTooLarge
         }
         if let type = ImageMediaType.detect(item.data) {
             if let declared = item.declaredMediaType, declared != type { throw ImageAttachmentFailure.typeMismatch }
-            return .image(item.data, type, ImageMediaType.safeFilename(item.filename, mediaType: type))
+            return .image(item.data, type, ImageMediaType.safeFilename(item.filename, mediaType: type),
+                          thumbnail: item.thumbnail)
         }
-        guard !photo, item.declaredMediaType == nil, let name = item.filename,
-              BridgeValidation.isSafeBasename(name) else { throw ImageAttachmentFailure.unsupportedType }
+        guard !photo, item.declaredMediaType == nil else { throw ImageAttachmentFailure.unsupportedType }
+        guard let name = item.filename, BridgeValidation.isSafeBasename(name) else {
+            throw ImageAttachmentFailure(reason: "unsafe_filename",
+                                         message: "Rename the file with a short, simple name and pick it again.")
+        }
         return .file(item.data, name, BridgeValidation.newGeneratedID())
     }
 
     var label: String {
         switch self {
-        case .image(_, _, let name), .file(_, let name, _): return name
+        case .image(_, _, let name, _), .file(_, let name, _): return name
         case .text(let text): return text
         }
     }
@@ -113,7 +118,9 @@ final class ChatModel: ObservableObject {
         let prompt: String
         var isRetry: Bool
         var preview: ChatPreview?
-        var draft: String = ""
+        /// Only a fresh Send takes the draft. A retry leaves the composer alone,
+        /// even if the guest later requires a new submission.
+        let takenDraft: String?
         /// The request the prompt was sent with, when it was sent.
         var requestID: UInt64?
         /// The last turn before the prompt.
@@ -207,9 +214,9 @@ final class ChatModel: ObservableObject {
     }
 
     private func restore(_ waiting: Outgoing) {
-        guard !waiting.isRetry else { return }
+        guard let original = waiting.takenDraft else { return }
         preview = waiting.preview
-        draft = [waiting.draft, draft].filter { !$0.isEmpty }.joined(separator: "\n")
+        draft = [original, draft].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     func startNewConversation() {
@@ -273,7 +280,8 @@ final class ChatModel: ObservableObject {
     private func start(_ prompt: String, isRetry: Bool) {
         sentCount += 1
         accepted = nil
-        outgoing = Outgoing(prompt: prompt, isRetry: isRetry, preview: isRetry ? retryPreview : preview, draft: draft)
+        outgoing = Outgoing(prompt: prompt, isRetry: isRetry, preview: isRetry ? retryPreview : preview,
+                            takenDraft: isRetry ? nil : draft)
         current = ChatExchange(id: "sent-\(sentCount)", prompt: prompt, state: .waiting)
         serviceError = nil
         if !isHostRunning || serviceEnded || guestIsStale() {
@@ -373,7 +381,7 @@ final class ChatModel: ObservableObject {
             var ids: [String] = []
             if !repeats {
                 switch prompt.preview {
-                case .image(let data, let type, _):
+                case .image(let data, let type, _, _):
                     ids = [try await sessions.upload(data, mediaType: type, to: id)]
                 case .file(let data, let name, let copyID):
                     guard let publishFile else { throw GuestSessionError.notRunning }
@@ -395,7 +403,7 @@ final class ChatModel: ObservableObject {
         } catch GuestSessionError.api(let status, let code) where status != 404 {
             try Task.checkCancellation()
             outgoing = nil
-            if prompt.preview != nil && !prompt.isRetry {
+            if prompt.preview != nil && prompt.takenDraft != nil {
                 restore(prompt)
                 current = nil
                 inputError = "The item could not be sent (\(code)). Try again or remove it."

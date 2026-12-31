@@ -83,6 +83,9 @@ struct ImageAttachmentFailure: Error, Equatable {
         reason: "receiver_not_responding",
         message: "The guest program did not take the image; it stays here until a program that receives images runs.")
 
+    static let chatFileTooLarge = ImageAttachmentFailure(
+        reason: "file_too_large", message: "The file exceeds the 7.5 MB limit. Pick a smaller file.")
+
     static func tooLarge(_ limits: ImageAttachmentLimits) -> ImageAttachmentFailure {
         ImageAttachmentFailure(
             reason: "image_too_large",
@@ -104,6 +107,10 @@ struct ImageAttachmentCandidate {
     let data: Data
     let filename: String?
     let declaredMediaType: String?
+
+    var thumbnail: UIImage? {
+        UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 64, height: 64))
+    }
 }
 
 /// The image types a turn can carry.

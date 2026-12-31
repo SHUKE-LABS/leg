@@ -66,6 +66,77 @@ final class ChatModelTests: XCTestCase {
         XCTAssertNil(chat.preview)
     }
 
+    private func pickImage() throws {
+        let item = ImageAttachmentCandidate(data: FixtureImageAttachmentSources.png,
+                                            filename: "pic.png", declaredMediaType: "image/png")
+        chat.preview = try ChatPreview.picked(item, photo: true)
+    }
+
+    func testRejectedUploadRestoresTheMessageAndPhoto() async throws {
+        try pickImage()
+        guest.onUpload = { throw GuestSessionError.api(status: 400, code: "attachment_invalid") }
+        chat.hostChanged(isRunning: true)
+        send("Inspect")
+        try await waitUntil { self.chat.inputError != nil }
+        XCTAssertTrue(chat.inputError?.contains("attachment_invalid") == true)
+        XCTAssertEqual(chat.draft, "Inspect")
+        XCTAssertEqual(chat.preview?.label, "pic.png")
+        XCTAssertTrue(guest.submits.isEmpty)
+    }
+
+    func testStopDuringUploadRestoresTheMessageAndPhoto() async throws {
+        try pickImage()
+        guest.onUpload = { [weak self] in self?.chat.stop() }
+        chat.hostChanged(isRunning: true)
+        send("Inspect")
+        try await waitUntil { !self.guest.uploads.isEmpty && !self.chat.isBusy }
+        XCTAssertEqual(chat.draft, "Inspect")
+        XCTAssertEqual(chat.preview?.label, "pic.png")
+        XCTAssertTrue(guest.submits.isEmpty)
+    }
+
+    private func retryWithAnotherDraft() async throws {
+        try pickImage()
+        try await startTurn("Inspect")
+        guest.turns = [turn(0, "Inspect", "failed", extra: ["failure_kind": "server"])]
+        guest.end("failed")
+        try await waitUntil { self.chat.exchanges.last?.canRetry == true }
+        chat.draft = "new"
+        chat.paste("keep me")
+        guest.submitError = .api(status: 409, code: "retry_unavailable")
+    }
+
+    func testStoppingAFallbackUploadLeavesTheNewDraftAlone() async throws {
+        try await retryWithAnotherDraft()
+        guest.onUpload = { [weak self] in self?.chat.stop() }
+        chat.retry()
+        try await waitUntil { self.guest.uploads.count == 2 && !self.chat.isBusy }
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0])
+        XCTAssertEqual(chat.draft, "new")
+        XCTAssertEqual(chat.preview?.label, "keep me")
+    }
+
+    func testRejectedFallbackUploadLeavesTheNewDraftAlone() async throws {
+        try await retryWithAnotherDraft()
+        guest.onUpload = { throw GuestSessionError.api(status: 400, code: "attachment_invalid") }
+        chat.retry()
+        try await waitUntil { self.guest.uploads.count == 2 && !self.chat.isBusy }
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0])
+        XCTAssertEqual(chat.draft, "new")
+        XCTAssertEqual(chat.preview?.label, "keep me")
+    }
+
+    func testDocumentErrorsDescribeTheFile() {
+        let unsafe = ImageAttachmentCandidate(data: Data([42]), filename: ".hidden", declaredMediaType: nil)
+        XCTAssertThrowsError(try ChatPreview.picked(unsafe, photo: false)) { error in
+            XCTAssertEqual((error as? ImageAttachmentFailure)?.reason, "unsafe_filename")
+        }
+        let large = ImageAttachmentCandidate(data: Data(count: 7_500_001), filename: "large.pdf", declaredMediaType: nil)
+        XCTAssertThrowsError(try ChatPreview.picked(large, photo: false)) { error in
+            XCTAssertTrue((error as? ImageAttachmentFailure)?.message.contains("7.5 MB") == true)
+        }
+    }
+
     func testFileSurvivesRestartAndCannotSendAlone() async throws {
         var published: [String] = []
         chat.publishFile = { _, _, id in published.append(id) }
@@ -481,11 +552,13 @@ private final class FakeSessions: ChatSessions {
         return try snapshot(id)
     }
 
+    var onUpload: () throws -> Void = {}
     var uploads: [Data] = []
     var attachmentIDs: [[String]] = []
 
     func upload(_ data: Data, mediaType: String, to id: String) async throws -> String {
         uploads.append(data)
+        try onUpload()
         return "image-\(uploads.count)"
     }
 

@@ -160,6 +160,13 @@ final class ChatUITests: XCTestCase {
         app.buttons["example-files"].tap()
         XCTAssertEqual(field.value as? String, "Please\nImport a file from Files")
         XCTAssertFalse(app.staticTexts["chat-prompt"].exists)
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        let scroll = app.scrollViews["chat-examples"]
+        scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.9)).tap()
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: keyboard)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+        XCTAssertEqual(field.value as? String, "Please\nImport a file from Files")
     }
 
     func testChatVideoExample() {

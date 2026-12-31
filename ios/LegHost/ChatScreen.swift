@@ -161,7 +161,7 @@ struct ChatScreen: View {
     @ViewBuilder private var preview: some View {
         if let item = chat.preview {
             HStack {
-                if case .image(let bytes, _, _) = item, let image = UIImage(data: bytes) {
+                if case .image(_, _, _, let image?) = item {
                     Image(uiImage: image).resizable().scaledToFit().frame(width: 40, height: 40)
                 }
                 Text(item.label).lineLimit(2).accessibilityIdentifier("chat-preview")
@@ -243,25 +243,28 @@ struct ChatScreen: View {
     @ViewBuilder
     private var conversation: some View {
         if chat.exchanges.isEmpty {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 13) {
-                    Text("What should your phone do for you?")
-                        .font(.system(size: 25, weight: .bold))
-                        .accessibilityIdentifier("chat-empty")
-                    ChatExamples(registry: controller.shortcutRegistry, photos: photos, fill: { request in
-                        if !chat.draft.isEmpty { chat.draft += "\n" }
-                        chat.draft += request
-                        isTyping = true
-                    }, add: { showingShortcuts = true })
-                    hostStatus
+            GeometryReader { space in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 13) {
+                        Text("What should your phone do for you?")
+                            .font(.system(size: 25, weight: .bold))
+                            .accessibilityIdentifier("chat-empty")
+                        ChatExamples(registry: controller.shortcutRegistry, photos: photos, fill: { request in
+                            if !chat.draft.isEmpty { chat.draft += "\n" }
+                            chat.draft += request
+                            isTyping = true
+                        }, add: { showingShortcuts = true })
+                        hostStatus
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, minHeight: space.size.height, alignment: .topLeading)
+                    // Handle taps inside the scroll view without grouping the example buttons.
+                    .background { ChatColor.background.onTapGesture { isTyping = false } }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("chat-examples")
+                .scrollDismissesKeyboard(.interactively)
             }
-            .frame(maxWidth: Self.maximumWidth, maxHeight: .infinity, alignment: .leading)
-            // On the background, because a gesture on the stack makes one
-            // accessibility element of it.
-            .background { ChatColor.background.onTapGesture { isTyping = false } }
+            .frame(maxWidth: Self.maximumWidth, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {

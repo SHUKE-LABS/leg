@@ -1803,7 +1803,12 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     func pickForChat(photo: Bool) async throws -> ChatPreview {
         let item: ImageAttachmentCandidate
         if photo { item = try await attachmentSources.pickPhoto() }
-        else { item = try await attachmentSources.pickFile() }
+        else {
+            do { item = try await attachmentSources.pickFile() }
+            catch let failure as ImageAttachmentFailure where failure == .tooLarge(.shared) {
+                throw ImageAttachmentFailure.chatFileTooLarge
+            }
+        }
         return try ChatPreview.picked(item, photo: photo)
     }
 
@@ -1816,7 +1821,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     func publishChatFile(_ data: Data, name: String, id: String) throws {
         guard phase == .running else { throw GuestSessionError.notRunning }
-        guard pendingCopy != id else { return }
+        if pendingCopy == id,
+           (try? BridgeFileSystem.withManagedCopy(managedRoot: chatRoot, copyID: id, name: name, { $0.size })) != nil {
+            return
+        }
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let transfer = try BridgeTransfer(staging: staging)
         defer { transfer.discard() }
@@ -1903,8 +1911,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 // A session that ended while the picker was up does not
                 // take the image: the store refuses its generation.
                 let staged = try store.stage(candidate, source: source, generation: generation)
-                self.attachmentPreviews[staged.id] = UIImage(data: candidate.data)?
-                    .preparingThumbnail(of: CGSize(width: 64, height: 64))
+                self.attachmentPreviews[staged.id] = candidate.thumbnail
                 self.publishAttachments(status: "\(staged.label) is ready to insert.")
             } catch {
                 self.publishAttachments(status: (error as? ImageAttachmentFailure ?? .unreadable).message)
