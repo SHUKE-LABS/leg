@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import notify
 @testable import LegHost
 
 /// The lifecycle of the guest session.
@@ -349,6 +350,44 @@ final class GuestHostLifecycleTests: XCTestCase {
         XCTAssertTrue(control.consume(true), "the reset of the launch was not used")
         XCTAssertFalse(control.consume(true), "the reset was used a second time")
         XCTAssertFalse(control.consume(false), "a launch without the reset asked for one")
+    }
+
+    /// A slow start that is never released goes on at its limit.
+    func testASlowStartWithoutAReleaseEndsAtItsLimit() async throws {
+        let hold = SlowStartHold(name: "com.shukelabs.leg.tests.\(UUID().uuidString)")
+        let start = ProcessInfo.processInfo.systemUptime
+
+        let released = try await hold.wait(limit: 1)
+
+        XCTAssertFalse(released, "a hold nobody released was released")
+        XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - start, 1)
+    }
+
+    /// A release ends a wait that is under way.
+    func testAReleaseEndsTheWaitOfASlowStart() async throws {
+        let name = "com.shukelabs.leg.tests.\(UUID().uuidString)"
+        let hold = SlowStartHold(name: name)
+        let waiting = Task { try await hold.wait(limit: 60) }
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertEqual(notify_post(name), 0)
+
+        let released = try await waiting.value
+        XCTAssertTrue(released, "the release did not end the wait")
+    }
+
+    /// A release before the wait is not lost, and a chain that starts again
+    /// does not wait for another one.
+    func testAReleaseBeforeTheWaitCountsForEveryWait() async throws {
+        let name = "com.shukelabs.leg.tests.\(UUID().uuidString)"
+        let hold = SlowStartHold(name: name)
+        XCTAssertEqual(notify_post(name), 0)
+
+        let first = try await hold.wait(limit: 5)
+        let second = try await hold.wait(limit: 0)
+
+        XCTAssertTrue(first, "the early release was lost")
+        XCTAssertTrue(second, "the second wait needed another release")
     }
 
     /// The program arguments of a launch keep their order, and a control

@@ -1,4 +1,5 @@
 import XCTest
+import notify
 
 /// The chat, which is the first screen of the app.
 ///
@@ -29,6 +30,8 @@ final class ChatUITests: XCTestCase {
         send("hello there")
         XCTAssertTrue(app.staticTexts["chat-prompt"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["chat-starting"].exists, "the prompt did not wait for the start")
+        // The name is the one of `SlowStartHold.releaseName` in the app.
+        XCTAssertEqual(notify_post("com.shukelabs.leg.slow-start.release"), 0, "the start was not released")
 
         XCTAssertTrue(reply("first part").waitForExistence(timeout: startTimeout), "no reply")
         XCTAssertFalse(reply("second part").exists, "the reply came in one piece")
