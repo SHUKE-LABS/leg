@@ -5,6 +5,7 @@ use leg_ui_client::{TrailOutcome, TrailTurn};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::editor::normalize_paste;
 use crate::sanitize::{TerminalSanitizer, terminal_safe_text};
 
 const MAX_TOOL_SUMMARY_CHARS: usize = 240;
@@ -140,6 +141,8 @@ pub struct TranscriptTurn {
     render_revision: u64,
     turn_index: Option<u64>,
     prompt: String,
+    /// The prompt as the composer takes it back: text only, without images.
+    prompt_text: String,
     timestamp_ms: Option<u64>,
     outcome_timestamp_ms: Option<u64>,
     outcome: Option<String>,
@@ -159,6 +162,7 @@ impl TranscriptTurn {
             render_revision: 0,
             turn_index: None,
             prompt: terminal_safe_text(prompt),
+            prompt_text: normalize_paste(prompt),
             timestamp_ms: Some(now_ms()),
             outcome_timestamp_ms: None,
             outcome: None,
@@ -171,8 +175,19 @@ impl TranscriptTurn {
         }
     }
 
+    /// Sets the text of a prompt whose display names images.
+    pub fn with_prompt_text(mut self, text: &str) -> Self {
+        self.prompt_text = normalize_paste(text);
+        self
+    }
+
+    pub fn prompt_text(&self) -> &str {
+        &self.prompt_text
+    }
+
     pub fn from_trail(turn: &TrailTurn) -> Self {
-        let mut transcript = Self::new(&prompt_display(&turn.prompt, turn.content.as_deref()));
+        let mut transcript = Self::new(&prompt_display(&turn.prompt, turn.content.as_deref()))
+            .with_prompt_text(&turn.prompt);
         transcript.turn_index = Some(turn.turn_index);
         transcript.timestamp_ms = turn.timestamp_ms;
         transcript.outcome_timestamp_ms = turn.outcome_timestamp_ms;
