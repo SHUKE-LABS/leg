@@ -390,6 +390,25 @@ final class GuestHostLifecycleTests: XCTestCase {
         XCTAssertTrue(second, "the second wait needed another release")
     }
 
+    /// A cancelled start does not go on, neither after a release nor at the
+    /// limit.
+    func testACancelledWaitOfASlowStartThrows() async throws {
+        for (isReleased, limit) in [(true, 60.0), (false, 0.0)] {
+            let name = "com.shukelabs.leg.tests.\(UUID().uuidString)"
+            let hold = SlowStartHold(name: name)
+            if isReleased { XCTAssertEqual(notify_post(name), 0) }
+            // The task shares the actor of the test, so it is cancelled before
+            // it runs.
+            let waiting = Task { try await hold.wait(limit: limit) }
+            waiting.cancel()
+
+            do {
+                _ = try await waiting.value
+                XCTFail("the cancelled wait returned, released: \(isReleased)")
+            } catch is CancellationError {}
+        }
+    }
+
     /// The program arguments of a launch keep their order, and a control
     /// without its value is dropped.
     func testTheProgramArgumentsKeepTheirOrder() {

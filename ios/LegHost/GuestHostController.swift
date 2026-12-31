@@ -601,11 +601,12 @@ final class SlowStartHold {
     }
 
     /// Waits for the release, but not longer than `limit`, and returns
-    /// whether it came.
+    /// whether it came. A cancelled wait throws, even after a release.
     @discardableResult
     func wait(limit: TimeInterval = SlowStartHold.limit) async throws -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + limit
         while true {
+            try Task.checkCancellation()
             var posted: Int32 = 0
             notify_check(token, &posted)
             if posted != 0 { isReleased = true }

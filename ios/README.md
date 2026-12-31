@@ -891,7 +891,7 @@ memory and it never becomes a place where a credential is stored.
 | `-leghost-runtime-corrupt` | The run reports the pinned runtime files as corrupt. |
 | `-leghost-unsupported-architecture` | The run reports an architecture the guest cannot run on. |
 | `-leghost-low-storage` | The run reports the container as too small for the import. |
-| `-leghost-slow-start` | The guest does not start until a test posts the Darwin notification `com.shukelabs.leg.slow-start.release` in the same simulator, so the test can type during the start. Without a release the start goes on after 120 seconds. |
+| `-leghost-slow-start` | Debug builds only. The guest does not start until a test posts the Darwin notification `com.shukelabs.leg.slow-start.release` in the same simulator, so the test can type during the start. Without a release the start goes on after 120 seconds. |
 
 The environment variable `LEGHOST_TERMINAL=1` opens a Debug build on the
 terminal instead of the chat. The UI tests of the terminal set it.
