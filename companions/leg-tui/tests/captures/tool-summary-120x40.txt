@@ -1,40 +1,40 @@
-status: Idle  |  Tool summary fixture  |  model: provider default
-workspace: <workspace> · catalog: Ready · <elapsed>
-┌Sessions───────────────┐┌Rows 1-18 of 18──────────────────────────────────────────────────────────────────────────────┐
-│F3 picker · F8 hide    ││Turn 1                                                                                       │
-│Tool summary fixture   ││You: history fixture prompt 0000                                                             │
-│Status: Ready          ││                                                                                             │
-│                       ││bash · completed · echo output from turn 0000                                                │
-│▶ Tool summary fixture ││bash · exit 7 · check nonzero status                                                         │
-│  Ready                ││bash · completed · truncated output                                                          │
-│  Beta fixture         ││bash · completed · malformed envelope                                                        │
-│  Ready                ││bash · completed · unknown envelope                                                          │
-│                       ││read · completed · history.txt · offset 2 · limit 3                                          │
-│                       ││edit · completed · edit.txt                                                                  │
-│                       ││bash · denied · blocked command                                                              │
-│                       ││write · missing result · missing-result.txt                                                  │
-│                       ││lookup · completed · HIDDEN_UNKNOWN_INPUT                                                    │
-│                       ││Assistant                                                                                    │
-│                       ││history fixture reply 0000                                                                   │
-│                       ││                                                                                             │
-│                       ││Outcome: succeeded                                                                           │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-│                       ││                                                                                             │
-└───────────────────────┘└─────────────────────────────────────────────────────────────────────────────────────────────┘
+status: Idle  |  Tool summary fixture
+┌Sessions───────────────┐You: history fixture prompt 0000
+│F3 picker · F8 hide    │
+│Tool summary fixture   │bash · completed · echo output from turn 0000
+│                       │bash · exit 7 · check nonzero status
+│▶ Tool summary fixture │bash · completed · truncated output
+│  Ready                │bash · completed · malformed envelope
+│  Beta fixture         │bash · completed · unknown envelope
+│  Ready                │read · completed · history.txt · offset 2 · limit 3
+│                       │edit · completed · edit.txt
+│                       │bash · denied · blocked command
+│                       │write · missing result · missing-result.txt
+│                       │lookup · completed · HIDDEN_UNKNOWN_INPUT
+│                       │Assistant
+│                       │history fixture reply 0000
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+│                       │
+└───────────────────────┘
 ┌Composer (Enter send)─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Alpha draft survives session changes                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 Composer focused
+model: trial-fixture · unknown context left · <workspace>

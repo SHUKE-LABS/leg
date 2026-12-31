@@ -77,6 +77,8 @@ pub enum StreamEvent {
     },
     TurnEnd {
         seq: u64,
+        /// The final call's token count and the serving route's window.
+        last_call_context: Option<(u64, u64)>,
         response: Value,
         capped: bool,
         session_id: Option<String>,
@@ -270,7 +272,13 @@ impl StreamDecoder {
                     .and_then(Value::as_bool)
                     .ok_or(StreamFailure::InvalidField("capped"))?;
                 self.ended = true;
+                let last_call_context = object
+                    .get("last_call_tokens")
+                    .and_then(Value::as_u64)
+                    .zip(object.get("context_window_tokens").and_then(Value::as_u64))
+                    .filter(|(_, window)| *window > 0);
                 StreamEvent::TurnEnd {
+                    last_call_context,
                     seq,
                     response,
                     capped,
@@ -457,7 +465,7 @@ mod tests {
 
     #[test]
     fn the_final_request_record_names_the_serving_model() {
-        let event = accept_after_start(json!({
+        let mut record = json!({
             "event": "turn_end",
             "capped": false,
             "response": {
@@ -467,9 +475,24 @@ mod tests {
                 "kind": "response",
                 "exchange": {"exchange": {"request": {"model": "fallback"}}},
             },
-        }))
-        .unwrap();
+        });
+        let event = accept_after_start(record.clone()).unwrap();
         assert_eq!(event.serving_model(), Some("fallback"));
+        record["last_call_tokens"] = json!(42);
+        for (window, expected) in [
+            (json!(100), Some((42, 100))),
+            (json!(0), None),
+            (json!("100"), None),
+        ] {
+            record["context_window_tokens"] = window;
+            let StreamEvent::TurnEnd {
+                last_call_context, ..
+            } = accept_after_start(record.clone()).unwrap()
+            else {
+                panic!("expected turn_end")
+            };
+            assert_eq!(last_call_context, expected);
+        }
     }
 
     #[test]

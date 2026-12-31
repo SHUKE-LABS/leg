@@ -43,6 +43,7 @@ and every other file in the guest. At launch the host decides by what differs:
 | A guest program in `/usr/local/bin`, or the `bash` shim | replaced |
 | The marker is missing or unreadable | replaced |
 | The Shortcut Skill, `/root/.agents/skills/shortcuts/SKILL.md`, is missing, changed, or not the one in the app | kept; the Skill of the app is written into it |
+| The name servers, `/etc/resolv.conf` | kept; the host writes the file again, see [Name servers](#name-servers) |
 | Any other file | kept |
 
 A change the user makes to the Shortcut Skill is therefore not kept. When the
@@ -81,6 +82,23 @@ iOS writes the URL a process coordinates on to the log, so the host
 coordinates on a temporary link, `tmp/claim-<uuid>`, that iOS resolves to the
 picked item. With debug logging turned on, iOS still logs the path when the
 app opens the security scope of the item; it does not keep those lines.
+
+## Name servers
+
+The host writes `/etc/resolv.conf` in the guest, and the pinned Alpine root has
+none. `GuestNameServers` takes the name servers and the search domains that iOS
+reports and writes the file before every session and after every change of the
+network path, such as Wi-Fi to cellular. The guest reads the file at every
+lookup, so no restart is needed. A root that an earlier build imported gets the
+file the same way, without a new import.
+
+- An IPv4 or IPv6 server gets one `nameserver` line. A link-local IPv6 address
+  carries the number of its interface (`fe80::1%4`), and is left out when iOS
+  gives none.
+- When iOS reports no server, the file stays as it is until the next change.
+- A change you make to the file is overwritten at the next write.
+- iOS does not ask for local network access when the name server is on your
+  network.
 
 ## The state of a session
 

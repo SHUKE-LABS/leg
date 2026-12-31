@@ -676,6 +676,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     private var pins: HostPins?
     /// The root the guest runs in.
     private var activeRoot = ""
+    /// The name servers of the guest, once the runtime is booted.
+    private var nameServers: GuestNameServers?
     /// The loopback fixture, in a fixture run.
     private var fixture: LoopbackFixture?
     /// The durable ledger of the requests the fixture accepted.
@@ -990,6 +992,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 watchExchangeTrail(root: activeRoot)
             }
             try await bootRuntime(root: activeRoot)
+            await writeNameServers()
             state.boots += 1
             watchGuestExit()
 
@@ -1464,6 +1467,19 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 }
             }
         }
+    }
+
+    /// Gives the guest the name servers of iOS before its session starts, and
+    /// again whenever the network path changes.
+    ///
+    /// The runtime mounts one root per process, so one writer serves every
+    /// session of it.
+    private func writeNameServers() async {
+        let servers = nameServers ?? GuestNameServers(
+            activeRoot: URL(fileURLWithPath: activeRoot, isDirectory: true), adopt: Self.adoptGuestTree)
+        nameServers = servers
+        await servers.update()
+        servers.followNetworkPath()
     }
 
     /// Reports the end of the guest program to the user.

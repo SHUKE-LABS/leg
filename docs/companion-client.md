@@ -401,18 +401,31 @@ and dual-session stream. Run them with:
 cargo test --locked --manifest-path companions/Cargo.toml -p leg-tui
 ```
 
-The conversation uses a two-row header, a one-row footer, and a composer that
-grows from one to four content rows as the draft wraps. The remaining height
-goes to the conversation. The session rail is hidden below 105 columns; at
+The empty conversation offers three example requests. The empty composer
+says `Ask leg to do anything` and shows `/ commands · @ files · ? keys`.
+These hints disappear as you type. The draft grows from one to four content
+rows as it wraps. The conversation uses the remaining space.
+
+The line below the composer shows the model, estimated context left and
+workspace folder, with `+N` for additional directories. Before the first
+turn it shows the configured model or the provider's default model name.
+A provider without either shows `model not set`. A fresh conversation starts
+at 100%. After a successful turn, leg subtracts the final provider call's
+input and output tokens from the serving route's window. The result estimates
+room left before the next request adds instructions or compacts history.
+The estimate is unknown for restored history, while waiting for new usage,
+after a failure, stop or model change, or when the provider or an older leg
+omits the figures.
+
+The session rail is hidden below 105 columns; at
 wider sizes F8 toggles it, while F3 always opens the full session picker. The
 inspector docks only when it leaves at least 60 columns for the conversation
 and 36 for details; otherwise it opens as an Esc-dismissible overlay. Long
 header values are elided to fit, and the session picker retains complete
 titles and workspace paths plus the current model when known.
 
-Below 80 columns the TUI uses one column. The header takes three rows: status
-and title, workspace, then catalog state, elapsed time, and the active tool or
-else the model. Status text wraps to at most three footer rows. Dialogs and the
+Below 80 columns the TUI uses one column. Notices wrap to at most three
+rows above the status line. Dialogs and the
 command palette fill the terminal, and the inspector covers everything above the
 composer. The session picker shows details only for the selected session, and a
 long title leaves room for its state and age. Text that does not fit ends in
@@ -608,15 +621,16 @@ workspace selection/replacement, search, inspect, copy/save, export, retry,
 rail visibility, Stop, help, and Exit. Unavailable actions remain visible with
 their reason. State is refreshed when an action is invoked, so a completed run
 or a new owner cannot make a stale Stop or retry act on a different operation.
-The footer hints at actions enabled for the viewed session; status and named
-background activity keep priority. F1 remains the complete keyboard guide.
+Notices and named background activity appear above the status line.
+F1 opens the complete keyboard guide.
 Ctrl-R in the inspector and palette retry offer an explicit retry only for the
 latest failed, interrupted, or incomplete turn. Confirm with Y after reading
 `Retry sends this prompt again and may repeat tool side effects.` Press N or Esc
 to cancel; Enter also cancels without resending.
 
-User prompts, assistant messages, tool placeholders, outcomes, errors, and
-warnings have separate labels and spacing, including when color is disabled.
+The conversation has no frame or numbered turn headings. A successful answer
+ends with its text. Failed and stopped turns keep a short status line.
+Prompts, replies, tools, errors and warnings remain distinct without color.
 Assistant headings, lists, inline code, and fenced code receive lightweight
 Markdown styling. Code content and indentation stay literal. Unsupported or
 malformed inline syntax stays readable as source, and an unfinished streamed
@@ -624,13 +638,12 @@ fence shows its content as code. Inspector copy/save and transcript export keep
 the sanitized source and original line breaks; Markdown formatting and visual
 wrapping are only for the reader.
 
-The two-row conversation header shows the viewed session title, workspace
-(followed by `+N` when directories were added),
-model, turn state, elapsed time, and active tool when present. It shows Idle,
+The header shows the turn state and session title. A second row appears
+for a catalog problem, a running clock or an active tool. States include Idle,
 Starting, Running, Stopping, Succeeded, Failed, Interrupted, Incomplete, Capped,
 or `Succeeded (truncated)` as text, including when color is disabled. A missing
 terminal outcome is incomplete; forced cleanup is labeled separately from a
-graceful interruption. When a fallback route serves the turn, the header names
+graceful interruption. When a fallback route serves the turn, the status line names
 the model that answered, and a `Notice:` row below the prompt names both models
 and the reason for the switch. Streamed text is grouped by round and block, then
 reconciled with the authoritative terminal response so earlier tool rounds stay visible once.
@@ -640,7 +653,8 @@ sequences split across stream deltas, from provider text, tool data, errors, and
 stderr.
 
 PageUp and PageDown move by visible transcript rows; Ctrl-End follows the newest
-text. The viewport anchors each row to its source message/block and byte offset,
+text. A scrollable history shows `Rows a-b of N` above the conversation.
+The viewport anchors each row to its source message/block and byte offset,
 so new stream chunks and response reconciliation keep the same reading position
 and show a new-content indication. Resize keeps that source position as wrapping
 changes. Search jumps into the matching block, and long unbroken text wraps
@@ -658,7 +672,7 @@ test uses the local fake provider and explicit binary paths. It covers 48x24,
 non-TTY startup, color-disabled output, session creation/rename/reopen after
 restart, the command list and an unknown command,
 palette filtering/cancellation/availability and stale-action races,
-enabled-action footer hints, command-palette captures at 48x24, 80x24, and 120x40,
+model and context status, command-palette captures at 48x24, 80x24, and 120x40,
 history search and inspection, cross-interface busy rejection, named
 background Stop selection, draft and scroll retention, copy/export
 confirmation, a 1,000-turn history, composer and active-turn workflows, and the

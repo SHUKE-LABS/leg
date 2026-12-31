@@ -198,6 +198,8 @@ impl ToolRegistry {
 pub struct TurnOutcome {
     /// The final reply; its `usage` sums every provider call in the turn.
     pub reply: AssistantReply,
+    /// Tokens used by the final call and the serving route's context window.
+    pub last_call_context: Option<(u64, u64)>,
     /// The intermediate turns appended after the input history — each
     /// `tool_use` reply followed by its `tool_result` user turn — excluding
     /// the final reply.
@@ -428,6 +430,7 @@ struct ContextCall<'a> {
 }
 
 struct ContextExecution<'a, 'b> {
+    serving_window: Option<u64>,
     state: &'a mut ContextState,
     call: &'a mut Option<ContextCall<'b>>,
 }
@@ -820,6 +823,7 @@ impl<T: Transport> ToolLoop<T> {
         }
         let mut transcript_start = messages.len();
         let mut context_execution = ContextExecution {
+            serving_window: None,
             state: &mut context_state,
             call: &mut context_call,
         };
@@ -863,16 +867,7 @@ impl<T: Transport> ToolLoop<T> {
             if let Some(max_tool_rounds) = self.max_tool_rounds
                 && rounds >= max_tool_rounds
             {
-                reply.usage = usage;
-                return TransportCall::with_trace(
-                    Ok(TurnOutcome {
-                        reply,
-                        transcript: messages.split_off(transcript_start),
-                        capped: true,
-                    }),
-                    attempts,
-                    trace,
-                );
+                break;
             }
             if let Err(error) = notify_tool_observers(
                 observe,
@@ -997,12 +992,20 @@ impl<T: Transport> ToolLoop<T> {
             usage = add_usage(usage, reply.usage);
         }
 
+        let capped = reply.stop_reason == Some(StopReason::ToolUse);
+        let last_call_context = reply
+            .usage
+            .input_tokens
+            .zip(reply.usage.output_tokens)
+            .map(|(input, output)| input.saturating_add(output))
+            .zip(context_execution.serving_window);
         reply.usage = usage;
         TransportCall::with_trace(
             Ok(TurnOutcome {
                 reply,
                 transcript: messages.split_off(transcript_start),
-                capped: false,
+                capped,
+                last_call_context,
             }),
             attempts,
             trace,
@@ -1183,6 +1186,7 @@ impl<T: Transport> ToolLoop<T> {
             .transport
             .send_transaction(&mut planner, event_sink, on_switch);
         let baseline = planner.serving_baseline();
+        context.serving_window = planner.budget.map(|budget| budget.window_tokens);
         (call, baseline)
     }
 }
@@ -4672,6 +4676,38 @@ pub(crate) mod tests {
             "the retained anchor keeps the original image block"
         );
         assert_paired_tool_rounds(&requests[1]);
+    }
+
+    #[test]
+    fn last_call_context_uses_only_the_final_reply_and_serving_window() {
+        use crate::transport::routes::RouteContext;
+        let transport = RouteBudgetTransport::new(vec![
+            RouteBudgetTransport::route("primary", RouteContext::Unfit { window_tokens: 1 }),
+            RouteBudgetTransport::route(
+                "fallback",
+                RouteContext::Managed(context_budget(64000, 1000, 500)),
+            ),
+        ]);
+        transport.replies.borrow_mut().extend([
+            tool_use_reply("toolu_1", "echo"),
+            tool_use_reply("toolu_2", "echo"),
+            AssistantReply::with_usage(
+                "done",
+                TokenUsage {
+                    input_tokens: Some(50),
+                    output_tokens: Some(5),
+                },
+            ),
+        ]);
+        let tool_loop = ToolLoop::new(
+            transport,
+            echo_registry(std::rc::Rc::new(Cell::new(0))),
+            None,
+        );
+        let outcome = tool_loop.run(&[Message::user("go")]).unwrap();
+        assert_eq!(outcome.last_call_context, Some((55, 64000)));
+        assert_eq!(outcome.reply.usage.input_tokens, Some(52));
+        assert_eq!(outcome.reply.usage.output_tokens, Some(9));
     }
 
     #[test]

@@ -88,6 +88,7 @@ result of each row, the iOS version and the build with the release.
 | Install and open | The provider form opens. **About** shows the version and build, the notices and the privacy text |
 | Save an empty key, then a valid provider | The field names the problem; the valid form starts the guest |
 | Send one prompt | The turn completes |
+| Send one prompt to a provider by host name, such as `https://api.anthropic.com`, on Wi-Fi; then turn Wi-Fi off and send another on cellular, without a restart | Both turns get an answer of the provider; its authentication error counts |
 | Send one prompt with a wrong key | The error of the provider shows, without the key |
 | Ask for a video and deny Photos | The guest gets `denied` and says that Photos access was refused |
 | Allow limited Photos access and ask again | Only the selected items are found |

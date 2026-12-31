@@ -153,7 +153,7 @@ def rename_current_session(terminal: harness.TerminalProcess, title: str) -> Non
     terminal.write("\r")
     terminal.wait_contains(title)
     terminal.write("\r")
-    terminal.wait_contains(f"{title}  |  model:")
+    terminal.wait_contains(f"|  {title}")
 
 
 def create_new_session(terminal: harness.TerminalProcess, title: str) -> None:

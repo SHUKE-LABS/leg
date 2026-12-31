@@ -741,10 +741,12 @@ jobs:
             -resultBundlePath "${RUNNER_TEMP}/leghost-shortcut-bridge.xcresult" \
             -parallel-testing-enabled NO \
             -only-testing:LegHostUITests/LegHostUITests/testResizingWhileTheGuestReapsCommandsDoesNotDeadlock \
+            -only-testing:LegHostUITests/LegHostUITests/testTheTerminalTakesInputAndFollowsTheRotation \
             -only-testing:LegHostUITests/LegHostUITests/testMkdirMakesTheParentsOfAnAbsolutePath \
             -only-testing:LegHostUITests/LegHostUITests/testTheSessionStartsInTheHomeDirectory \
             -only-testing:LegHostUITests/LegHostUITests/testTheSessionStartsInSlashWithoutItsStartDirectory \
             -only-testing:LegHostUITests/LegHostUITests/testTheSessionStartsWithTheSizeOfTheTerminal \
+            -only-testing:LegHostUITests/LegHostUITests/testTheFirstSessionHasANameServer \
             -only-testing:LegHostUITests/LegHostUITests/testARealShortcutJSONResultCrossesTheHostAndGuestBoundary \
             -only-testing:LegHostUITests/LegHostUITests/testAnApprovedShortcutRunSurvivesTheShortcutsApp \
             -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundInterruptsTheTurnAndKeepsTheTrail \

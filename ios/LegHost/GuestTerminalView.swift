@@ -25,6 +25,15 @@ final class GuestTerminalWebView: WKWebView {
     override var canBecomeFirstResponder: Bool { false }
 }
 
+/// A hidden field that forwards deletion even though it never holds text.
+private final class GuestTerminalInputField: UITextField {
+    var onDeleteBackward: (() -> Void)?
+
+    override func deleteBackward() {
+        onDeleteBackward?()
+    }
+}
+
 /// The view that hosts hterm and forwards the keyboard to the guest.
 ///
 /// The keyboard goes into a hidden text field under the terminal, so the
@@ -38,7 +47,7 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
     /// The field that takes the keyboard. The terminal is a web view, so the
     /// keyboard goes through a text field that forwards everything to the
     /// guest.
-    private let inputField = UITextField()
+    private let inputField = GuestTerminalInputField()
     private var focusObserver: NSObjectProtocol?
     /// The font the terminal currently uses.
     private var appliedFontSize = GuestTerminalUIView.maximumFontSize
@@ -139,6 +148,9 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
         inputField.autocapitalizationType = .none
         inputField.spellCheckingType = .no
         inputField.accessibilityIdentifier = "guest-input"
+        inputField.onDeleteBackward = { [weak self] in
+            self?.controller?.sendInput("\u{7f}")
+        }
         inputField.translatesAutoresizingMaskIntoConstraints = false
         insertSubview(inputField, at: 0)
         NSLayoutConstraint.activate([
@@ -183,11 +195,8 @@ final class GuestTerminalUIView: UIView, GuestTerminalSink, UITextFieldDelegate 
 
     // MARK: - Keyboard
 
-    /// The text field hands every key to the guest.
-    ///
-    /// The field keeps its own text empty: the terminal shows the characters,
-    /// not the field. The delete key arrives as the delete character, which
-    /// the guest expects as the delete key.
+    /// The text field hands every typed character to the guest. It stays empty,
+    /// so deletion is forwarded by `GuestTerminalInputField.deleteBackward()`.
     func textField(_ textField: UITextField,
                    shouldChangeCharactersIn range: NSRange,
                    replacementString string: String) -> Bool {
