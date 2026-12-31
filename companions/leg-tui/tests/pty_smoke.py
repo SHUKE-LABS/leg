@@ -890,6 +890,22 @@ def start_prompt(
             "a command started a provider request"
         )
 
+        listed = workspace / "at-list-folder" / "zebra.rs"
+        listed.parent.mkdir()
+        listed.write_text("", encoding="utf-8")
+        os.write(master_fd, b"@zeb")
+        read_until(master_fd, child, capture, "> at-list-folder/zebra.rs")
+        os.write(master_fd, b"\r")
+        read_until(master_fd, child, capture, "@at-list-folder/zebra.rs")
+        read_until_not_contains(master_fd, child, capture, "Tab/Enter insert")
+        os.write(master_fd, b"\x7f" * len("@at-list-folder/zebra.rs "))
+        read_until_not_contains(master_fd, child, capture, "zebra")
+        listed.unlink()
+        listed.parent.rmdir()
+        assert request_status(status_url)["requests"] == expected_requests, (
+            "choosing a file started a provider request"
+        )
+
         os.write(master_fd, b"typed line?")
         os.write(master_fd, b"\x1b\r")
         os.write(master_fd, "first line: 中文".encode())
