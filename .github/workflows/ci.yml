@@ -848,6 +848,7 @@ jobs:
               testAReplyRendersMarkdownAndItsTextIsCopied
               testTheScreensFitTheLargestTextInBothLanguages
           - shard: ui-chat-actions
+            device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-12
             class: ChatUITests
             tests: >-
               testAnExamplePreservesTypedText
@@ -973,6 +974,12 @@ jobs:
           set -euo pipefail
           read -r -a tests <<<"${TESTS}"
           if [[ "${{ matrix.shard }}" == ui-chat-actions ]]; then
+            # Seed the dedicated simulator before the first reboot so Files
+            # can index the document independently of picker presentation.
+            xcrun simctl install "${SIMULATOR_UDID}" build/dd/Build/Products/Debug-iphonesimulator/LegHost.app
+            data="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" com.shukelabs.leg data)"
+            mkdir -p "${data:?}/Documents"
+            printf 'chat document' >"${data}/Documents/Example.txt"
             export CHAT_ACTION_RESULTS="$PWD/build/chat-actions"
           fi
           ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" \

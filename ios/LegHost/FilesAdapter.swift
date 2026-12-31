@@ -64,9 +64,7 @@ final class LiveDocumentPresenter: BridgeDocumentPresenter {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("-leghost-chat-document") {
-            let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            try Data("chat document".utf8).write(to: folder.appendingPathComponent("Example.txt"))
-            picker.directoryURL = folder
+            picker.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         }
         #endif
         return try await present(picker)

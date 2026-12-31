@@ -943,6 +943,16 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         #endif
         do {
             #if DEBUG
+            #if targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-leghost-chat-document") {
+                // Give Files time to index the document before presenting a picker.
+                let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let file = folder.appendingPathComponent("Example.txt")
+                if !FileManager.default.fileExists(atPath: file.path) {
+                    try Data("chat document".utf8).write(to: file, options: .withoutOverwriting)
+                }
+            }
+            #endif
             if ProcessInfo.processInfo.arguments.contains("-leghost-chat-paste") {
                 UIPasteboard.general.string = "chat clipboard"
             }

@@ -45,7 +45,9 @@ private struct ChatExamples: View {
         Button { fill(prompt) } label: {
             Text(prompt).multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(minHeight: 44)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
         }
         .accessibilityIdentifier("example-\(id)")
     }

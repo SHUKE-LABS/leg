@@ -209,6 +209,11 @@ final class ChatUITests: XCTestCase {
 
     func testChatVideoExample() {
         requestPhotos(allow: true)
+        // SpringBoard can take longer than the 30 s bridge deadline to
+        // deliver the grant. Retry once through the UI after that turn ends.
+        XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: turnTimeout))
+        let retry = app.buttons["chat-retry"]
+        if retry.exists { retry.tap() }
         completed()
     }
 
