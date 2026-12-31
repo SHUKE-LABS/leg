@@ -40,7 +40,7 @@ struct guest_pinned_input {
 /*
  * The compatibility contract the guest bundle manifest has to declare. The
  * bundle kind tells the ios-mobile bundle apart from the generic iSH bundle,
- * which ships leg-web instead of leg-bridge and declares no kind.
+ * which has no leg-bridge and declares no kind.
  */
 struct guest_compatibility {
     const char *bundle_kind;
@@ -59,7 +59,7 @@ struct guest_pins {
 };
 
 /* The guest programs of the ios-mobile bundle staged into the guest root. */
-#define GUEST_PROGRAM_COUNT 4
+#define GUEST_PROGRAM_COUNT 5
 extern const char *const guest_program_names[GUEST_PROGRAM_COUNT];
 
 /* Where the staged programs and the guest bundle marker live in the guest. */
@@ -76,8 +76,8 @@ extern const char *const guest_program_names[GUEST_PROGRAM_COUNT];
 /* The mobile-only Skill is staged into the guest's existing user Skills root. */
 #define GUEST_SHORTCUT_SKILL_PATH "/root/.agents/skills/shortcuts/SKILL.md"
 
-/* The guest bundle archive holds exactly these six files. */
-#define GUEST_BUNDLE_FILE_COUNT 6
+/* The guest bundle archive holds exactly these seven files. */
+#define GUEST_BUNDLE_FILE_COUNT 7
 extern const char *const guest_bundle_file_names[GUEST_BUNDLE_FILE_COUNT];
 
 enum guest_provision_status {

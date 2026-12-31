@@ -408,20 +408,15 @@ permission and the retry would not change the conclusion. No further phone run
 is needed, and the phone was released to xps #310. The run makes no LAN or
 cross-device claim.
 
-LegHost today embeds iSH and renders its terminal in a `WKWebView`. It ships
-the `ios-mobile` bundle, which has no `leg-web`, and reads its pinned inputs
-from the app bundle, so the generic archive cannot be injected on the device.
-The same provisioner on the build host rejects the generic archive. Against the
-current pins it fails with `leg_guest_bundle has the digest 8709e97d…, expected
-04cb0ff1…`. Under `ios-mobile` pins carrying the generic digest it fails with
-`the guest bundle contains an unexpected file: leg-web`. The `generic-bundle`
-fixture in `ios/tests/guest_provision_test.c` asserts the same rejection.
+LegHost embeds iSH and ships the `ios-mobile` bundle. The app starts that
+bundle's `leg-web` on loopback and uses only its API; see
+[`ios/README.md`](../ios/README.md#session-api). The app and the server run in
+one foreground app, so the missing background activity of iSH does not matter
+there.
 
-`leg-web` therefore stays only in the generic iSH artifact. The mobile follow-up
-belongs to LegHost and needs its own ticket. LegHost would ship `leg-web` in its
-own pinned bundle and open the UI in an in-app `WKWebView`. The server and the
-page would then run in one foreground app, with no separate iSH, no Safari, and
-no background termination.
+The generic archive is no input of LegHost: it has no `leg-bridge` and declares
+no `bundle_kind`. The `generic-bundle` fixture in
+`ios/tests/guest_provision_test.c` asserts that the provisioner rejects it.
 
 ## Validation
 

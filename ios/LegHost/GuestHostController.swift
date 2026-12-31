@@ -78,6 +78,8 @@ struct HostLaunchOptions {
     var resetGuest = false
     /// The guest program the session runs.
     var program = HostLaunchOptions.defaultProgram
+    /// The program of the session API, which runs next to the guest TUI.
+    var webProgram = HostLaunchOptions.webProgram
     /// The arguments the guest program gets after its own, in order.
     ///
     /// The control is DEBUG-only: the simulator tests start a program of the
@@ -156,6 +158,8 @@ struct HostLaunchOptions {
     static let missingProgram = "/usr/local/bin/leg-missing-fixture-program"
     /// The provider program of the pinned bundle.
     static let legProgram = "/usr/local/bin/leg"
+    /// The session API program of the pinned bundle.
+    static let webProgram = "/usr/local/bin/leg-web"
     /// The supervisor program of the pinned bundle.
     static let supervisorProgram = "/usr/local/bin/leg-ui-supervisor"
 
@@ -336,7 +340,7 @@ struct HostState: Equatable {
 }
 
 /// Keeps C strings alive for as long as the C structures that point at them.
-private final class CStringStorage {
+final class CStringStorage {
     private var buffers: [UnsafeMutablePointer<CChar>] = []
 
     func cString(_ text: String) -> UnsafePointer<CChar> {
@@ -615,7 +619,15 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     private static let sizeRepeatDelay: TimeInterval = 1
 
     /// The launch controls of this run.
-    private var options = HostLaunchOptions.current()
+    private var options: HostLaunchOptions
+    /// The controls a test gave this host instead of the ones of the launch.
+    private let fixedOptions: HostLaunchOptions?
+
+    /// The session API of the guest.
+    let sessionService = GuestSessionService()
+    /// The client of the session API. It stays valid when the session starts
+    /// again.
+    var sessionClient: GuestSessionClient { GuestSessionClient(service: sessionService) }
 
     /// The host-owned list of exact Shortcuts the guest may invoke.
     let shortcutRegistry = ShortcutRegistrationStore()
@@ -729,6 +741,12 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         "LEG_EVENT_LOG=/tmp/leg-ios-fixture/exchange.jsonl",
         "NO_COLOR=1",
     ]
+
+    init(launchOptions: HostLaunchOptions? = nil) {
+        fixedOptions = launchOptions
+        options = launchOptions ?? HostLaunchOptions.current()
+        super.init()
+    }
 
     // MARK: - Lifecycle
 
@@ -857,7 +875,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// the state of the device the same way.
     func prepareHost() async throws {
         phase = .preparing
-        options = HostLaunchOptions.current()
+        options = fixedOptions ?? HostLaunchOptions.current()
         // The reset control belongs to the launch: the first chain of the
         // process uses it, and a chain that starts again keeps the state of
         // the run that was stopped.
@@ -1000,6 +1018,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             try await startSession()
             state.sessions += 1
             state.guestTasks = Int(guest_runtime_running_tasks())
+            startSessionService()
             startOutputPump()
             phase = .running
             detail = reusedVerifiedRoot ? "Guest running (reused root)" : "Guest running"
@@ -1033,6 +1052,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guest_runtime_set_exit_notify(nil, nil)
         exitContext = nil
         shortcutsAdapter.cancelAll()
+
+        // A start of the session API that is under way ends first: a program
+        // that starts after the kill below would outlive the session.
+        await sessionService.stop()
 
         // The work of the bridge adapters ends before the guest does: a
         // picker or a copy of the session must not outlive it.
@@ -1547,6 +1570,20 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 }
             }
         }
+    }
+
+    /// Starts the session API next to the guest TUI.
+    ///
+    /// The terminal does not wait for it, and a failure stays with the
+    /// service. A run of another guest program has no session API.
+    private func startSessionService() {
+        guard options.program == HostLaunchOptions.defaultProgram else { return }
+        sessionService.start(launch: GuestSessionService.guestLaunch(
+            program: options.webProgram,
+            arguments: [options.webProgram, "--bind", "127.0.0.1:0", "--no-open",
+                        "--leg-bin", HostLaunchOptions.legProgram,
+                        "--supervisor-bin", HostLaunchOptions.supervisorProgram],
+            environment: guestEnvironment()))
     }
 
     // MARK: - Capability bridge

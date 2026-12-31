@@ -124,7 +124,7 @@ else
     error "the notices of the guest programs are missing"
 fi
 
-# The guest: exactly the pinned archives, and the four programs in the bundle.
+# The guest: exactly the pinned archives, and the five programs in the bundle.
 index=0
 : >"${work}/expected"
 while name="$(plutil -extract "inputs.${index}.filename" raw -o - "${IOS}/LegHost/PinnedInputs.plist" 2>/dev/null)"; do
@@ -143,7 +143,7 @@ done
 if [[ "$(find "${app}/PinnedInputs" -type f ! -name .gitkeep -exec basename {} \; | sort)" != "$(sort "${work}/expected")" ]]; then
     error "PinnedInputs holds other files than the pinned ones"
 fi
-for program in leg leg-tui leg-ui-supervisor leg-bridge; do
+for program in leg leg-tui leg-web leg-ui-supervisor leg-bridge; do
     if [[ -f "${work}/guest/${program}" ]] &&
         (cd "${work}/guest" && grep "  ${program}\$" SHA256SUMS | shasum -a 256 -c - >/dev/null 2>&1); then
         echo "guest program: ${program}"

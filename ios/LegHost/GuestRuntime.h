@@ -51,6 +51,26 @@ int guest_runtime_start_session(const char *program, const char *arguments,
  * capability bridge could not be made in the guest. */
 #define GUEST_RUNTIME_BRIDGE_ERROR (-10001)
 
+/*
+ * Runs `program` next to the session, in `/root` and without a terminal. The
+ * arguments and the environment have the form guest_runtime_start_session
+ * takes.
+ *
+ * The program reads from /dev/null, and its output and its errors go to a
+ * pipe. `output_fd` takes the read end of the pipe, which the caller drains
+ * and closes. The pipe ends when the last process that holds it is gone. A
+ * stop of the session writes NUL bytes into it, so the reader skips them.
+ *
+ * One service runs at a time, and the stop of the session ends it as well.
+ * Returns 0, or a negative errno with nothing left to close.
+ */
+int guest_runtime_start_service(const char *program, const char *arguments,
+                                size_t argument_count, const char *environment, int *output_fd);
+
+/* Registers the callback that is invoked when the program of the service
+ * ended. */
+void guest_runtime_set_service_exit_notify(guest_exit_notify_callback callback, void *context);
+
 /* Registers the callback that is invoked after guest output was queued. */
 void guest_runtime_set_output_notify(guest_output_notify_callback callback, void *context);
 
@@ -152,6 +172,12 @@ int guest_runtime_check_exit_walk_race(int rounds, int tasks);
 /* The host name copied into the guest uname structure must fit its fixed
  * field, even when the host supplies a longer name. */
 int guest_runtime_check_uname_hostname_bounds(void);
+
+/* Kills the program of the service. Returns false when none runs. */
+bool guest_runtime_kill_service(void);
+
+/* The number of guest processes with `text` in their arguments. */
+int guest_runtime_count_arguments(const char *text);
 
 /* One FUTEX_WAIT_BITSET call of a guest task on a futex word that holds 0. */
 struct guest_futex_wait_check {
