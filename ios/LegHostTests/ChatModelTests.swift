@@ -288,6 +288,80 @@ final class ChatModelTests: XCTestCase {
         XCTAssertEqual(guest.created.count, 2)
     }
 
+    func testAnOldConversationOpensWithItsTurnsAndGoesOn() async throws {
+        guest.listed = [listed("s-old", [turn(0, "before", "succeeded", extra: ["reply": "then"])], updated: 5),
+                        listed("draft-1", [])]
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.isConnected }
+        XCTAssertNil(chat.conversations)
+        await chat.loadConversations()
+        XCTAssertEqual(chat.conversations?.map(\.title), ["before"], "a session without a turn is listed")
+
+        let old = try XCTUnwrap(chat.conversations?.first)
+        guest.turns = [turn(0, "before", "succeeded", extra: ["reply": "then"])]
+        chat.open(old)
+        XCTAssertEqual(chat.exchanges.map(\.parts), [[.text("then")]], "the messages wait for the guest")
+        XCTAssertTrue(chat.isOpen(old))
+        XCTAssertEqual(chat.title, "before")
+        XCTAssertEqual(defaults.string(forKey: ChatModel.sessionKey), "s-old")
+        send("more")
+        try await waitUntil { self.guest.submits.count == 1 }
+        XCTAssertEqual(guest.submitted, ["s-old"])
+        XCTAssertTrue(guest.created.isEmpty, "the prompt went to a new session")
+    }
+
+    func testAnotherConversationOpensWhileATurnRuns() async throws {
+        try await startTurn("long")
+        guest.stream(["event": "text_delta", "text": "part"])
+        try await waitUntil { self.chat.exchanges.last?.parts == [.text("part")] }
+        guest.active = nil
+        guest.turns = [turn(0, "before", "succeeded", extra: ["reply": "then"])]
+        guest.listed = [listed("s-old", guest.turns)]
+        await chat.loadConversations()
+        chat.open(try XCTUnwrap(chat.conversations?.first))
+        XCTAssertEqual(chat.exchanges.map(\.prompt), ["before"])
+        XCTAssertFalse(chat.isBusy)
+        XCTAssertEqual(guest.stops, 0, "the turn was stopped")
+    }
+
+    func testAPromptThatWaitsKeepsItsConversation() async throws {
+        guest.listed = [listed("s-old", [turn(0, "before", "succeeded")])]
+        await chat.loadConversations()
+        send("hello")
+        XCTAssertFalse(chat.canOpenAnother)
+        chat.open(try XCTUnwrap(chat.conversations?.first))
+        XCTAssertEqual(chat.exchanges.map(\.prompt), ["hello"])
+    }
+
+    func testAReadOnlyConversationTakesNoPrompt() async throws {
+        guest.listed = [listed("s-old", [turn(0, "before", "succeeded")], readOnly: true)]
+        await chat.loadConversations()
+        chat.open(try XCTUnwrap(chat.conversations?.first))
+        XCTAssertTrue(chat.isReadOnly)
+        chat.startNewConversation()
+        XCTAssertFalse(chat.isReadOnly)
+        XCTAssertNil(chat.title)
+    }
+
+    func testAListThatFailsKeepsTheLastOne() async throws {
+        guest.listed = [listed("s-old", [turn(0, "before", "succeeded")])]
+        await chat.loadConversations()
+        XCTAssertFalse(chat.listFailed)
+        guest.listError = .transport(.timedOut)
+        await chat.loadConversations()
+        XCTAssertTrue(chat.listFailed)
+        XCTAssertEqual(chat.conversations?.count, 1)
+        guest.listError = nil
+        await chat.loadConversations()
+        XCTAssertFalse(chat.listFailed)
+    }
+
+    func testTheNameOfASessionIsItsTitle() throws {
+        XCTAssertEqual(listed("s", [turn(0, "prompt", "succeeded")], name: "Named").title, "Named")
+        XCTAssertEqual(listed("s", [turn(0, "prompt", "succeeded")], name: "").title, "prompt")
+        XCTAssertNil(listed("s", []).title)
+    }
+
     func testANewProviderStartsTheGuestAgainBeforeThePrompt() async throws {
         chat.hostChanged(isRunning: true)
         try await waitUntil { self.chat.isConnected }
@@ -335,6 +409,15 @@ final class ChatModelTests: XCTestCase {
             .merging(extra) { $1 }
     }
 
+    private func listed(_ id: String, _ turns: [[String: Any]], name: String? = nil, updated: Int = 1,
+                        readOnly: Bool = false) -> GuestSession {
+        var json: [String: Any] = ["id": id, "created_at_ms": 1, "updated_at_ms": updated, "turns": turns,
+                                   "run_state": "idle", "read_only": readOnly, "ended": false]
+        json["name"] = name
+        let data = try! JSONSerialization.data(withJSONObject: json)
+        return try! GuestSessionClient.decoder.decode(GuestSession.self, from: data)
+    }
+
     private func active(_ prompt: String, text: String) -> [String: Any] {
         ["turn_id": "t-\(guest.submits.count)", "prompt": prompt, "text": text, "status": "running", "tools": [Any]()]
     }
@@ -365,6 +448,9 @@ private final class FakeSessions: ChatSessions {
     var active: [String: Any]?
     var runState = "idle"
     var missing: Set<String> = []
+    /// What the guest lists.
+    var listed: [GuestSession] = []
+    var listError: GuestSessionError?
     var readyError: GuestSessionError?
     /// The error of the next submit.
     var submitError: GuestSessionError?
@@ -373,6 +459,8 @@ private final class FakeSessions: ChatSessions {
 
     private(set) var created: [String?] = []
     private(set) var submits: [Submit] = []
+    /// The sessions of `submits`.
+    private(set) var submitted: [String] = []
     private(set) var follows: [UInt64] = []
     private(set) var stops = 0
 
@@ -423,6 +511,11 @@ private final class FakeSessions: ChatSessions {
         if let readyError { throw readyError }
     }
 
+    func sessions() async throws -> [GuestSession] {
+        if let listError { throw listError }
+        return listed
+    }
+
     func create(name: String?, cwd: String?) async throws -> GuestSession {
         created.append(cwd)
         lastSubmission = nil
@@ -437,6 +530,7 @@ private final class FakeSessions: ChatSessions {
 
     func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64?,
                 to id: String) async throws -> GuestTurnReceipt {
+        submitted.append(id)
         submits.append(Submit(prompt: prompt, requestID: requestID, retryTurnIndex: retryTurnIndex))
         let error = submitError
         submitError = nil

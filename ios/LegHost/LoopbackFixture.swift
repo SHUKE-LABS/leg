@@ -136,6 +136,21 @@ final class LoopbackFixture {
 
     /// The two parts of a chat reply.
     static let chatParts = ["Here is the first part.", " Here is the second part."]
+    /// The reply to a prompt that asks for Markdown.
+    static let chatMarkdown = """
+        ## Two ways to list files
+
+        1. Use `ls` for the **names**
+        2. Use `find` for a *whole tree*
+           - It also reads subfolders
+
+        ```sh
+        find . -name "*.txt"
+        ls -la
+        ```
+
+        More in the [manual](https://www.gnu.org/software/findutils/).
+        """
     /// The time between the two parts.
     private static let chatPartDelay: TimeInterval = 5
     /// The chat prompts that were refused once.
@@ -317,6 +332,7 @@ final class LoopbackFixture {
     /// - `fail 401`, `fail 429` or `fail 500` gets that status once and a
     ///   reply after that;
     /// - `tool` gets one bash call and then the final text;
+    /// - `Markdown` gets a reply with a heading, lists, code and a link;
     /// - `hold` gets the first part of a reply that does not end;
     /// - anything else gets a reply in two parts.
     private func answerChat(_ request: FixtureRequest, on connection: NWConnection) {
@@ -330,6 +346,11 @@ final class LoopbackFixture {
         record(status: 200)
         if prompt.contains("tool") {
             answer(status: 200, on: connection, body: hasToolResult ? finalAnswer() : firstAnswer())
+            return
+        }
+        if prompt.contains("Markdown") {
+            answer(status: 200, on: connection,
+                   body: messageStart() + textDelta(Self.chatMarkdown) + messageEnd())
             return
         }
         // The reply ends with the connection, so it has no length.
@@ -562,8 +583,9 @@ final class LoopbackFixture {
     }
 
     private func textDelta(_ text: String) -> String {
-        sse("content_block_delta", """
-        {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\(text)"}}
+        let json = String(decoding: BridgeCanonicalJSON.encode(.string(text)), as: UTF8.self)
+        return sse("content_block_delta", """
+        {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":\(json)}}
         """)
     }
 

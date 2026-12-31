@@ -109,15 +109,15 @@ enum ProviderConfigurationValidationError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unsupportedProvider:
-            return "Choose Anthropic Messages."
+            return String(localized: "Choose Anthropic Messages.")
         case .emptyAPIKey:
-            return "Enter an API key."
+            return String(localized: "Enter an API key.")
         case .invalidBaseURL:
-            return "Enter an absolute http:// or https:// URL with a host."
+            return String(localized: "Enter an absolute http:// or https:// URL with a host.")
         case .emptyModel:
-            return "Enter a model name."
+            return String(localized: "Enter a model name.")
         case .invalidContextWindow:
-            return "Enter a positive whole number of tokens."
+            return String(localized: "Enter a positive whole number of tokens.")
         }
     }
 }
@@ -139,9 +139,9 @@ enum ProviderConfigurationStoreError: LocalizedError, Equatable {
         case .keychain(let operation, _):
             switch operation {
             case .add, .update:
-                return "The provider configuration could not be saved. The previous configuration was kept."
+                return String(localized: "The provider configuration could not be saved. The previous configuration was kept.")
             case .delete:
-                return "The provider configuration could not be cleared."
+                return String(localized: "The provider configuration could not be cleared.")
             }
         }
     }

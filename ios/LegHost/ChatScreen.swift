@@ -1,38 +1,39 @@
 import SwiftUI
 
-/// The colors of the chat.
+/// The colors the chat adds to the ones of the system.
 enum ChatColor {
-    static let background = Color(hex: 0xfbfaf8)
-    static let ink = Color(hex: 0x1d1c1a)
-    static let green = Color(hex: 0x2f6b57)
-    static let muted = Color(hex: 0x7d7970)
-    static let chevron = Color(hex: 0xb5b0a5)
-    static let line = Color(hex: 0xeeebe5)
-    static let fieldLine = Color(hex: 0xdfdbd2)
-    static let disabled = Color(hex: 0xd5d1c8)
-    static let quietButton = Color(hex: 0xf0ede7)
-    static let card = Color(hex: 0xfff6ee)
-    static let cardLine = Color(hex: 0xf0d9c2)
+    /// The background of white text.
+    static let green = Color(uiColor: .init(hex: 0x2f6b57))
+    /// Text and symbols that can be tapped.
+    static let accent = Color(uiColor: UIColor { traits in
+        UIColor(hex: traits.userInterfaceStyle == .dark ? 0x86cbb2 : 0x2f6b57)
+    })
+    /// Text that matters less. `secondary` has too little contrast for it.
+    static let muted = Color.primary.opacity(0.68)
+    static let card = Color.orange.opacity(0.12)
+    static let cardLine = Color.orange.opacity(0.35)
 }
 
-private extension Color {
-    init(hex: UInt32) {
-        self.init(red: Double(hex >> 16 & 0xff) / 255, green: Double(hex >> 8 & 0xff) / 255,
-                  blue: Double(hex & 0xff) / 255)
+private extension UIColor {
+    convenience init(hex: UInt32) {
+        self.init(red: CGFloat(hex >> 16 & 0xff) / 255, green: CGFloat(hex >> 8 & 0xff) / 255,
+                  blue: CGFloat(hex & 0xff) / 255, alpha: 1)
     }
 }
 
-/// The main screen: one conversation with leg.
+/// The main screen: one conversation with leg, and the side list over it.
 struct ChatScreen: View {
     @ObservedObject var chat: ChatModel
     @ObservedObject var controller: GuestHostController
-    let onSettings: () -> Void
+    let onSheet: (ChatSheet) -> Void
 
+    @State private var showsList = false
     @State private var openedTool: ChatTool?
     @State private var openedError: RawError?
     /// Whether new text scrolls into view. Dragging up turns it off.
     @State private var followsEnd = true
     @FocusState private var isTyping: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct RawError: Identifiable {
         let text: String
@@ -42,36 +43,71 @@ struct ChatScreen: View {
     private static let endID = "chat-end"
     private static let maximumWidth: CGFloat = 700
 
+    /// The part of the chat that stays free beside the list.
+    private static let freeWidth: CGFloat = 56
+    private static let maximumListWidth: CGFloat = 360
+
     var body: some View {
-        VStack(spacing: 0) {
-            navigationBar
-            conversation
-            composer
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                VStack(spacing: 0) {
+                    navigationBar
+                    conversation
+                    composer
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityHidden(showsList)
+                if showsList {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture { showsList = false }
+                        .accessibilityElement()
+                        .accessibilityLabel("Close the list")
+                        .accessibilityAddTraits(.isButton)
+                        // The list covers the centre, where VoiceOver would tap.
+                        .accessibilityActivationPoint(UnitPoint(x: 0.97, y: 0.5))
+                        .accessibilityIdentifier("list-close")
+                        .transition(.opacity.animation(Self.listAnimation))
+                    SideList(chat: chat, onSheet: onSheet,
+                             onTerminal: { controller.showsTerminal = true },
+                             onClose: { showsList = false })
+                        .frame(width: min(geometry.size.width - Self.freeWidth, Self.maximumListWidth))
+                        .accessibilitySortPriority(1)
+                        .transition(listTransition.animation(Self.listAnimation))
+                }
+            }
         }
-        .background(ChatColor.background.ignoresSafeArea())
-        .foregroundStyle(ChatColor.ink)
-        .tint(ChatColor.green)
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .foregroundStyle(Color.primary)
+        .tint(ChatColor.accent)
         .sheet(item: $openedTool) { tool in
             ChatDetailSheet(title: tool.title, sections: [("Input", tool.inputText), ("Output", tool.outputText)])
         }
         .sheet(item: $openedError) { error in
-            ChatDetailSheet(title: "Error", sections: [("", error.text)])
+            ChatDetailSheet(title: String(localized: "Error"), sections: [(nil, error.text)])
         }
     }
+
+    private static let listAnimation = Animation.easeOut(duration: 0.22)
+
+    private var listTransition: AnyTransition { reduceMotion ? .opacity : .move(edge: .leading) }
 
     // MARK: - Bars
 
     private var navigationBar: some View {
         HStack {
-            barButton("gearshape", label: "Settings", identifier: "chat-settings", action: onSettings)
+            barButton("line.3.horizontal", label: "Chats and settings", identifier: "chat-list") {
+                isTyping = false
+                showsList = true
+            }
             Spacer()
-            // The first prompt names the conversation.
-            Text(chat.exchanges.first?.prompt ?? "New chat")
-                .font(.system(size: 17, weight: .semibold))
+            Text(chat.title ?? String(localized: "New chat"))
+                .font(.headline)
                 .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("chat-title")
             Spacer()
-            barButton("square.and.pencil", label: "New conversation", identifier: "chat-new") {
+            barButton("square.and.pencil", label: "New chat", identifier: "chat-new") {
                 chat.startNewConversation()
                 followsEnd = true
             }
@@ -79,45 +115,61 @@ struct ChatScreen: View {
             .opacity(canStartNew ? 1 : 0.3)
         }
         .padding(.horizontal, 8)
-        .frame(height: 50)
-        .overlay(alignment: .bottom) { ChatColor.line.frame(height: 1) }
+        .frame(minHeight: 50)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     private var canStartNew: Bool { !chat.isBusy && !chat.exchanges.isEmpty }
 
-    private func barButton(_ symbol: String, label: String, identifier: String,
+    private func barButton(_ symbol: String, label: LocalizedStringKey, identifier: String,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 19))
-                .frame(width: 44, height: 44)
+                .font(.title3)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
     }
 
+    @ViewBuilder
     private var composer: some View {
+        if chat.isReadOnly, !chat.isBusy {
+            Text("This conversation is read only. Start a new chat to go on.")
+                .font(.subheadline)
+                .foregroundStyle(ChatColor.muted)
+                .padding(16)
+                .accessibilityIdentifier("chat-read-only")
+        } else {
+            inputRow
+        }
+    }
+
+    private var inputRow: some View {
         HStack(alignment: .bottom, spacing: 9) {
             TextField("Ask for something…", text: $chat.draft, axis: .vertical)
                 .lineLimit(1...6)
-                .font(.system(size: 16))
+                .font(.body)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .frame(minHeight: 38)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 20))
-                .overlay { RoundedRectangle(cornerRadius: 20).stroke(ChatColor.fieldLine) }
+                .frame(minHeight: 44)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 22))
+                .overlay { RoundedRectangle(cornerRadius: 22).stroke(Color(.separator)) }
                 .focused($isTyping)
                 .accessibilityIdentifier("chat-input")
             if chat.isBusy {
-                roundButton(color: ChatColor.ink, label: "Stop", identifier: "chat-stop", action: chat.stop) {
+                roundButton(color: .primary, symbolColor: Color(.systemBackground),
+                            label: "Stop", identifier: "chat-stop", action: chat.stop) {
                     RoundedRectangle(cornerRadius: 2).frame(width: 12, height: 12)
                 }
                 .disabled(chat.isStopping)
                 .opacity(chat.isStopping ? 0.5 : 1)
             } else {
-                roundButton(color: chat.canSend ? ChatColor.green : ChatColor.disabled,
+                roundButton(color: chat.canSend ? ChatColor.green : Color(.systemGray3),
+                            symbolColor: chat.canSend ? .white : Color(.systemBackground),
                             label: "Send", identifier: "chat-send", action: send) {
-                    Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold))
+                    Image(systemName: "arrow.up").font(.headline)
                 }
                 .disabled(!chat.canSend)
             }
@@ -127,13 +179,16 @@ struct ChatScreen: View {
         .frame(maxWidth: Self.maximumWidth)
     }
 
-    private func roundButton(color: Color, label: String, identifier: String, action: @escaping () -> Void,
+    private func roundButton(color: Color, symbolColor: Color, label: LocalizedStringKey, identifier: String,
+                             action: @escaping () -> Void,
                              @ViewBuilder symbol: () -> some View) -> some View {
         Button(action: action) {
             symbol()
-                .foregroundStyle(Color.white)
+                .foregroundStyle(symbolColor)
                 .frame(width: 38, height: 38)
                 .background(color, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -158,7 +213,7 @@ struct ChatScreen: View {
             VStack(alignment: .leading, spacing: 13) {
                 Spacer(minLength: 0)
                 Text("What should your phone do for you?")
-                    .font(.system(size: 25, weight: .bold))
+                    .font(.title2.bold())
                     .accessibilityIdentifier("chat-empty")
                 hostStatus
             }
@@ -166,7 +221,7 @@ struct ChatScreen: View {
             .frame(maxWidth: Self.maximumWidth, maxHeight: .infinity, alignment: .leading)
             // On the background, because a gesture on the stack makes one
             // accessibility element of it.
-            .background { ChatColor.background.onTapGesture { isTyping = false } }
+            .background { Color(.systemBackground).onTapGesture { isTyping = false } }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -177,7 +232,7 @@ struct ChatScreen: View {
                                              onTool: { openedTool = $0 },
                                              onRawError: { openedError = RawError(text: $0) },
                                              onRetry: retry,
-                                             onSettings: onSettings)
+                                             onProvider: { onSheet(.provider) })
                         }
                         hostStatus
                         Color.clear.frame(height: 1).id(Self.endID)
@@ -193,6 +248,11 @@ struct ChatScreen: View {
                     followsEnd = drag.translation.height < 0
                 })
                 .onAppear { proxy.scrollTo(Self.endID, anchor: .bottom) }
+                // Another conversation opens at its end.
+                .onChange(of: chat.sessionID) { _ in
+                    followsEnd = true
+                    proxy.scrollTo(Self.endID, anchor: .bottom)
+                }
                 .onChange(of: chat.exchanges) { _ in
                     if followsEnd { proxy.scrollTo(Self.endID, anchor: .bottom) }
                 }
@@ -212,20 +272,20 @@ struct ChatScreen: View {
     private var hostStatus: some View {
         switch controller.phase {
         case .exited:
-            ChatCard(sentence: "leg stopped.", hint: "Start it again to go on.",
+            ChatCard(sentence: Text("leg stopped."), hint: Text("Start it again to go on."),
                      raw: controller.detail, identifier: "chat-host-error",
                      action: "Start leg", onAction: controller.restartForChat,
-                     onRaw: { openedError = RawError(text: $0) }, onSettings: onSettings)
+                     onRaw: { openedError = RawError(text: $0) }, other: diagnostics)
         case .failed(let message):
-            ChatCard(sentence: "leg could not start.", hint: "Settings shows the diagnostics.",
+            ChatCard(sentence: Text("leg could not start."), hint: Text("The diagnostics say more."),
                      raw: message, identifier: "chat-host-error",
                      action: "Try again", onAction: controller.restartForChat,
-                     onRaw: { openedError = RawError(text: $0) }, onSettings: onSettings)
+                     onRaw: { openedError = RawError(text: $0) }, other: diagnostics)
         case .running where chat.serviceError != nil:
-            ChatCard(sentence: "leg does not answer.", hint: "Nothing you wrote is lost.",
+            ChatCard(sentence: Text("leg does not answer."), hint: Text("Nothing you wrote is lost."),
                      raw: chat.serviceError ?? "", identifier: "chat-host-error",
                      action: "Try again", onAction: chat.reconnect,
-                     onRaw: { openedError = RawError(text: $0) }, onSettings: onSettings)
+                     onRaw: { openedError = RawError(text: $0) }, other: diagnostics)
         default:
             if !chat.isConnected {
                 HStack(spacing: 7) {
@@ -234,10 +294,14 @@ struct ChatScreen: View {
                                      : "leg is starting. You can type already.")
                         .accessibilityIdentifier("chat-starting")
                 }
-                .font(.system(size: 14.5))
+                .font(.subheadline)
                 .foregroundStyle(ChatColor.muted)
             }
         }
+    }
+
+    private var diagnostics: ChatCard.Other {
+        .init(label: "Diagnostics", identifier: "chat-error-diagnostics") { onSheet(.diagnostics) }
     }
 }
 
@@ -248,17 +312,14 @@ private struct ChatExchangeView: View {
     let onTool: (ChatTool) -> Void
     let onRawError: (String) -> Void
     let onRetry: () -> Void
-    let onSettings: () -> Void
+    let onProvider: () -> Void
 
     var body: some View {
         prompt
         ForEach(Array(exchange.parts.enumerated()), id: \.offset) { _, part in
             switch part {
             case .text(let text):
-                Text(text.trimmingCharacters(in: .newlines))
-                    .font(.system(size: 16.5))
-                    .lineSpacing(6)
-                    .textSelection(.enabled)
+                MarkdownText(text: text.trimmingCharacters(in: .newlines))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("chat-reply")
             case .tool(let tool):
@@ -271,23 +332,25 @@ private struct ChatExchangeView: View {
         case .running:
             ProgressView()
                 .controlSize(.small)
+                .accessibilityLabel("leg is working")
                 .accessibilityIdentifier("chat-running")
         case .stopped:
             Text("You stopped this reply.")
-                .font(.system(size: 14.5))
+                .font(.subheadline)
                 .foregroundStyle(ChatColor.muted)
                 .accessibilityIdentifier("chat-stopped")
         case .interrupted:
-            ChatCard(sentence: "This reply was interrupted.",
-                     hint: "iOS stops leg while the app is in the background.",
+            ChatCard(sentence: Text("This reply was interrupted."),
+                     hint: Text("iOS stops leg while the app is in the background."),
                      raw: "", identifier: "chat-interrupted",
                      action: isLast ? "Retry" : nil, onAction: onRetry,
-                     onRaw: onRawError, onSettings: nil)
+                     onRaw: onRawError, other: nil)
         case .failed(let failure):
-            ChatCard(sentence: failure.sentence, hint: failure.hint, raw: failure.raw,
+            ChatCard(sentence: Text(failure.sentence), hint: Text(failure.hint), raw: failure.raw,
                      identifier: "chat-error",
                      action: isLast ? "Retry" : nil, onAction: onRetry,
-                     onRaw: onRawError, onSettings: onSettings)
+                     onRaw: onRawError,
+                     other: .init(label: "Provider", identifier: "chat-error-provider", action: onProvider))
         }
     }
 
@@ -296,7 +359,7 @@ private struct ChatExchangeView: View {
             // The bubble leaves 18 percent of the row free.
             Spacer(minLength: 56)
             Text(exchange.prompt)
-                .font(.system(size: 16.5))
+                .font(.body)
                 .lineSpacing(3)
                 .foregroundStyle(Color.white)
                 .textSelection(.enabled)
@@ -340,21 +403,21 @@ private struct ChatToolLine: View {
                 case .running:
                     ProgressView().controlSize(.mini).frame(width: 16)
                 case .completed:
-                    Image(systemName: "checkmark").foregroundStyle(ChatColor.green).frame(width: 16)
+                    Image(systemName: "checkmark").foregroundStyle(ChatColor.accent).frame(minWidth: 16)
                 case .failed, .denied:
-                    Image(systemName: "xmark").frame(width: 16)
+                    Image(systemName: "xmark").frame(minWidth: 16)
                 }
                 Text([tool.title, tool.summary].compactMap { $0 }.joined(separator: ": "))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 7)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(ChatColor.chevron)
+                    .font(.caption.weight(.semibold))
+                    .accessibilityHidden(true)
             }
-            .font(.system(size: 14.5))
+            .font(.subheadline)
             .foregroundStyle(ChatColor.muted)
-            .frame(minHeight: 28)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -364,40 +427,44 @@ private struct ChatToolLine: View {
 
 /// What went wrong and what to do now.
 private struct ChatCard: View {
-    let sentence: String
-    let hint: String
+    /// The button that leads to another screen.
+    struct Other {
+        let label: LocalizedStringKey
+        let identifier: String
+        let action: () -> Void
+    }
+
+    let sentence: Text
+    let hint: Text
     /// The text behind "Show the error"; empty when there is none.
     let raw: String
     let identifier: String
     /// The label of the main button, or nil for a card without one.
-    let action: String?
+    let action: LocalizedStringKey?
     let onAction: () -> Void
     let onRaw: (String) -> Void
-    let onSettings: (() -> Void)?
+    let other: Other?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(sentence)
-                .font(.system(size: 15.5))
+            sentence
+                .font(.callout)
                 .accessibilityIdentifier(identifier)
-            Text(hint)
-                .font(.system(size: 13.5))
+            hint
+                .font(.footnote)
                 .foregroundStyle(ChatColor.muted)
+                .accessibilityIdentifier("chat-error-hint")
             if !raw.isEmpty {
                 Button("Show the error") { onRaw(raw) }
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(ChatColor.green)
+                    .font(.footnote)
+                    .foregroundStyle(ChatColor.accent)
+                    .frame(minHeight: 44)
                     .accessibilityIdentifier("chat-error-details")
-                    .padding(.top, 2)
             }
             if let action {
-                HStack(spacing: 10) {
-                    if let onSettings {
-                        button("Settings", color: ChatColor.quietButton, text: ChatColor.ink,
-                               identifier: "chat-error-settings", action: onSettings)
-                    }
-                    button(action, color: ChatColor.green, text: .white,
-                           identifier: "chat-retry", action: onAction)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { buttons(action) }
+                    VStack(spacing: 10) { buttons(action) }
                 }
                 .padding(.top, 8)
             }
@@ -408,14 +475,24 @@ private struct ChatCard: View {
         .overlay { RoundedRectangle(cornerRadius: 17).stroke(ChatColor.cardLine) }
     }
 
-    private func button(_ label: String, color: Color, text: Color, identifier: String,
+    @ViewBuilder
+    private func buttons(_ action: LocalizedStringKey) -> some View {
+        if let other {
+            button(other.label, color: Color(.secondarySystemFill), text: .primary,
+                   identifier: other.identifier, action: other.action)
+        }
+        button(action, color: ChatColor.green, text: .white, identifier: "chat-retry", action: onAction)
+    }
+
+    private func button(_ label: LocalizedStringKey, color: Color, text: Color, identifier: String,
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
-                .font(.system(size: 15.5, weight: .semibold))
+                .font(.callout.weight(.semibold))
                 .foregroundStyle(text)
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(color, in: RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
@@ -426,7 +503,7 @@ private struct ChatCard: View {
 /// Text that is too long or too technical for the conversation.
 private struct ChatDetailSheet: View {
     let title: String
-    let sections: [(title: String, text: String)]
+    let sections: [(title: LocalizedStringKey?, text: String)]
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -434,10 +511,10 @@ private struct ChatDetailSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
-                        if !section.title.isEmpty {
-                            Text(section.title).font(.headline)
+                        if let title = section.title {
+                            Text(title).font(.headline)
                         }
-                        Text(section.text.isEmpty ? "Nothing" : section.text)
+                        Text(section.text.isEmpty ? String(localized: "Nothing") : section.text)
                             .font(.footnote.monospaced())
                             .textSelection(.enabled)
                             .accessibilityIdentifier("chat-detail")

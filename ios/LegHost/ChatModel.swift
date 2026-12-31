@@ -3,6 +3,7 @@ import Foundation
 /// The part of the session API the chat uses.
 protocol ChatSessions {
     func waitUntilReady() async throws
+    func sessions() async throws -> [GuestSession]
     func create(name: String?, cwd: String?) async throws -> GuestSession
     func snapshot(of id: String) async throws -> GuestSessionSnapshot
     @discardableResult
@@ -13,11 +14,12 @@ protocol ChatSessions {
     func events(of id: String, after cursor: UInt64) -> AsyncThrowingStream<GuestSessionUpdate, Error>
 }
 
-/// The conversation on the chat screen.
+/// The conversation on the chat screen, and the list of the others.
 ///
-/// The guest keeps the conversation. The app keeps the id of its session, the
-/// prompt that waits for the guest, and the partial text of a turn that did
-/// not succeed, which the guest does not record. The last two stay in memory.
+/// The guest keeps the conversations. The app keeps the id of the one on the
+/// screen, the prompt that waits for the guest, and the partial text of a turn
+/// that did not succeed, which the guest does not record. The last two stay in
+/// memory.
 @MainActor
 final class ChatModel: ObservableObject {
     @Published var draft = ""
@@ -27,6 +29,13 @@ final class ChatModel: ObservableObject {
     @Published private(set) var isStopping = false
     /// Why the session API gives no answer, or nil.
     @Published private(set) var serviceError: String?
+    /// The conversations of the guest, the latest first, or nil before the
+    /// guest listed them.
+    @Published private(set) var conversations: [GuestSession]?
+    /// Whether the guest did not list its conversations the last time.
+    @Published private(set) var listFailed = false
+    /// The session on the screen as the guest sent it last.
+    @Published private var session: GuestSession?
     /// The turns the guest recorded.
     @Published private var recorded: [ChatExchange] = []
     /// The prompt that waits, runs, or ended without being recorded.
@@ -87,6 +96,16 @@ final class ChatModel: ObservableObject {
 
     var canSend: Bool { !isBusy && !trimmedDraft.isEmpty }
 
+    /// What the conversation is called, or nil before its first prompt.
+    var title: String? { session?.title ?? exchanges.first?.prompt }
+
+    /// Whether the guest takes no prompt in this conversation.
+    var isReadOnly: Bool { session?.readOnly == true }
+
+    /// Whether another conversation can open. A prompt that the guest did not
+    /// accept yet belongs to this one.
+    var canOpenAnother: Bool { current?.state != .waiting }
+
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     // MARK: - Actions
@@ -131,6 +150,33 @@ final class ChatModel: ObservableObject {
         synchronize()
     }
 
+    /// Shows a conversation of the list. The guest finishes a turn that runs in
+    /// the one before.
+    func open(_ other: GuestSession) {
+        guard canOpenAnother, !isOpen(other) else { return }
+        work?.cancel()
+        forgetSession()
+        isStopping = false
+        serviceError = nil
+        sessionID = other.id
+        show(other)
+        synchronize()
+    }
+
+    func isOpen(_ other: GuestSession) -> Bool { other.id == sessionID }
+
+    /// Reads the conversations from the guest.
+    func loadConversations() async {
+        listFailed = false
+        do {
+            let all = try await sessions.sessions()
+            // A session without a turn has nothing to show.
+            conversations = all.filter { !$0.turns.isEmpty }
+        } catch {
+            listFailed = !Task.isCancelled
+        }
+    }
+
     /// Connects again after `serviceError`.
     func reconnect() {
         serviceError = nil
@@ -165,13 +211,14 @@ final class ChatModel: ObservableObject {
 
     // MARK: - The session
 
-    private var sessionID: String? {
+    private(set) var sessionID: String? {
         get { defaults.string(forKey: Self.sessionKey) }
         set { defaults.set(newValue, forKey: Self.sessionKey) }
     }
 
     private func forgetSession() {
         sessionID = nil
+        session = nil
         recorded = []
         partialReplies = [:]
         accepted = nil
@@ -354,7 +401,7 @@ final class ChatModel: ObservableObject {
             } else if turns.last?.outcome == .incomplete, turns.last?.prompt == active.prompt {
                 turns.removeLast()
             }
-            show(turns)
+            show(snapshot.session, turns: turns)
             if current?.id != active.turnId || cursor == nil {
                 begin(ChatExchange(active), at: snapshot.cursor)
             }
@@ -376,11 +423,12 @@ final class ChatModel: ObservableObject {
         } else if outgoing == nil, current?.canRetry != true {
             current = nil
         }
-        show(turns)
+        show(snapshot.session, turns: turns)
     }
 
-    private func show(_ turns: [GuestSession.Turn]) {
-        recorded = turns.map { turn in
+    private func show(_ session: GuestSession, turns: [GuestSession.Turn]? = nil) {
+        self.session = session
+        recorded = (turns ?? session.turns).map { turn in
             var exchange = ChatExchange(turn)
             if let parts = partialReplies[exchange.id], turn.outcome != .succeeded { exchange.parts = parts }
             return exchange
