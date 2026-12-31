@@ -31,14 +31,7 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Default base URL for OpenAI-compatible APIs.
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
-/// Default Anthropic model id when `LEG_MODEL` is unset.
-pub const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
-
-/// Default model id of the OpenAI Responses protocol when `LEG_MODEL` is unset.
-///
-/// Chat Completions has no default: OpenAI limits tools there for its current
-/// models, and the other servers that speak it have model names of their own.
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
+pub use leg_user_config::{DEFAULT_MODEL, DEFAULT_OPENAI_MODEL};
 
 /// Default request-phase and buffered-body timeout in seconds when
 /// `LEG_TIMEOUT_SECS` is unset.
@@ -397,18 +390,16 @@ impl LegConfig {
     /// injectable loader in [`crate::hooks`].
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let provider = parse_provider(non_empty(lookup("LEG_PROVIDER")))?;
-        let (credential, base_url, default_model) = match provider {
+        let (credential, base_url) = match provider {
             Provider::Anthropic => (
                 resolve_credential(&lookup)?,
                 non_empty(lookup("ANTHROPIC_BASE_URL"))
                     .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
-                Some(DEFAULT_MODEL),
             ),
             Provider::OpenAiChatCompletions | Provider::OpenAiResponses => (
                 resolve_openai_credential(&lookup)?,
                 non_empty(lookup("OPENAI_BASE_URL"))
                     .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string()),
-                (provider == Provider::OpenAiResponses).then_some(DEFAULT_OPENAI_MODEL),
             ),
         };
         let openai_responses_url = non_empty(lookup("OPENAI_RESPONSES_URL"));
@@ -419,7 +410,7 @@ impl LegConfig {
             ));
         }
         let model = non_empty(lookup("LEG_MODEL"))
-            .or_else(|| default_model.map(str::to_string))
+            .or_else(|| leg_user_config::default_model(provider.as_str()).map(str::to_string))
             .ok_or_else(|| {
                 LegError::Config(
                     "openai-chat-completions has no default model: set LEG_MODEL, or use the provider openai-responses for OpenAI".to_string(),

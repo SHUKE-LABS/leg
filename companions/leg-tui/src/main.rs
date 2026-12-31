@@ -89,6 +89,9 @@ const ACTIVE_CLOCK_INTERVAL: Duration = Duration::from_secs(1);
 const ADD_DIR_COMMAND: &str = "/add-dir";
 const ADD_DIR_USAGE: &str =
     "Usage: /add-dir <path> (relative paths start at the primary workspace)";
+const MODEL_USAGE: &str = "Usage: /model <name>, or /model default to reset it";
+/// The `/model` argument that removes the choice.
+const DEFAULT_MODEL_ARGUMENT: &str = "default";
 const MAX_STARTUP_ERROR_CHARS: usize = 240;
 /// Leaves room for the rest of the message in an 80-column footer.
 const MAX_UNKNOWN_COMMAND_WIDTH: usize = 14;
@@ -523,7 +526,7 @@ struct App {
     rail_requested_visible: bool,
     use_color: bool,
     show_help: bool,
-    show_status: bool,
+    info: Option<InfoDialog>,
     /// The first row of the help that is on the screen, and the rows of a
     /// page of it.
     help_scroll: usize,
@@ -647,6 +650,62 @@ impl RedrawScheduler {
     }
 }
 
+/// The overlay that `/status` or `/model` opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InfoDialog {
+    Status,
+    Model,
+}
+
+/// Where the model of the next turn comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelSource {
+    Conversation,
+    Environment,
+    ProviderFile,
+    Default,
+}
+
+impl ModelSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Conversation => "this conversation",
+            Self::Environment => "LEG_MODEL",
+            Self::ProviderFile => "the provider file",
+            Self::Default => "the default",
+        }
+    }
+}
+
+/// The model of the next turn, by the order leg follows: the choice of the
+/// conversation, `LEG_MODEL`, the provider file, the default. The name is
+/// `None` for a provider without a default model.
+fn configured_model(
+    chosen: Option<&str>,
+    settings: &ProviderState,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (Option<String>, ModelSource) {
+    let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+    if let Some(model) = chosen {
+        return (Some(model.to_string()), ModelSource::Conversation);
+    }
+    if let Some(model) = set("LEG_MODEL") {
+        return (Some(model), ModelSource::Environment);
+    }
+    let saved = settings
+        .saved_settings()
+        .filter(|_| !settings.environment_decides);
+    if let Some(model) = saved.and_then(|saved| saved.model.clone()) {
+        return (Some(model), ModelSource::ProviderFile);
+    }
+    let provider = saved
+        .map(|saved| saved.provider.clone())
+        .or_else(|| set("LEG_PROVIDER"))
+        .unwrap_or_else(|| "anthropic".to_string());
+    let model = leg_user_config::default_model(&provider).map(str::to_string);
+    (model, ModelSource::Default)
+}
+
 struct ConversationState {
     state_key: String,
     workspace: Option<PathBuf>,
@@ -691,6 +750,11 @@ struct ConversationState {
     /// The model shown in the header: the configured one before a turn, then
     /// `provider/model` for the model that serves the turn.
     model: String,
+    /// The `/model` choice of this conversation.
+    chosen_model: Option<String>,
+    /// What `model` becomes when the running turn ends, after a `/model`
+    /// during that turn.
+    model_after_turn: Option<String>,
     stop_handle: Option<TurnStopHandle>,
     read_only: bool,
     recovered: bool,
@@ -791,6 +855,8 @@ impl ConversationState {
             transcript_new_content: false,
             provider: String::new(),
             model: env::var("LEG_MODEL").unwrap_or_else(|_| "provider default".to_string()),
+            chosen_model: None,
+            model_after_turn: None,
             stop_handle: None,
             read_only: false,
             recovered: false,
@@ -804,6 +870,10 @@ impl ConversationState {
         state.state_key = session.id.clone();
         state.workspace = session.cwd.clone();
         state.additional_directories = session.additional_directories.clone();
+        state.chosen_model = session.model.clone();
+        if let Some(model) = &session.model {
+            state.model = model.clone();
+        }
         state.draft_id = Some(session.id.clone());
         state.session_id = (!is_draft).then(|| session.id.clone());
         match session.draft_blocks.get(&SessionInterface::Tui) {
@@ -1117,7 +1187,7 @@ impl App {
             rail_requested_visible: true,
             use_color: terminal_color_enabled(),
             show_help: false,
-            show_status: false,
+            info: None,
             help_scroll: 0,
             help_page_rows: 1,
             palette: None,
@@ -1535,12 +1605,14 @@ impl App {
             return;
         };
         // The empty draft of the launch folder is taken again, so a second
-        // start does not leave a second draft behind.
+        // start does not leave a second draft behind. A draft with a model of
+        // its own is not taken: that choice is for its conversation only.
         let session = match self
             .sessions
             .iter()
             .find(|session| {
                 is_empty_draft(session)
+                    && session.model.is_none()
                     && session
                         .name
                         .as_deref()
@@ -2459,7 +2531,7 @@ impl App {
             && !self.turn_status.is_stopping()
             && !self.inspector_open
             && !self.show_help
-            && !self.show_status
+            && self.info.is_none()
             && self.command_list.is_none()
             && self.file_list.is_none()
             && !self.stop_chooser_open
@@ -3034,7 +3106,7 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.show_help = false;
-            self.show_status = false;
+            self.info = None;
             self.palette = None;
             self.command_list = None;
             self.file_list = None;
@@ -3211,9 +3283,9 @@ impl App {
             }
             return;
         }
-        if self.show_status {
+        if self.info.is_some() {
             if key.code == KeyCode::Esc {
-                self.show_status = false;
+                self.info = None;
                 self.status = "Composer focused".to_string();
             }
             return;
@@ -3277,7 +3349,7 @@ impl App {
             KeyCode::Enter => {
                 self.command_list = None;
                 match command {
-                    Some(command) if command.argument.is_empty() => self.run_command(command),
+                    Some(command) if !command.needs_argument() => self.run_command(command),
                     Some(command) => self.complete_command(command),
                     None => self.submit(),
                 }
@@ -3364,11 +3436,14 @@ impl App {
         } else {
             self.composer.set_text(format!("{} ", command.name));
             self.command_list = None;
-            self.report_command(ADD_DIR_USAGE);
+            self.report_command(match command.action {
+                CommandAction::Model => MODEL_USAGE,
+                _ => ADD_DIR_USAGE,
+            });
         }
     }
 
-    /// Runs a command that takes no argument. When it cannot run, the draft
+    /// Runs a command without an argument. When it cannot run, the draft
     /// stays and the footer says why.
     fn run_command(&mut self, command: &commands::Command) {
         match command.action {
@@ -3383,7 +3458,12 @@ impl App {
             CommandAction::Status => {
                 self.clear_command();
                 self.provider_state.refresh();
-                self.show_status = true;
+                self.info = Some(InfoDialog::Status);
+            }
+            CommandAction::Model => {
+                self.clear_command();
+                self.provider_state.refresh();
+                self.info = Some(InfoDialog::Model);
             }
             CommandAction::CopyAnswer => {
                 // The answer of the running turn is not complete yet.
@@ -3627,7 +3707,7 @@ impl App {
         }
         if self.screen != Screen::Conversation
             || self.show_help
-            || self.show_status
+            || self.info.is_some()
             || self.retry_confirmation.is_some()
             || self.attachment_chooser.is_some()
         {
@@ -3885,6 +3965,9 @@ impl App {
             Some(ParsedCommand::Known { command, argument }) => {
                 if argument.is_empty() {
                     self.run_command(command);
+                } else if command.action == CommandAction::Model {
+                    let argument = argument.to_string();
+                    self.set_model(&argument);
                 } else {
                     self.report_command(format!(
                         "{} takes no other text: not sent. Remove the text to run it.",
@@ -3945,6 +4028,54 @@ impl App {
             return;
         }
         self.start_prompt(prompt, None);
+    }
+
+    fn configured_model(&self) -> (Option<String>, ModelSource) {
+        configured_model(self.chosen_model.as_deref(), &self.provider_state, |name| {
+            env::var(name).ok()
+        })
+    }
+
+    /// Stores the model of this conversation, or removes the choice. A running
+    /// turn keeps the model it started with.
+    fn set_model(&mut self, name: &str) {
+        let refused = |character: char| {
+            character.is_whitespace() || character.is_control() || is_image_marker(character)
+        };
+        if name.contains(refused) {
+            self.report_command(format!("A model name is one word. {MODEL_USAGE}"));
+            return;
+        }
+        let Some(record_id) = self.current_record_id().map(str::to_owned) else {
+            self.report_command("Choose a workspace before setting the model");
+            return;
+        };
+        let choice = (name != DEFAULT_MODEL_ARGUMENT).then(|| name.to_string());
+        if let Err(error) = self.catalog.set_model(&record_id, choice.as_deref()) {
+            self.report_command(format!("Could not set the model: {error}"));
+            return;
+        }
+        self.chosen_model = choice;
+        self.clear_command();
+        self.provider_state.refresh();
+        let (model, source) = self.configured_model();
+        let model = model.unwrap_or_else(|| "provider default".to_string());
+        // The name comes last, where a footer cuts it before the rest.
+        let message = if self.turn_status.is_active() {
+            self.model_after_turn = Some(model.clone());
+            format!("Starts with the next turn: model {model}")
+        } else {
+            self.model = model.clone();
+            format!("Model from {}: {model}", source.label())
+        };
+        self.refresh_sessions();
+        match self.persist_draft() {
+            // Set as a reason, so that background activity does not hide it.
+            Ok(()) => self.set_blocking_status(message),
+            Err(error) => {
+                self.set_blocking_status(format!("Could not save the current draft: {error}"))
+            }
+        }
     }
 
     fn add_directory(&mut self, input: &Path) {
@@ -4391,6 +4522,9 @@ impl App {
         }
         self.external_run_state = "idle".to_string();
         self.status.clear();
+        if let Some(model) = self.model_after_turn.take() {
+            self.model = model;
+        }
         match result {
             Ok(TurnOutcome::Succeeded { response, capped }) => {
                 let truncated = response_stop_reason(&response) == Some("max_tokens");
@@ -6663,8 +6797,8 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
                 .wrap(Wrap { trim: false }),
             area,
         );
-    } else if app.show_status {
-        draw_status(frame, app);
+    } else if let Some(info) = app.info {
+        draw_info(frame, app, info);
     } else if app.palette.is_some() {
         draw_command_palette(frame, app);
     } else {
@@ -6855,16 +6989,31 @@ fn status_provider_and_model(app: &App) -> (String, String) {
         .map(|settings| settings.provider.clone())
         .or_else(|| set("LEG_PROVIDER"))
         .unwrap_or_else(|| "known after the first turn".to_string());
-    let model = saved
-        .filter(|_| set("LEG_MODEL").is_none())
-        .and_then(|settings| settings.model.clone())
-        .unwrap_or_else(|| app.model.clone());
+    let model = app
+        .configured_model()
+        .0
+        .unwrap_or_else(|| "not set".to_string());
     (provider, model)
 }
 
-fn draw_status(frame: &mut Frame<'_>, app: &App) {
-    let area = dialog_rect(80, 70, frame.area());
-    let width = area.width.saturating_sub(2) as usize;
+fn model_values(app: &App) -> Vec<String> {
+    let (model, source) = app.configured_model();
+    let mut values = vec![
+        format!("Model: {}", model.as_deref().unwrap_or("not set")),
+        format!("From: {}", source.label()),
+    ];
+    if app.model_after_turn.is_some() {
+        values.push("It starts with the next turn.".to_string());
+    }
+    values.extend([
+        String::new(),
+        "/model <name> sets the model of this conversation.".to_string(),
+        "/model default removes that choice.".to_string(),
+    ]);
+    values
+}
+
+fn status_values(app: &App) -> Vec<String> {
     let (provider, model) = status_provider_and_model(app);
     let folder = app
         .workspace
@@ -6885,6 +7034,16 @@ fn draw_status(frame: &mut Frame<'_>, app: &App) {
             .iter()
             .map(|path| format!("  {}", path.display())),
     );
+    values
+}
+
+fn draw_info(frame: &mut Frame<'_>, app: &App, info: InfoDialog) {
+    let area = dialog_rect(80, 70, frame.area());
+    let width = area.width.saturating_sub(2) as usize;
+    let (title, values) = match info {
+        InfoDialog::Status => ("Status", status_values(app)),
+        InfoDialog::Model => ("Model", model_values(app)),
+    };
     let rows = values
         .iter()
         .flat_map(|value| wrap_phrases(&sanitize::terminal_safe_text(value), width))
@@ -6897,7 +7056,7 @@ fn draw_status(frame: &mut Frame<'_>, app: &App) {
         Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>()).block(titled_block(
             frame.area(),
             area,
-            "Status",
+            title,
         )),
         area,
     );
@@ -9184,7 +9343,7 @@ mod image_draft_tests {
         let detail = app.terminal_detail.clone().unwrap();
         assert!(detail.contains("provider openai model o3-mini"), "{detail}");
         assert!(
-            detail.contains("Switch to an image-capable model (LEG_MODEL) or remove the image"),
+            detail.contains("Switch to an image-capable model (/model <name>) or remove the image"),
             "{detail}"
         );
         assert_eq!(media_types(app), ["image/png"]);
@@ -9650,6 +9809,27 @@ mod workspace_directory_tests {
     }
 
     #[test]
+    fn a_second_start_does_not_take_over_a_chosen_model() {
+        let root = root("second-start-model");
+        let launch = directory(&root, "launch");
+        let mut app = open_app(&root);
+        app.open_initial_screen(Ok(launch.clone()));
+        app.handle_key(key(KeyCode::Enter));
+        let first = app.current_record_id().expect("a draft").to_string();
+        app.catalog
+            .set_model(&first, Some("model-x"))
+            .expect("the model is set");
+
+        let mut app = open_app(&root);
+        app.open_initial_screen(Ok(launch.clone()));
+        assert!(app.screen == Screen::Conversation);
+        assert_ne!(app.current_record_id(), Some(first.as_str()));
+        assert_eq!(app.chosen_model, None);
+        let kept = app.catalog.get(&first).expect("the first draft loads");
+        assert_eq!(kept.model.as_deref(), Some("model-x"));
+    }
+
+    #[test]
     fn an_acknowledged_warning_goes_straight_to_the_composer() {
         let root = root("acknowledged");
         let launch = directory(&root, "launch");
@@ -9913,9 +10093,9 @@ mod narrow_layout_tests {
 
     use super::image_draft_tests::{fixture, key, write_retryable_trail};
     use super::{
-        App, NARROW_HELP, SESSION_PICKER_TITLE, Screen, StopTarget, TranscriptBlockKind,
-        TranscriptTurn, TurnStatus, WARNING, chooser_window, draw_terminal, elide_rows,
-        narrow_header_rows, titled_block, wrap_phrases,
+        App, InfoDialog, NARROW_HELP, SESSION_PICKER_TITLE, Screen, StopTarget,
+        TranscriptBlockKind, TranscriptTurn, TurnStatus, WARNING, chooser_window, draw_terminal,
+        elide_rows, narrow_header_rows, titled_block, wrap_phrases,
     };
 
     fn rows(app: &mut App, columns: u16, rows: u16) -> Vec<String> {
@@ -10096,7 +10276,7 @@ mod narrow_layout_tests {
             ),
             (
                 "image_input_unsupported: provider openai model o3-mini does not accept image input",
-                "Switch to an image-capable model (LEG_MODEL) or remove the image (F2 → Remove draft image), then send again.",
+                "Switch to an image-capable model (/model <name>) or remove the image (F2 → Remove draft image), then send again.",
             ),
         ] {
             finish_with(
@@ -10110,6 +10290,48 @@ mod narrow_layout_tests {
             for columns in [80, 48] {
                 assert_shows(&unwrapped(app, columns), &[&expected]);
             }
+        }
+    }
+
+    #[test]
+    fn a_missing_model_shows_the_whole_model_advice() {
+        let mut fixture = fixture("failure-model");
+        let app = &mut fixture.app;
+        for message in [
+            "provider error (404, not_found_error): model: claude-nope",
+            "provider error (404, invalid_request_error): The model `gpt-nope` does not exist or you do not have access to it.",
+            "provider error (400, invalid_request_error): The requested model 'gpt-nope' does not exist.",
+            "provider error (404, model_not_found): no access",
+            "provider error (404): model \"nope\" not found, try pulling it first",
+            "provider error (404): models/nope is not found for API version v1beta",
+            "provider error (400): nope is not a valid model ID",
+        ] {
+            finish_with(
+                app,
+                Ok(TurnOutcome::Failed {
+                    response: None,
+                    message: message.into(),
+                }),
+            );
+            let expected = format!(
+                "Error: {}. Use /model <name> to set another model.",
+                message.trim_end_matches('.')
+            )
+            .replace(' ', "");
+            for columns in [80, 48] {
+                assert_shows(&unwrapped(app, columns), &[&expected]);
+            }
+        }
+        for other in [
+            "provider error (400, invalid_request_error): max_tokens is too large for this model",
+            "provider error (400, invalid_request_error): temperature is not supported with this model",
+            "provider error (404, not_found_error): Not found",
+            "provider error (404, invalid_request_error): Previous response with id 'model-1' not found.",
+            "provider error (400, invalid_request_error): model output must not be empty",
+            "provider server error (500): model nope not found",
+            "tool failed: model nope not found",
+        ] {
+            assert_eq!(super::failure_detail(other), other);
         }
     }
 
@@ -11142,6 +11364,16 @@ mod narrow_layout_tests {
         }
         app.handle_key(key(KeyCode::Char('n')));
 
+        // The model, its source, and the help of `/model`.
+        app.info = Some(InfoDialog::Model);
+        for (columns, height) in [(80u16, 22u16), (80, 24)] {
+            assert_shows(
+                &flat_size(app, columns, height),
+                &["From: ", "/model default removes that choice.", "Esc close"],
+            );
+        }
+        app.info = None;
+
         // The stop chooser and its keys, with more runs than the frame holds.
         app.stop_targets = (0..20)
             .map(|index| StopTarget {
@@ -11219,8 +11451,8 @@ mod command_tests {
     use super::commands::COMMANDS;
     use super::image_draft_tests::{Fixture, fixture, key};
     use super::{
-        ADD_DIR_USAGE, App, PaletteAction, ProviderState, Screen, TranscriptTurn, TurnStatus,
-        draw_terminal,
+        ADD_DIR_USAGE, App, InfoDialog, MODEL_USAGE, ModelSource, PaletteAction, ProviderState,
+        Screen, TranscriptTurn, TurnStatus, configured_model, draw_terminal,
     };
 
     pub(super) fn screen(app: &mut App, columns: u16) -> String {
@@ -11375,7 +11607,8 @@ mod command_tests {
                 "/new" => app.state_key != session && app.screen == Screen::Conversation,
                 "/resume" => app.screen == Screen::SessionPicker,
                 "/rename" => app.screen == Screen::Rename,
-                "/status" => app.show_status,
+                "/status" => app.info == Some(InfoDialog::Status),
+                "/model" => app.info == Some(InfoDialog::Model),
                 "/copy" => app.copy_text.as_deref() == Some("the answer"),
                 "/export" => app.screen == Screen::Export,
                 "/settings" => app.screen == Screen::ProviderSettings,
@@ -11530,9 +11763,9 @@ mod command_tests {
         app.turn_status = TurnStatus::Running;
 
         enter(app, "/status");
-        assert!(app.show_status);
+        assert_eq!(app.info, Some(InfoDialog::Status));
         app.handle_key(key(KeyCode::Esc));
-        assert!(!app.show_status);
+        assert_eq!(app.info, None);
         enter(app, "/help");
         assert!(app.show_help);
         app.handle_key(key(KeyCode::Esc));
@@ -11635,6 +11868,190 @@ mod command_tests {
         let shown = flat(app, 80);
         assert!(shown.contains("Provider: openai-responses"), "{shown}");
         assert!(!shown.contains("not-a-real-key"), "{shown}");
+    }
+
+    /// The stored choice of the session in view.
+    fn stored_model(app: &App) -> Option<String> {
+        let id = app.current_record_id().expect("the view has a record");
+        app.catalog.get(id).expect("the session loads").model
+    }
+
+    #[test]
+    fn model_sets_this_conversation_only_and_stays_after_a_restart() {
+        let mut fixture = fixture("command-model");
+        let app = &mut fixture.app;
+        let before = app.configured_model();
+        let first = app.current_record_id().unwrap().to_string();
+        enter(app, "/model vendor/model-x");
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(stored_model(app).as_deref(), Some("vendor/model-x"));
+        assert_not_sent(app);
+        for columns in [80, 48] {
+            let shown = screen(app, columns);
+            let header = shown.lines().take(3).collect::<String>();
+            assert!(header.contains("model: vendor/model-x"), "{shown}");
+            assert!(shown.contains("Model from this conversation: "), "{shown}");
+        }
+
+        enter(app, "/new");
+        assert_eq!(stored_model(app), None);
+        assert_eq!(app.configured_model(), before);
+        assert!(!screen(app, 80).contains("vendor/model-x"));
+
+        let session = app.catalog.get(&first).expect("the first session loads");
+        app.view = super::ConversationState::from_catalog(&session);
+        assert!(screen(app, 80).contains("model: vendor/model-x"));
+
+        enter(app, "/model default");
+        assert_eq!(stored_model(app), None);
+        assert_eq!(app.configured_model(), before);
+        assert_eq!(Some(app.model.clone()), before.0);
+    }
+
+    #[test]
+    fn model_alone_shows_the_model_its_source_and_the_help() {
+        let mut fixture = unstartable("command-model-show");
+        let app = &mut fixture.app;
+        enter(app, "/model model-x");
+        // The list is open here, and Enter runs the command from it.
+        enter(app, "/model");
+        for columns in [80, 48] {
+            let shown = flat(app, columns);
+            assert!(
+                shown.contains(
+                    "Model: model-x From: this conversation /model <name> sets the model of this conversation. /model default removes that choice. Esc close"
+                ),
+                "{shown}"
+            );
+        }
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.info, None);
+        assert_not_sent(app);
+
+        type_text(app, "/mod");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.composer.text(), "/model ");
+        assert_eq!(app.status, MODEL_USAGE);
+    }
+
+    #[test]
+    fn model_during_a_turn_starts_with_the_next_one() {
+        let mut fixture = fixture("command-model-busy");
+        let app = &mut fixture.app;
+        app.transcript.push(turn("half of an ans"));
+        app.model = "anthropic/model-a".to_string();
+        app.turn_status = TurnStatus::Running;
+        enter(app, "/model model-x");
+        assert_eq!(stored_model(app).as_deref(), Some("model-x"));
+        for columns in [80, 48] {
+            let shown = screen(app, columns);
+            assert!(
+                shown.contains("Starts with the next turn: model model-x"),
+                "{shown}"
+            );
+        }
+        assert_eq!(app.model, "anthropic/model-a");
+        enter(app, "/model");
+        assert!(flat(app, 48).contains("It starts with the next turn."));
+        app.handle_key(key(KeyCode::Esc));
+
+        app.finish_turn(Ok(TurnOutcome::Succeeded {
+            response: serde_json::json!({}),
+            capped: false,
+        }));
+        assert_eq!(app.model, "model-x");
+        enter(app, "/model");
+        assert!(!flat(app, 48).contains("It starts with the next turn."));
+    }
+
+    #[test]
+    fn a_model_name_of_two_words_is_refused() {
+        let mut fixture = unstartable("command-model-refused");
+        let app = &mut fixture.app;
+        enter(app, "/model model x");
+        assert!(flat(app, 48).contains("A model name is one word. Usage: /model <name>"));
+        assert_eq!(app.composer.text(), "/model model x");
+        assert_eq!(stored_model(app), None);
+        assert_not_sent(app);
+    }
+
+    #[test]
+    fn the_model_comes_from_the_first_place_that_names_one() {
+        let fixture = fixture("command-model-source");
+        let config = fixture.workspace.join("config").display().to_string();
+        let state = |environment: &[(&str, &str)]| {
+            ProviderState::with(|name| {
+                environment
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+                    .or_else(|| {
+                        (name == "XDG_CONFIG_HOME" || name == "APPDATA").then(|| config.clone())
+                    })
+            })
+        };
+        let save = |provider: &str, model: Option<&str>| {
+            leg_user_config::write_provider_file(
+                &state(&[]).path.expect("a folder resolves"),
+                &leg_user_config::ProviderSettings {
+                    provider: provider.into(),
+                    api_key: "not-a-real-key".into(),
+                    base_url: None,
+                    model: model.map(str::to_string),
+                    context_window_tokens: None,
+                },
+            )
+            .expect("the settings are saved");
+        };
+        let check = |chosen, environment: &[(&str, &str)], model: Option<&str>, source| {
+            let found = configured_model(chosen, &state(environment), |name| {
+                environment
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            });
+            assert_eq!(found, (model.map(str::to_string), source));
+        };
+        save("openai-responses", Some("file-model"));
+        let variable = ("LEG_MODEL", "variable-model");
+        check(
+            Some("chosen"),
+            &[variable],
+            Some("chosen"),
+            ModelSource::Conversation,
+        );
+        check(
+            None,
+            &[variable],
+            Some("variable-model"),
+            ModelSource::Environment,
+        );
+        check(
+            None,
+            &[("LEG_MODEL", " ")],
+            Some("file-model"),
+            ModelSource::ProviderFile,
+        );
+        // A provider in the environment keeps leg from reading the file.
+        check(
+            None,
+            &[("LEG_PROVIDER", "anthropic")],
+            Some(leg_user_config::DEFAULT_MODEL),
+            ModelSource::Default,
+        );
+        check(
+            None,
+            &[("LEG_PROVIDER", "openai-chat-completions")],
+            None,
+            ModelSource::Default,
+        );
+        save("openai-responses", None);
+        check(
+            None,
+            &[],
+            Some(leg_user_config::DEFAULT_OPENAI_MODEL),
+            ModelSource::Default,
+        );
     }
 
     #[test]
@@ -12297,8 +12714,8 @@ mod composer_key_tests {
 
     use super::image_draft_tests::{fixture, key, write_retryable_trail};
     use super::{
-        App, ConversationState, ESC_STOPS_TURN, Screen, TranscriptTurn, TurnMessage, TurnStatus,
-        draw_terminal,
+        App, ConversationState, ESC_STOPS_TURN, InfoDialog, Screen, TranscriptTurn, TurnMessage,
+        TurnStatus, draw_terminal,
     };
 
     const NO_STOP_CONTROL: &str = "Active turn has no Stop control";
@@ -12536,8 +12953,12 @@ mod composer_key_tests {
             assert_eq!(app.turn_status, TurnStatus::Running);
         }
 
-        // The command list and `/status` are opened from the composer.
-        for (keys, open) in [("/", "list"), ("/status\n", "status")] {
+        // The command list, `/status` and `/model` are opened from the composer.
+        for (keys, info) in [
+            ("/", None),
+            ("/status\n", Some(InfoDialog::Status)),
+            ("/model\n", Some(InfoDialog::Model)),
+        ] {
             for key in keys.chars() {
                 press(
                     app,
@@ -12548,17 +12969,17 @@ mod composer_key_tests {
                     },
                 );
             }
-            assert_eq!(app.command_list.is_some(), open == "list");
-            assert_eq!(app.show_status, open == "status");
-            assert!(!app.esc_stops_turn(), "{open}");
+            assert_eq!(app.command_list.is_some(), info.is_none());
+            assert_eq!(app.info, info);
+            assert!(!app.esc_stops_turn(), "{keys:?}");
             for columns in [80, 48] {
                 let last = rows(app, columns).pop().unwrap();
-                assert!(!last.contains(ESC_STOPS_TURN), "{columns} {open}: {last}");
+                assert!(!last.contains(ESC_STOPS_TURN), "{columns} {keys:?}: {last}");
             }
             app.status.clear();
             press(app, Esc);
-            assert!(app.command_list.is_none() && !app.show_status);
-            assert_ne!(app.status, NO_STOP_CONTROL, "{open}");
+            assert!(app.command_list.is_none() && app.info.is_none());
+            assert_ne!(app.status, NO_STOP_CONTROL, "{keys:?}");
             assert_eq!(app.turn_status, TurnStatus::Running);
             app.composer.clear();
         }

@@ -52,6 +52,9 @@ pub struct TurnRequest {
     /// Ordered canonical context directories after the primary `cwd`. They are
     /// sent to leg as workspace context only; `cwd` stays the process cwd.
     pub additional_directories: Vec<PathBuf>,
+    /// The model of this turn. leg gets it as `LEG_MODEL`, in place of the
+    /// inherited one.
+    pub model: Option<String>,
 }
 
 impl TurnRequest {
@@ -62,6 +65,7 @@ impl TurnRequest {
             session,
             content: None,
             additional_directories: Vec::new(),
+            model: None,
         }
     }
 
@@ -77,6 +81,7 @@ impl TurnRequest {
             session,
             content: Some(content),
             additional_directories: Vec::new(),
+            model: None,
         }
     }
 
@@ -87,6 +92,11 @@ impl TurnRequest {
 
     pub fn with_additional_directories(mut self, directories: Vec<PathBuf>) -> Self {
         self.additional_directories = directories;
+        self
+    }
+
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
         self
     }
 }
@@ -156,6 +166,8 @@ struct StartRequestWire<'a> {
     content: Option<&'a [ContentBlock]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     additional_directories: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
     session: SessionWire<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attempt: Option<StartAttemptWire<'a>>,
@@ -280,6 +292,7 @@ impl Client {
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
+            model: request.model.as_deref(),
             session,
             attempt: attempt.map(|(draft_id, token)| StartAttemptWire { draft_id, token }),
         };
