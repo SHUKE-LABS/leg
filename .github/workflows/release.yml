@@ -382,7 +382,7 @@ jobs:
               continue
             fi
             if [[ "${asset}" == "${ish_mobile_asset}" ]]; then
-              # The mobile bundle swaps leg-web for leg-bridge and declares
+              # The mobile bundle adds leg-bridge and declares
               # bundle_kind "ios-mobile"; the generic bundle must not pass
               # as a mobile one.
               bash scripts/release.sh verify-ish-mobile-archive "dist/${asset}" "${version}"
