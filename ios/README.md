@@ -24,23 +24,39 @@ pinned guest bundle and the pinned Alpine root. On launch it
 
 ## The screens
 
-The app opens on the chat. Without a provider, the provider form comes first.
+The app opens on the chat. On the first run there is no provider yet, so the
+provider form comes first, with a button to About. Once it is saved, the chat
+opens and leg starts; no restart is needed.
 
-![The empty chat on the smallest and the largest iPhone](docs/chat-empty.png)
+![A reply, a failed turn and the side list on the smallest and the largest iPhone](docs/chat-en-light.png)
 
-| Screen | Where |
+![The same screens in Chinese and dark mode](docs/chat-zh-dark.png)
+
+The button at the top left of the chat opens the side list:
+
+| Row | Opens |
 | --- | --- |
-| Provider, Shortcuts, About | Settings (the gear in the chat) |
-| Terminal with `leg-tui`, its keys and the image buttons | Settings → Terminal; **‹ Chat** goes back |
-| Diagnostics: the state and the root of the guest, the last failure, the counters, the versions | Settings → Diagnostics |
+| A conversation | It, with its messages; the last one used comes first |
+| Provider, Shortcuts | Their settings |
+| Terminal | `leg-tui`, its keys and the image buttons; **‹ Chat** goes back |
+| About | The notices, the privacy statement, the reset of the guest, and Diagnostics: the state and the root of the guest, the last failure, the counters, the versions |
 
-The chat uses the [session API](#session-api) and has one conversation, in
-`/root`. The guest keeps it, and the app keeps the id of its session, so the
-conversation is there again after a relaunch.
+The chat uses the [session API](#session-api). A new conversation starts in
+`/root`. The guest keeps the conversations, those of `leg-tui` too, and the app
+keeps the id of the open one, so it is there again after a relaunch. A turn that
+runs goes on when another conversation is opened.
 
+- Replies render Markdown: headings, lists, code, quotes and links. Their text
+  can be selected and copied.
+- The app speaks English and Simplified Chinese, after the language of the
+  phone. The texts are in `LegHost/Localizable.xcstrings`; a new one needs its
+  Chinese there, and `StringCatalogTests` fails without it. Diagnostics such as
+  `IOS_PROVIDER_CONFIG_MISSING` stay English.
+- The chat follows dark mode and the text size of the phone. The terminal is
+  always dark.
 - A prompt sent while the guest starts waits in the app and goes out when the
   guest is ready.
-- A failed turn shows its cause, with **Retry** and **Settings**. The error of
+- A failed turn shows its cause, with **Retry** and **Provider**. The error of
   leg is behind **Show the error**.
 - iOS stops the guest in the background. The chat starts it again when the app
   is back. A turn that was cut is marked, and its prompt is sent again only with
@@ -61,10 +77,10 @@ guest to complete.
 | --- | --- |
 | Find recent videos in Photos | Allow Photos access when prompted. Limited access searches only shared videos. Denied or restricted access hides this request. |
 | Import a file from Files | Pick a readable file in the system picker. The guest receives a managed copy. |
-| Run a named Shortcut with text or JSON | Register an existing Shortcut under Settings → Shortcuts with its exact name and input kind. The examples use “Hello” or `{"message":"Hello"}`. Review and allow the run. |
+| Run a named Shortcut with text or JSON | Register an existing Shortcut under Shortcuts in the side list with its exact name and input kind. The examples use “Hello” or `{"message":"Hello"}`. Review and allow the run. |
 | Run a named Shortcut with a file | Register it for File input. Pick a file to import, then approve the run. The copy temporarily replaces the clipboard contents. |
 
-**Add Shortcut** opens registration when the list is empty. Settings lists
+**Add Shortcut** opens registration when the list is empty. The Shortcuts screen lists
 all registrations, including those that do not fit in the examples.
 
 When the guest is ready, tap **+** to preview one item. **Photo** and **File**
@@ -361,7 +377,7 @@ the hook.
 
 ## Image attachments
 
-In Settings → Terminal, the row under the on-screen keys attaches an image to the
+In the terminal opened from the side list, the row under the on-screen keys attaches an image to the
 guest draft from **Photo** (the system Photos picker), **File** (the Files
 picker), or **Paste image** (`UIPasteboard`). Text still pastes through the
 keyboard as text.
@@ -719,7 +735,7 @@ A build without the DEBUG controls reads the provider configuration from the
 Keychain of the device, and a device without that item stops at the
 configuration boundary with `IOS_PROVIDER_CONFIG_MISSING` before it touches
 the guest root: nothing is provisioned, booted or started. The first-run setup
-screen can create the item, and **Settings → Provider** can replace or
+screen can create the item, and **Provider** in the side list can replace or
 clear it. Saving a valid form resumes the normal preflight and guest launch;
 clearing takes effect on the next launch. The guest path is also proved with
 the DEBUG build and the loopback fixture.

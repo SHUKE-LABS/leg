@@ -841,9 +841,12 @@ jobs:
               testAPromptTypedDuringTheStartGetsAReplyInParts
               testARunningTurnIsStoppedAndANewConversationIsEmpty
               testAFailedTurnNamesItsCauseAndIsRetriedWithoutTyping
-              testAProviderThatCannotBeReachedLeadsToTheSettings
+              testAProviderThatCannotBeReachedLeadsToItsSetup
               testTheBackgroundInterruptsATurnAndKeepsTheConversation
-              testTheSettingsOpenEveryScreen
+              testTheSideListReopensAConversationAndLeadsToEveryScreen
+              testTheFirstRunAsksForAProviderAndThenOpensTheChat
+              testAReplyRendersMarkdownAndItsTextIsCopied
+              testTheScreensFitTheLargestTextInBothLanguages
           - shard: ui-chat-actions
             class: ChatUITests
             tests: >-

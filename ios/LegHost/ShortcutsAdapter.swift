@@ -770,14 +770,14 @@ enum ShortcutConfirmation {
         guard let presenter = topViewController() else { return false }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let alert = UIAlertController(title: "Run Shortcut?",
+                let alert = UIAlertController(title: String(localized: "Run Shortcut?"),
                                               message: "\(name)\n\(summary)",
                                               preferredStyle: .alert)
                 Self.pending = (alert, continuation)
-                alert.addAction(UIAlertAction(title: "Deny", style: .cancel) { _ in
+                alert.addAction(UIAlertAction(title: String(localized: "Deny"), style: .cancel) { _ in
                     Task { @MainActor in Self.finish(false) }
                 })
-                alert.addAction(UIAlertAction(title: "Allow", style: .default) { _ in
+                alert.addAction(UIAlertAction(title: String(localized: "Allow"), style: .default) { _ in
                     Task { @MainActor in Self.finish(true) }
                 })
                 presenter.present(alert, animated: true)

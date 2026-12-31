@@ -45,6 +45,11 @@ struct GuestSession: Decodable, Equatable {
     let runState: RunState
     let readOnly: Bool
     let ended: Bool
+
+    /// The name, or the first prompt when the session has none.
+    var title: String? {
+        [name, turns.first?.prompt].compactMap { $0 }.first { !$0.isEmpty }
+    }
 }
 
 /// What `leg-web` recorded for one submitted prompt.

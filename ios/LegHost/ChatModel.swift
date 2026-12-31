@@ -4,6 +4,7 @@ import UIKit
 /// The part of the session API the chat uses.
 protocol ChatSessions {
     func waitUntilReady() async throws
+    func sessions() async throws -> [GuestSession]
     func create(name: String?, cwd: String?) async throws -> GuestSession
     func snapshot(of id: String) async throws -> GuestSessionSnapshot
     func upload(_ data: Data, mediaType: String, to id: String) async throws -> String
@@ -33,7 +34,7 @@ enum ChatPreview {
         guard !photo, item.declaredMediaType == nil else { throw ImageAttachmentFailure.unsupportedType }
         guard let name = item.filename, BridgeValidation.isSafeBasename(name) else {
             throw ImageAttachmentFailure(reason: "unsafe_filename",
-                                         message: "Rename the file with a short, simple name and pick it again.")
+                                         message: String(localized: "Rename the file with a short, simple name and pick it again."))
         }
         return .file(item.data, name, BridgeValidation.newGeneratedID())
     }
@@ -49,18 +50,21 @@ enum ChatPreview {
         let extra: String
         switch self {
         case .image: return draft
-        case .file(_, let name, let id): extra = "File: \(BridgeListener.managedGuestPath)/\(id)/\(name)"
+        case .file(_, let name, let id):
+            let path = "\(BridgeListener.managedGuestPath)/\(id)/\(name)"
+            extra = String(localized: "File: \(path)")
         case .text(let text): extra = text
         }
         return draft.isEmpty ? extra : draft + "\n" + extra
     }
 }
 
-/// The conversation on the chat screen.
+/// The conversation on the chat screen, and the list of the others.
 ///
-/// The guest keeps the conversation. The app keeps the id of its session, the
-/// prompt that waits for the guest, and the partial text of a turn that did
-/// not succeed, which the guest does not record. The last two stay in memory.
+/// The guest keeps the conversations. The app keeps the id of the one on the
+/// screen, the prompt that waits for the guest, and the partial text of a turn
+/// that did not succeed, which the guest does not record. The last two stay in
+/// memory.
 @MainActor
 final class ChatModel: ObservableObject {
     @Published var draft = ""
@@ -79,12 +83,12 @@ final class ChatModel: ObservableObject {
 
     func paste(_ text: String?) {
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            inputError = "Copy some text first."
+            inputError = String(localized: "Copy some text first.")
             return
         }
         let item = ChatPreview.text(text)
         guard text.utf8.count <= 65536, fits(item.prompt(trimmedDraft)) else {
-            inputError = "Pasted text is too long. The message must fit in 64 KiB."
+            inputError = String(localized: "Pasted text is too long. The message must fit in 64 KiB.")
             return
         }
         inputError = nil
@@ -103,6 +107,13 @@ final class ChatModel: ObservableObject {
     @Published private(set) var isStopping = false
     /// Why the session API gives no answer, or nil.
     @Published private(set) var serviceError: String?
+    /// The conversations of the guest, the latest first, or nil before the
+    /// guest listed them.
+    @Published private(set) var conversations: [GuestSession]?
+    /// Whether the guest did not list its conversations the last time.
+    @Published private(set) var listFailed = false
+    /// The session on the screen as the guest sent it last.
+    @Published private var session: GuestSession?
     /// The turns the guest recorded.
     @Published private var recorded: [ChatExchange] = []
     /// The prompt that waits, runs, or ended without being recorded.
@@ -166,10 +177,20 @@ final class ChatModel: ObservableObject {
     var isBusy: Bool { current?.isOpen == true }
 
     var canSend: Bool {
-        guard !isBusy else { return false }
+        guard !isBusy, !isReadOnly else { return false }
         if case .text = preview { return true }
         return !trimmedDraft.isEmpty
     }
+
+    /// What the conversation is called, or nil before its first prompt.
+    var title: String? { session?.title ?? exchanges.first?.prompt }
+
+    /// Whether the guest takes no prompt in this conversation.
+    var isReadOnly: Bool { session?.readOnly == true }
+
+    /// Whether another conversation can open. A prompt that the guest did not
+    /// accept yet belongs to this one.
+    var canOpenAnother: Bool { current?.state != .waiting }
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -179,7 +200,7 @@ final class ChatModel: ObservableObject {
         guard canSend else { return }
         let prompt = preview?.prompt(trimmedDraft) ?? trimmedDraft
         guard fits(prompt) else {
-            inputError = "Shorten the message to fit in 64 KiB."
+            inputError = String(localized: "Shorten the message to fit in 64 KiB.")
             return
         }
         inputError = nil
@@ -223,9 +244,35 @@ final class ChatModel: ObservableObject {
         guard !isBusy else { return }
         work?.cancel()
         forgetSession()
-        retryPreview = nil
         serviceError = nil
         synchronize()
+    }
+
+    /// Shows a conversation of the list. The guest finishes a turn that runs in
+    /// the one before.
+    func open(_ other: GuestSession) {
+        guard canOpenAnother, !isOpen(other) else { return }
+        work?.cancel()
+        forgetSession()
+        isStopping = false
+        serviceError = nil
+        sessionID = other.id
+        show(other)
+        synchronize()
+    }
+
+    func isOpen(_ other: GuestSession) -> Bool { other.id == sessionID }
+
+    /// Reads the conversations from the guest.
+    func loadConversations() async {
+        listFailed = false
+        do {
+            let all = try await sessions.sessions()
+            // A session without a turn has nothing to show.
+            conversations = all.filter { !$0.turns.isEmpty }
+        } catch {
+            listFailed = !Task.isCancelled
+        }
     }
 
     /// Connects again after `serviceError`.
@@ -262,13 +309,15 @@ final class ChatModel: ObservableObject {
 
     // MARK: - The session
 
-    private var sessionID: String? {
+    private(set) var sessionID: String? {
         get { defaults.string(forKey: Self.sessionKey) }
         set { defaults.set(newValue, forKey: Self.sessionKey) }
     }
 
     private func forgetSession() {
         sessionID = nil
+        session = nil
+        retryPreview = nil
         recorded = []
         partialReplies = [:]
         accepted = nil
@@ -406,7 +455,7 @@ final class ChatModel: ObservableObject {
             if prompt.preview != nil && prompt.takenDraft != nil {
                 restore(prompt)
                 current = nil
-                inputError = "The item could not be sent (\(code)). Try again or remove it."
+                inputError = String(localized: "The item could not be sent (\(code)). Try again or remove it.")
                 return
             }
             close(as: .failed(ChatFailure(cause: .other, raw: "\(status) \(code)")))
@@ -474,7 +523,7 @@ final class ChatModel: ObservableObject {
             } else if turns.last?.outcome == .incomplete, turns.last?.prompt == active.prompt {
                 turns.removeLast()
             }
-            show(turns)
+            show(snapshot.session, turns: turns)
             if current?.id != active.turnId || cursor == nil {
                 begin(ChatExchange(active), at: snapshot.cursor)
             }
@@ -497,11 +546,12 @@ final class ChatModel: ObservableObject {
         } else if outgoing == nil, current?.canRetry != true {
             current = nil
         }
-        show(turns)
+        show(snapshot.session, turns: turns)
     }
 
-    private func show(_ turns: [GuestSession.Turn]) {
-        recorded = turns.map { turn in
+    private func show(_ session: GuestSession, turns: [GuestSession.Turn]? = nil) {
+        self.session = session
+        recorded = (turns ?? session.turns).map { turn in
             var exchange = ChatExchange(turn)
             if let parts = partialReplies[exchange.id], turn.outcome != .succeeded { exchange.parts = parts }
             return exchange

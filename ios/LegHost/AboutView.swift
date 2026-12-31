@@ -18,11 +18,16 @@ struct AboutView: View {
                 Section {
                     LabeledContent("Version", value: HostBundle.version)
                         .accessibilityIdentifier("about-version")
-                    LabeledContent("Guest leg", value: HostBundle.guestVersion ?? "unknown")
+                    LabeledContent("Guest leg", value: HostBundle.guestVersion ?? String(localized: "unknown"))
                     LabeledContent("iSH revision",
-                                   value: String((HostBundle.ishRevision ?? "unknown").prefix(12)))
+                                   value: String((HostBundle.ishRevision ?? String(localized: "unknown")).prefix(12)))
                     Link("Source code", destination: Self.sourceURL)
                         .accessibilityIdentifier("about-source")
+                }
+
+                Section {
+                    NavigationLink("Diagnostics") { DiagnosticsView(controller: controller) }
+                        .accessibilityIdentifier("about-diagnostics")
                 }
 
                 Section {

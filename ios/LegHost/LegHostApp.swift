@@ -54,27 +54,43 @@ struct LegRootView: View {
     @ObservedObject var controller: GuestHostController
     @ObservedObject var chat: ChatModel
     @Environment(\.scenePhase) private var scenePhase
-    @State private var showsSettings = false
+    @State private var sheet: ChatSheet?
 
     var body: some View {
         ZStack {
             GuestHostScreen(controller: controller)
-                .allowsHitTesting(!showsChat)
-                .accessibilityHidden(showsChat)
+                .allowsHitTesting(controller.showsTerminal)
+                .accessibilityHidden(!controller.showsTerminal)
                 // The keyboard of the chat does not resize the terminal.
-                .ignoresSafeArea(.keyboard, edges: showsChat ? .all : [])
+                .ignoresSafeArea(.keyboard, edges: controller.showsTerminal ? [] : .all)
             if showsChat {
-                ChatScreen(chat: chat, controller: controller) { showsSettings = true }
+                ChatScreen(chat: chat, controller: controller) { sheet = $0 }
+            } else if !controller.showsTerminal {
+                ProviderSetupView(controller: controller, required: true, onAbout: { sheet = .about })
+                    .background(Color(.systemBackground).ignoresSafeArea())
             }
         }
-        .preferredColorScheme(showsChat ? .light : .dark)
-        .sheet(isPresented: $showsSettings) {
-            SettingsView(controller: controller,
-                         onTerminal: {
-                             showsSettings = false
-                             controller.showsTerminal = true
-                         },
-                         onDismiss: { showsSettings = false })
+        // The terminal is dark, the other screens follow the system.
+        .preferredColorScheme(controller.showsTerminal ? .dark : nil)
+        .sheet(item: $sheet) { sheet in
+            switch sheet {
+            case .provider:
+                ProviderSetupView(controller: controller, required: false, onDismiss: { self.sheet = nil })
+            case .shortcuts:
+                ShortcutSetupView(controller: controller, onDismiss: { self.sheet = nil })
+            case .about:
+                AboutView(controller: controller, onDismiss: { self.sheet = nil })
+            case .diagnostics:
+                NavigationStack {
+                    DiagnosticsView(controller: controller)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { self.sheet = nil }
+                                    .accessibilityIdentifier("diagnostics-done")
+                            }
+                        }
+                }
+            }
         }
         .onAppear { chat.hostChanged(isRunning: isRunning) }
         .onChange(of: isRunning) { chat.hostChanged(isRunning: $0) }
@@ -83,7 +99,7 @@ struct LegRootView: View {
         }
     }
 
-    /// Without a provider the setup form of the host screen comes first.
+    /// Without a provider the setup form comes first.
     private var showsChat: Bool {
         !controller.showsTerminal && controller.phase != .providerSetupRequired
     }
@@ -120,8 +136,11 @@ struct GuestHostScreen: View {
             VStack(spacing: 0) {
                 switch controller.phase {
                 case .providerSetupRequired:
-                    ProviderSetupView(controller: controller, required: true,
-                                      onAbout: { showingAbout = true })
+                    // The root view has its own form over a hidden terminal.
+                    if controller.showsTerminal {
+                        ProviderSetupView(controller: controller, required: true, showsHostState: true,
+                                          onAbout: { showingAbout = true })
+                    }
                 case .running:
                     runningHeader
                 case .exited:
@@ -158,6 +177,7 @@ struct GuestHostScreen: View {
         .sheet(isPresented: $showingProviderSettings) {
             ProviderSetupView(controller: controller,
                               required: false,
+                              showsHostState: true,
                               onDismiss: { showingProviderSettings = false })
         }
         .sheet(isPresented: $showingShortcutSettings) {
@@ -202,7 +222,7 @@ struct GuestHostScreen: View {
                             .clipped()
                             .accessibilityHidden(true)
                     }
-                    Text("\(attachment.label) · \(attachment.mediaType) · \(attachment.sizeText)")
+                    Text(verbatim: "\(attachment.label) · \(attachment.mediaType) · \(attachment.sizeText)")
                         .font(.caption2.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -230,7 +250,7 @@ struct GuestHostScreen: View {
         .padding(.bottom, 4)
     }
 
-    private func attachmentButton(_ label: String, source: ImageAttachmentSource,
+    private func attachmentButton(_ label: LocalizedStringKey, source: ImageAttachmentSource,
                                   identifier: String) -> some View {
         Button {
             controller.attachImage(from: source)
@@ -272,7 +292,7 @@ struct GuestHostScreen: View {
                 .accessibilityIdentifier("guest-root-state")
             Spacer()
             if !controller.terminalSize.isEmpty {
-                Text("\(controller.terminalSize.columns)x\(controller.terminalSize.rows)")
+                Text(verbatim: "\(controller.terminalSize.columns)x\(controller.terminalSize.rows)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("guest-terminal-size")
@@ -385,7 +405,7 @@ struct GuestHostScreen: View {
         var id: String { identifier }
     }
 
-    private var title: String {
+    private var title: LocalizedStringKey {
         switch controller.phase {
         case .preparing: return "Preparing the guest"
         case .providerSetupRequired: return "Provider setup required"
@@ -402,13 +422,13 @@ struct GuestHostScreen: View {
     ///
     /// The view fills the screen unless it sits above the terminal: there the
     /// terminal takes the room the status does not need.
-    private func statusView(title: String,
+    private func statusView(title: LocalizedStringKey,
                             detail: String,
                             identifier: String? = nil,
                             expands: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             chatButton
-            Text("LegHost")
+            Text(verbatim: "LegHost")
                 .font(.largeTitle.bold())
             Text(title)
                 .font(.headline)
@@ -425,7 +445,7 @@ struct GuestHostScreen: View {
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("guest-fixture-state")
             Divider()
-            LabeledContent("Vendored iSH revision", value: HostBundle.ishRevision ?? "unknown")
+            LabeledContent("Vendored iSH revision", value: HostBundle.ishRevision ?? String(localized: "unknown"))
             Button("Provider settings") { showingProviderSettings = true }
                 .accessibilityIdentifier("provider-settings")
             Button("Shortcut settings") { showingShortcutSettings = true }
@@ -433,7 +453,7 @@ struct GuestHostScreen: View {
             Button("About") { showingAbout = true }
                 .accessibilityIdentifier("about")
             if controller.reusedVerifiedRoot {
-                LabeledContent("Guest root", value: "reused the verified root")
+                LabeledContent("Guest root", value: String(localized: "reused the verified root"))
             }
             if case .failed = controller.phase {
                 Button("Try again") { controller.retry() }
@@ -458,7 +478,7 @@ struct BundledDocument: Identifiable {
     let title: String
     let resource: String
     /// What the screen says when the build does not carry the text.
-    var missingText = "This build does not carry this text. See the source code link in About."
+    var missingText = String(localized: "This build does not carry this text. See the source code link in About.")
 
     var text: String? {
         guard let url = Bundle.main.resourceURL?.appendingPathComponent(resource) else { return nil }
@@ -488,15 +508,15 @@ enum HostBundle {
     /// The notices of the guest programs are generated by
     /// `scripts/archive-release.sh`, so a development build has none.
     static let documents = [
-        BundledDocument(id: "privacy", title: "Privacy", resource: "PRIVACY.md"),
-        BundledDocument(id: "notices", title: "Third party notices", resource: "THIRD_PARTY_NOTICES.md"),
-        BundledDocument(id: "alpine-licenses", title: "Alpine package licenses",
+        BundledDocument(id: "privacy", title: String(localized: "Privacy"), resource: "PRIVACY.md"),
+        BundledDocument(id: "notices", title: String(localized: "Third party notices"), resource: "THIRD_PARTY_NOTICES.md"),
+        BundledDocument(id: "alpine-licenses", title: String(localized: "Alpine package licenses"),
                         resource: "ALPINE_LICENSES.txt"),
-        BundledDocument(id: "guest-notices", title: "Guest program notices",
+        BundledDocument(id: "guest-notices", title: String(localized: "Guest program notices"),
                         resource: "GuestNotices/leg-THIRD_PARTY_NOTICES.txt",
-                        missingText: "A development build does not carry the notices of the guest programs. ios/scripts/archive-release.sh generates them for a release."),
-        BundledDocument(id: "license", title: "GNU GPL, version 3", resource: "LICENSE"),
-        BundledDocument(id: "license-ios", title: "iSH additional terms", resource: "LICENSE.IOS"),
+                        missingText: String(localized: "A development build does not carry the notices of the guest programs. ios/scripts/archive-release.sh generates them for a release.")),
+        BundledDocument(id: "license", title: String(localized: "GNU GPL, version 3"), resource: "LICENSE"),
+        BundledDocument(id: "license-ios", title: String(localized: "iSH additional terms"), resource: "LICENSE.IOS"),
     ]
 
     /// Revision marker of the vendored iSH runtime, bundled from
