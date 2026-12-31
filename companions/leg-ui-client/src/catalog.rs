@@ -172,6 +172,9 @@ pub struct CatalogSession {
     /// Ordered canonical context directories added after the primary `cwd`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<PathBuf>,
+    /// The model chosen for this session; `None` leaves it to the settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub drafts: BTreeMap<SessionInterface, String>,
@@ -317,6 +320,8 @@ struct SessionMetadata {
     cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_directories: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     #[serde(default)]
     created_at_ms: u64,
     #[serde(default)]
@@ -414,6 +419,9 @@ fn merge_pending_session_metadata(
         if !session.additional_directories.contains(&directory) {
             session.additional_directories.push(directory);
         }
+    }
+    if session.model.is_none() {
+        session.model = draft.model;
     }
     if session.created_at_ms == 0
         || (draft.created_at_ms != 0 && draft.created_at_ms < session.created_at_ms)
@@ -984,6 +992,15 @@ impl SessionCatalog {
         self.write_index_unlocked(&index)
     }
 
+    /// Sets the model of later turns; `None` leaves it to the settings again.
+    /// An active turn keeps the model it started with.
+    pub fn set_model(&self, id: &str, model: Option<&str>) -> Result<(), CatalogError> {
+        self.mutate_metadata(id, |record| {
+            record.model = model.map(str::to_owned);
+            Ok(())
+        })
+    }
+
     /// Adds a context directory for later turns. A relative `input` resolves
     /// against the recorded primary workspace. The directory must exist and be
     /// listable; the primary workspace or an existing entry is an idempotent
@@ -1142,6 +1159,7 @@ impl SessionCatalog {
         }
         let cwd = self.validated_cwd(draft_id, record)?;
         let additional_directories = record.additional_directories.clone();
+        let model = record.model.clone();
         record.pending_new_turn = true;
         record.pending_attempt = Some(PendingAttempt {
             token: token.clone(),
@@ -1167,7 +1185,8 @@ impl SessionCatalog {
             ),
             None => TurnRequest::new(prompt, cwd, LegSession::NewWithId(session_id)),
         }
-        .with_additional_directories(additional_directories);
+        .with_additional_directories(additional_directories)
+        .with_model(model);
         match client.start_catalog_new(request, draft_id, &token) {
             Ok(turn) => Ok(CatalogTurn {
                 turn,
@@ -1231,6 +1250,7 @@ impl SessionCatalog {
         ensure_idle(&session)?;
         let cwd = self.validated_cwd(id, record)?;
         let additional_directories = record.additional_directories.clone();
+        let model = record.model.clone();
         drop(_guard);
         let (content, staged_paths) = match resolved_content {
             Some(resolved_content) => {
@@ -1249,7 +1269,8 @@ impl SessionCatalog {
             ),
             None => TurnRequest::new(prompt, cwd, LegSession::Existing(id.to_string())),
         }
-        .with_additional_directories(additional_directories);
+        .with_additional_directories(additional_directories)
+        .with_model(model);
         let turn = match client.start(request) {
             Ok(turn) => turn,
             Err(error) => {
@@ -1538,6 +1559,7 @@ impl SessionCatalog {
             name: record.name.clone(),
             cwd: record.cwd.clone(),
             additional_directories: record.additional_directories.clone(),
+            model: record.model.clone(),
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.updated_at_ms,
             drafts: record.drafts.clone(),
@@ -4153,8 +4175,11 @@ mod tests {
             PathBuf::from("/b"),
             PathBuf::from("/d"),
         ];
+        draft.model = Some("chosen".into());
 
         let merged = merge_pending_session_metadata(target, draft, "token");
+
+        assert_eq!(merged.model.as_deref(), Some("chosen"));
 
         assert_eq!(
             merged.additional_directories,

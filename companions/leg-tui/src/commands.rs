@@ -9,6 +9,7 @@ pub(super) enum CommandAction {
     Status,
     CopyAnswer,
     AddDirectory,
+    Model,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,11 +17,19 @@ pub(super) struct Command {
     pub(super) name: &'static str,
     /// Another name that works but is not listed.
     alias: Option<&'static str>,
-    /// The argument the list shows after the name; empty when it takes none.
+    /// The argument the list shows after the name; empty when it takes none,
+    /// and in brackets when the command also runs without it.
     pub(super) argument: &'static str,
     /// The list row next to the name; at most 27 columns, for 48-column frames.
     pub(super) summary: &'static str,
     pub(super) action: CommandAction,
+}
+
+impl Command {
+    /// Whether the command cannot run without its argument.
+    pub(super) fn needs_argument(&self) -> bool {
+        self.argument.starts_with('<')
+    }
 }
 
 const fn command(name: &'static str, summary: &'static str, action: CommandAction) -> Command {
@@ -34,7 +43,7 @@ const fn command(name: &'static str, summary: &'static str, action: CommandActio
 }
 
 /// Every command, in the order the list shows them.
-pub(super) const COMMANDS: [Command; 10] = [
+pub(super) const COMMANDS: [Command; 11] = [
     Command {
         alias: Some("/clear"),
         ..command(
@@ -53,6 +62,10 @@ pub(super) const COMMANDS: [Command; 10] = [
         "Rename this session",
         CommandAction::Palette(PaletteAction::Rename),
     ),
+    Command {
+        argument: "[name]",
+        ..command("/model", "Show or set the model", CommandAction::Model)
+    },
     command("/status", "Show model and session", CommandAction::Status),
     command("/copy", "Copy the last answer", CommandAction::CopyAnswer),
     command(

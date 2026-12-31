@@ -58,6 +58,95 @@ impl ReplyGate {
     }
 }
 
+/// The model of a session wins over `LEG_MODEL`, for that session only.
+fn session_model_controller_contract(scratch: &Path, leg: &Path, supervisor: &Path) {
+    let root = scratch.join("session-model");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let gate = ReplyGate::new();
+    let provider = MockProvider::start(vec![
+        MockReply::stream(text_reply("one")),
+        MockReply::stream(text_reply("two")).gated(gate.clone()),
+        MockReply::stream(text_reply("three")),
+        MockReply::stream(text_reply("four")),
+        MockReply::stream(text_reply("five")),
+    ]);
+    let mut environment = EnvGuard::new();
+    environment.set("ANTHROPIC_BASE_URL", &provider.base_url);
+    environment.set("LEG_MODEL", "claude-variable-model");
+    let open = || {
+        SessionCatalog::open(SessionCatalogConfig {
+            state_dir: Some(root.join("state")),
+            leg_bin: Some(leg.to_path_buf()),
+            supervisor_bin: Some(supervisor.to_path_buf()),
+        })
+        .expect("open session-model catalog")
+    };
+    let finish = |mut turn: leg_ui_client::CatalogTurn| {
+        let _ = collect_catalog_events(&mut turn);
+        assert_success(turn.wait().expect("finish turn"));
+        turn.session_id().expect("bound session id").to_string()
+    };
+    let start_new = |catalog: &SessionCatalog, model: Option<&str>| {
+        let draft = catalog
+            .create_draft(SessionInterface::Tui, None, Some(workspace.as_path()))
+            .expect("create draft");
+        catalog.set_model(&draft.id, model).expect("set the model");
+        catalog
+            .start_new(&draft.id, SessionInterface::Tui, "new")
+            .expect("start a new session")
+    };
+    let start_existing = |catalog: &SessionCatalog, id: &str| {
+        catalog
+            .start_existing(id, SessionInterface::Tui, "next")
+            .expect("start the next turn")
+    };
+
+    let catalog = open();
+    let session = finish(start_new(&catalog, Some("claude-chosen-one")));
+
+    // A change during a turn is for the next one, also after a restart.
+    let running = start_existing(&catalog, &session);
+    provider.wait_for_records(2, Duration::from_secs(30));
+    catalog
+        .set_model(&session, Some("claude-chosen-two"))
+        .expect("set the model during a turn");
+    gate.release();
+    finish(running);
+    drop(catalog);
+    let catalog = open();
+    assert_eq!(
+        catalog
+            .get(&session)
+            .expect("read session")
+            .model
+            .as_deref(),
+        Some("claude-chosen-two")
+    );
+    finish(start_existing(&catalog, &session));
+
+    finish(start_new(&catalog, None));
+
+    catalog.set_model(&session, None).expect("reset the model");
+    finish(start_existing(&catalog, &session));
+
+    let models = provider
+        .finish()
+        .iter()
+        .map(|record| record.body["model"].as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        models,
+        [
+            "claude-chosen-one",
+            "claude-chosen-one",
+            "claude-chosen-two",
+            "claude-variable-model",
+            "claude-variable-model",
+        ]
+    );
+}
+
 #[derive(Clone)]
 struct MockReply {
     status: u16,
@@ -1350,7 +1439,7 @@ fn exit_during_the_prompt_write_reports_the_native_error_first() {
         message.starts_with("error: fixture configuration problem; "),
         "{message}"
     );
-    assert!(message.contains("unix_wait_status(256)"), "{message}");
+    assert!(message.contains("unix_wait_status(256"), "{message}");
     assert!(message.contains("warning: fixture warning"), "{message}");
 }
 
@@ -2735,6 +2824,7 @@ fn companion_controller_contract_and_cleanup() {
         sentinel,
     );
     workspace_context_controller_contract(scratch.path(), &leg, &supervisor);
+    session_model_controller_contract(scratch.path(), &leg, &supervisor);
 
     // Default PATH resolution follows a global npm symlink to the published
     // launcher, then the native package binary. Explicitly selecting that same

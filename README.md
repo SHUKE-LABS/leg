@@ -35,6 +35,7 @@ model, and neither is an unknown one.
 | `/new` or `/clear` | Starts a new session |
 | `/resume` | Opens the session list |
 | `/rename` | Renames this session |
+| `/model [name]` | Shows the model, or sets it for this session |
 | `/status` | Shows provider, model, session id, folder and added folders |
 | `/copy` | Copies the last answer |
 | `/export` | Exports the transcript |

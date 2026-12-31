@@ -18,6 +18,25 @@ use serde_json::{Map, Value};
 /// The values `provider` accepts, which are those of `LEG_PROVIDER`.
 pub const PROVIDERS: [&str; 3] = ["anthropic", "openai-chat-completions", "openai-responses"];
 
+/// The model leg asks Anthropic for when nothing names one.
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
+
+/// The model leg asks for over the OpenAI Responses protocol when nothing
+/// names one.
+///
+/// Chat Completions has no default: OpenAI limits tools there for its current
+/// models, and the other servers that speak it have model names of their own.
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
+
+/// The model of a provider in [`PROVIDERS`] when nothing names one.
+pub fn default_model(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some(DEFAULT_MODEL),
+        "openai-responses" => Some(DEFAULT_OPENAI_MODEL),
+        _ => None,
+    }
+}
+
 /// The variables that hold a credential, which are those leg reads and that a
 /// tool child must never inherit.
 pub const CREDENTIAL_ENV_VARS: [&str; 5] = [
