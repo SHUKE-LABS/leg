@@ -331,6 +331,25 @@ final class LegHostUITests: XCTestCase {
                       "the host did not report the size again after the first output")
     }
 
+    /// The first session of a new root finds the name servers of iOS.
+    ///
+    /// The script makes no lookup, so the test needs no internet. The host
+    /// hides the terminal once the guest exits, so the exit status is the
+    /// answer.
+    func testTheFirstSessionHasANameServer() {
+        let script = "grep -q '^nameserver ' /etc/resolv.conf"
+        app.terminate()
+        app.launchArguments = Self.launchArguments + [
+            "-leghost-reset", "-leghost-program", "/bin/sh",
+            "-leghost-program-script-base64", Data(script.utf8).base64EncodedString(),
+        ]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["guest-exited"].waitForExistence(timeout: startTimeout),
+                      "the guest shell did not exit")
+        XCTAssertEqual(app.staticTexts["guest-status-detail"].label, "The guest program exited.",
+                       "the guest has no name server")
+    }
+
     /// The bridge of the ios-mobile bundle runs in the imported guest.
     ///
     /// `leg-bridge --help` exits 0 and an unknown argument exits 2, so the
