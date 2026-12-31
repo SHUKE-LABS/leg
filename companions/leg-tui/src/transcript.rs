@@ -119,16 +119,66 @@ struct TranscriptRound {
     tool_order: Vec<String>,
 }
 
+/// Whether a provider error says that the requested model does not exist. leg
+/// passes on the provider's words, so this knows the usual ones: a model name
+/// followed by "not found" or "does not exist", or a fixed phrase.
+fn names_a_missing_model(message: &str) -> bool {
+    if !message.starts_with("provider error (4") {
+        return false;
+    }
+    let message = message.to_ascii_lowercase();
+    if [
+        "model_not_found",
+        "not_found_error): model:",
+        "invalid model id",
+        "invalid model name",
+        "not a valid model",
+        "unknown model",
+        "no such model",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+    {
+        return true;
+    }
+    message.match_indices("model").any(|(start, word)| {
+        // The name follows as `model x`, `model: x` or `models/x`.
+        let rest = &message[start + word.len()..];
+        let Some(rest) = [": ", " ", "s/"]
+            .iter()
+            .find_map(|separator| rest.strip_prefix(separator))
+        else {
+            return false;
+        };
+        rest.split_once(' ').is_some_and(|(_name, said)| {
+            [
+                "not found",
+                "is not found",
+                "was not found",
+                "does not exist",
+            ]
+            .iter()
+            .any(|phrase| said.starts_with(phrase))
+        })
+    })
+}
+
 /// Adds the next action to an unsupported-image failure; the draft keeps
 /// its images for an explicit model switch or removal. A rejected key names
-/// the screen where the key is kept.
+/// the screen where the key is kept, and a missing model the command that
+/// sets another.
 pub fn failure_detail(message: &str) -> String {
     if message.starts_with("image_input_unsupported") {
         format!(
-            "{message}. Switch to an image-capable model (LEG_MODEL) or remove the image (F2 → Remove draft image), then send again."
+            "{message}. Switch to an image-capable model (/model <name>) or remove the image (F2 → Remove draft image), then send again."
         )
     } else if message.starts_with("authentication error:") {
         format!("{message}. Open Provider settings (F2) to change the key.")
+    } else if names_a_missing_model(message) {
+        format!(
+            "{}. Use /model <name> to set another model.",
+            message.trim_end_matches('.')
+        )
     } else {
         message.to_string()
     }

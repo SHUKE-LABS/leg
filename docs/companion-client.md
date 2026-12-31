@@ -440,6 +440,7 @@ Esc closes the list and keeps the text. Pasted text never opens it.
 | `/new` or `/clear` | Starts a new session |
 | `/resume` | Opens the session list |
 | `/rename` | Renames this session |
+| `/model [name]` | Shows the model, or sets it for this session |
 | `/status` | Shows provider, model, session id, folder and added folders |
 | `/copy` | Copies the last answer |
 | `/export` | Exports the transcript |
@@ -459,6 +460,14 @@ turn runs: `/rename` and `/quit` then give the palette's reason. `/copy` takes
 the latest finished turn that has an answer and copies it as F5 does; F7 saves
 it to a file. Before the first turn, `/status` shows the provider and model of
 the environment or the provider file, when they name one.
+
+`/model <name>` sets the model of this session from the next turn on, also while
+a turn runs. The choice is stored with the session, so it is still there after a
+restart, and turns that leg-web starts in the session use it too. It wins over
+`LEG_MODEL` and the provider file; other sessions do not change. `/model default`
+removes the choice. `/model` alone shows the model, where it comes from, and
+these two forms. leg cannot list the models a key may use: a wrong name fails the
+next turn with the provider's error and the advice to use `/model`.
 
 Sending a draft of exactly `/add-dir <path>` adds a directory to the session's
 workspace context instead of sending a prompt. A relative path starts at the
@@ -489,8 +498,8 @@ A recorded success clears the draft. An unrecorded send keeps the draft for an
 explicit resend. Removing an image changes the draft, so the next Enter is a
 new send. When the provider or model rejects images, the turn fails as
 `image_input_unsupported`, naming the provider and model. That failure is not
-retryable. The draft keeps its images; restart with an image-capable
-`LEG_MODEL` or remove the image, then send again. The failed turn in the
+retryable. The draft keeps its images; set an image-capable model with `/model`
+or remove the image, then send again. The failed turn in the
 conversation gives this advice in full; after a rejected key it names Provider
 settings (F2). Images are never stripped or resent automatically. Transcript
 rows show `[image: MIME · size]`; no image bytes or local paths reach PTY input,

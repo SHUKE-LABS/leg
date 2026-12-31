@@ -49,6 +49,8 @@ struct StartRequest {
     content: Option<Vec<ContentBlock>>,
     #[serde(default)]
     additional_directories: Vec<PathBuf>,
+    #[serde(default)]
+    model: Option<String>,
     session: SessionMode,
     #[serde(default)]
     attempt: Option<StartAttempt>,
@@ -181,6 +183,9 @@ fn supervise(request: StartRequest, input: BufReader<io::Stdin>) -> Result<i32, 
         SessionMode::Existing { session_id } => {
             command.args(["--session", session_id]);
         }
+    }
+    if let Some(model) = &request.model {
+        command.env("LEG_MODEL", model);
     }
     command
         .current_dir(&request.cwd)
@@ -1264,6 +1269,7 @@ mod tests {
             store_dir: PathBuf::from("/state"),
             prompt: "describe".to_string(),
             additional_directories: Vec::new(),
+            model: None,
             content: Some(vec![
                 ContentBlock::Text {
                     text: "describe".to_string(),
@@ -1304,6 +1310,7 @@ mod tests {
             prompt: "line one\nline two".to_string(),
             content: None,
             additional_directories,
+            model: None,
             session: SessionMode::Existing {
                 session_id: "sess-1-2".to_string(),
             },
