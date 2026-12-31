@@ -58,6 +58,30 @@ indirect enum BridgeJSON: Equatable {
     }
 }
 
+extension BridgeJSON: Decodable {
+    /// Decodes any JSON value. An object gets its members in key order.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let flag = try? container.decode(Bool.self) {
+            self = .bool(flag)
+        } else if let number = try? container.decode(Double.self) {
+            self = .number(number)
+        } else if let text = try? container.decode(String.self) {
+            self = .string(text)
+        } else if let items = try? container.decode([BridgeJSON].self) {
+            self = .array(items)
+        } else {
+            // A dictionary keeps its keys when the decoder converts the keys
+            // of types from snake case.
+            let members = try container.decode([String: BridgeJSON].self)
+            self = .object(members.sorted { $0.key < $1.key }
+                .map { BridgeJSONMember(key: $0.key, value: $0.value) })
+        }
+    }
+}
+
 /// One member of a JSON object.
 struct BridgeJSONMember: Equatable {
     let key: String

@@ -1,0 +1,242 @@
+import Foundation
+
+/// One prompt of the conversation and what came back.
+struct ChatExchange: Identifiable, Equatable {
+    enum State: Equatable {
+        /// The prompt was not sent yet.
+        case waiting
+        case running
+        case done
+        /// The user stopped the turn.
+        case stopped
+        /// The guest stopped before the turn ended.
+        case interrupted
+        case failed(ChatFailure)
+    }
+
+    let id: String
+    let prompt: String
+    var parts: [ChatPart] = []
+    var state: State
+
+    /// Whether the turn still has to end.
+    var isOpen: Bool { state == .waiting || state == .running }
+
+    /// Whether the prompt can be sent again without typing it.
+    var canRetry: Bool {
+        switch state {
+        case .interrupted, .failed: return true
+        case .waiting, .running, .done, .stopped: return false
+        }
+    }
+}
+
+/// A piece of a reply.
+enum ChatPart: Equatable {
+    case text(String)
+    case tool(ChatTool)
+}
+
+/// One tool call of a reply.
+struct ChatTool: Equatable, Identifiable {
+    enum Status: Equatable { case running, completed, failed, denied }
+
+    let id: String
+    let name: String
+    let input: BridgeJSON
+    var status: Status
+    var output: BridgeJSON?
+
+    /// What the tool did, in plain words.
+    var title: String {
+        let isRunning = status == .running
+        let file = input["path"]?.stringValue.map { ($0 as NSString).lastPathComponent }
+        let skill = input["name"]?.stringValue
+        switch name {
+        case "bash": return isRunning ? "Running a command" : "Ran a command"
+        case "read": return (isRunning ? "Reading " : "Read ") + (file ?? "a file")
+        case "write": return (isRunning ? "Writing " : "Wrote ") + (file ?? "a file")
+        case "edit": return (isRunning ? "Changing " : "Changed ") + (file ?? "a file")
+        case "activate_skill", "read_skill_resource":
+            return (isRunning ? "Opening the skill " : "Opened the skill ") + (skill ?? "")
+        default: return (isRunning ? "Using " : "Used ") + name
+        }
+    }
+
+    /// The result in a few words, or nil.
+    var summary: String? {
+        switch status {
+        case .running: return nil
+        case .failed: return "failed"
+        case .denied: return "not allowed"
+        case .completed:
+            guard name == "bash" else { return nil }
+            return outputText.split(whereSeparator: \.isNewline).lazy
+                .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+        }
+    }
+
+    /// The command, or the input as JSON.
+    var inputText: String {
+        input["command"]?.stringValue ?? Self.text(input)
+    }
+
+    /// What the tool returned. A command returns its two streams.
+    var outputText: String {
+        guard let output else { return "" }
+        // A recorded result is the text the model got.
+        let value = output.stringValue.flatMap { try? BridgeCanonicalJSON.parse(Data($0.utf8)) } ?? output
+        if let stdout = value["stdout"]?.stringValue {
+            return [stdout, value["stderr"]?.stringValue ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
+        return Self.text(output)
+    }
+
+    private static func text(_ value: BridgeJSON) -> String {
+        value.stringValue ?? String(decoding: BridgeCanonicalJSON.encode(value), as: UTF8.self)
+    }
+}
+
+/// Why a turn failed, in the words of the user.
+struct ChatFailure: Equatable {
+    enum Cause: Equatable { case unreachable, keyRefused, rateLimited, other }
+
+    let cause: Cause
+    /// The error as leg reports it.
+    let raw: String
+
+    init(cause: Cause, raw: String) {
+        self.cause = cause
+        self.raw = raw
+    }
+
+    /// Reads the cause from the error kind of leg.
+    init(kind: String?, message: String?) {
+        let message = message ?? ""
+        switch kind {
+        case "transport": cause = .unreachable
+        case "auth": cause = .keyRefused
+        case "rate_limited": cause = .rateLimited
+        // A gateway can refuse a key with 403, which leg files under `api`.
+        case "api" where message.contains("(401") || message.contains("(403"): cause = .keyRefused
+        default: cause = .other
+        }
+        raw = [kind ?? "", message].filter { !$0.isEmpty }.joined(separator: ": ")
+    }
+
+    var sentence: String {
+        switch cause {
+        case .unreachable: return "The provider cannot be reached: no network, or its host was not found."
+        case .keyRefused: return "The provider refused the API key."
+        case .rateLimited: return "The provider's rate limit is reached."
+        case .other: return "leg could not finish this reply."
+        }
+    }
+
+    var hint: String {
+        switch cause {
+        case .unreachable: return "Check the connection and the Base URL. Your message is kept."
+        case .keyRefused: return "Check the key in Settings. Your message is kept."
+        case .rateLimited: return "Wait a moment, then retry. Your message is kept."
+        case .other: return "Your message is kept."
+        }
+    }
+}
+
+// MARK: - From the session API
+
+extension ChatExchange {
+    init(_ turn: GuestSession.Turn) {
+        id = "turn-\(turn.turnIndex)"
+        prompt = turn.prompt
+        let results = Dictionary(turn.tools.map { ($0.toolUseId, $0) }, uniquingKeysWith: { $1 })
+        for case .array(let blocks) in turn.toolRounds {
+            for block in blocks {
+                switch block["type"]?.stringValue {
+                case "text":
+                    parts.appendText(block["text"]?.stringValue ?? "")
+                case "tool_use":
+                    guard let id = block["id"]?.stringValue else { continue }
+                    if let tool = results[id] {
+                        parts.append(.tool(ChatTool(tool)))
+                    }
+                default:
+                    continue
+                }
+            }
+        }
+        parts.appendText(turn.reply ?? "")
+        switch turn.outcome {
+        case .succeeded: state = .done
+        case .interrupted: state = .stopped
+        case .incomplete: state = .interrupted
+        case .failed: state = .failed(ChatFailure(kind: turn.failureKind, message: turn.failureMessage))
+        }
+    }
+
+    init(_ turn: GuestSessionSnapshot.ActiveTurn) {
+        id = turn.turnId
+        prompt = turn.prompt
+        state = .running
+        parts = turn.tools.map {
+            .tool(ChatTool(id: $0.toolUseId, name: $0.toolName, input: $0.input,
+                           status: ChatTool.Status($0.status), output: $0.output))
+        }
+        parts.appendText(turn.text)
+    }
+}
+
+extension ChatTool {
+    init(_ tool: GuestSession.Turn.Tool) {
+        // A call without a result was cut off with its turn.
+        self.init(id: tool.toolUseId, name: tool.toolName, input: tool.input,
+                  status: tool.result.map { Status($0.status) } ?? .failed,
+                  output: (tool.result?.result ?? tool.result?.error).map(BridgeJSON.string))
+    }
+}
+
+extension ChatTool.Status {
+    init(_ status: String) {
+        switch status {
+        case "running": self = .running
+        case "completed": self = .completed
+        case "denied": self = .denied
+        default: self = .failed
+        }
+    }
+}
+
+extension Array where Element == ChatPart {
+    /// Adds text to the end of the reply.
+    mutating func appendText(_ text: String) {
+        guard !text.isEmpty else { return }
+        if case .text(let start)? = last {
+            self[count - 1] = .text(start + text)
+        } else {
+            append(.text(text))
+        }
+    }
+
+    /// Adds what one `stream` event of the session says.
+    mutating func apply(_ event: BridgeJSON) {
+        switch event["event"]?.stringValue {
+        case "text_delta":
+            appendText(event["text"]?.stringValue ?? "")
+        case "tool_call":
+            guard let id = event["tool_use_id"]?.stringValue else { return }
+            append(.tool(ChatTool(id: id, name: event["tool_name"]?.stringValue ?? "",
+                                  input: event["input"] ?? .null, status: .running, output: nil)))
+        case "tool_result":
+            guard let id = event["tool_use_id"]?.stringValue else { return }
+            for index in indices.reversed() {
+                guard case .tool(var tool) = self[index], tool.id == id else { continue }
+                tool.status = ChatTool.Status(event["status"]?.stringValue ?? "")
+                tool.output = event["output"]
+                self[index] = .tool(tool)
+                return
+            }
+        default:
+            return
+        }
+    }
+}

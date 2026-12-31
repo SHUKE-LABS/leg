@@ -5,16 +5,26 @@ import SwiftUI
 ///
 /// The host embeds the pinned iSH revision vendored under `vendor/ish`, the
 /// pinned guest bundle and the pinned Alpine root. On launch it verifies both
-/// pinned inputs, imports them into a fakefs root and runs `leg-tui` on a
-/// pseudo terminal.
+/// pinned inputs, imports them into a fakefs root and runs `leg-web`, which
+/// serves the chat, next to `leg-tui` on a pseudo terminal.
 @main
 struct LegHostApp: App {
-    @StateObject private var controller = GuestHostController()
+    @StateObject private var controller: GuestHostController
+    @StateObject private var chat: ChatModel
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let controller = GuestHostController()
+        let chat = ChatModel(sessions: controller.sessionClient)
+        chat.guestIsStale = { [weak controller] in controller?.hasNewProvider == true }
+        chat.restartGuest = { [weak controller] in controller?.restartForChat() }
+        _controller = StateObject(wrappedValue: controller)
+        _chat = StateObject(wrappedValue: chat)
+    }
 
     var body: some Scene {
         WindowGroup {
-            GuestHostScreen(controller: controller)
+            LegRootView(controller: controller, chat: chat)
                 .onAppear { controller.start() }
                 .onOpenURL { url in controller.handleOpenURL(url) }
                 .onChange(of: scenePhase) { phase in
@@ -31,6 +41,57 @@ struct LegHostApp: App {
                     }
                 }
         }
+    }
+}
+
+/// The chat, with the terminal screen behind it.
+///
+/// The terminal screen is always there, so its web view keeps the screen of
+/// the guest while the chat covers it.
+struct LegRootView: View {
+    @ObservedObject var controller: GuestHostController
+    @ObservedObject var chat: ChatModel
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showsSettings = false
+
+    var body: some View {
+        ZStack {
+            GuestHostScreen(controller: controller)
+                .allowsHitTesting(!showsChat)
+                .accessibilityHidden(showsChat)
+                // The keyboard of the chat does not resize the terminal.
+                .ignoresSafeArea(.keyboard, edges: showsChat ? .all : [])
+            if showsChat {
+                ChatScreen(chat: chat, controller: controller) { showsSettings = true }
+            }
+        }
+        .preferredColorScheme(showsChat ? .light : .dark)
+        .sheet(isPresented: $showsSettings) {
+            SettingsView(controller: controller,
+                         onTerminal: {
+                             showsSettings = false
+                             controller.showsTerminal = true
+                         },
+                         onDismiss: { showsSettings = false })
+        }
+        .onAppear { chat.hostChanged(isRunning: isRunning) }
+        .onChange(of: isRunning) { chat.hostChanged(isRunning: $0) }
+        .onChange(of: resumesChat) { resumes in
+            if resumes { controller.retry() }
+        }
+    }
+
+    /// Without a provider the setup form of the host screen comes first.
+    private var showsChat: Bool {
+        !controller.showsTerminal && controller.phase != .providerSetupRequired
+    }
+
+    private var isRunning: Bool { controller.phase == .running }
+
+    /// Whether the chat is on the screen of a guest that iOS stopped. The
+    /// terminal shows that state and waits for the user instead.
+    private var resumesChat: Bool {
+        showsChat && scenePhase == .active && controller.phase == .interrupted
     }
 }
 
@@ -92,7 +153,6 @@ struct GuestHostScreen: View {
                     .frame(height: showsTerminal ? nil : 0)
             }
         }
-        .preferredColorScheme(.dark)
         .sheet(isPresented: $showingProviderSettings) {
             ProviderSetupView(controller: controller,
                               required: false,
@@ -200,6 +260,8 @@ struct GuestHostScreen: View {
     /// terminal was told about.
     private var statusBar: some View {
         HStack(spacing: 8) {
+            chatButton
+                .font(.caption2.monospaced())
             Text(controller.reusedVerifiedRoot ? "reused verified root" : "imported root")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
@@ -225,6 +287,11 @@ struct GuestHostScreen: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
+    }
+
+    private var chatButton: some View {
+        Button("‹ Chat") { controller.showsTerminal = false }
+            .accessibilityIdentifier("terminal-chat")
     }
 
     /// What the host did in this run.
@@ -338,6 +405,7 @@ struct GuestHostScreen: View {
                             identifier: String? = nil,
                             expands: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 16) {
+            chatButton
             Text("LegHost")
                 .font(.largeTitle.bold())
             Text(title)
