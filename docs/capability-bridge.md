@@ -691,9 +691,10 @@ drives the real `/usr/local/bin/leg-bridge` across a listener failure, the
 guest refusals, the background, and a relaunch after a kill. The
 `ios-bridge-lifecycle` CI job runs both, the UI tests on a freshly booted
 simulator each through `ios/tests/run-fixture-tests.sh --class`.
-CI enables the iOS bridge jobs only when a pull request or main push changes
-`ios/**` or `.github/workflows/ci.yml`; if the path comparison cannot be
-resolved, it runs them conservatively.
+CI runs the iOS bridge jobs when a pull request changes `ios/**`, except three
+guides, or `.github/workflows/ci.yml`; if the path comparison cannot be
+resolved, it runs them conservatively. A push to `main` does not run them. To
+run them on `main` or another ref, use `gh workflow run ci.yml --ref <ref>`.
 
 ## Duplicate request ids
 
