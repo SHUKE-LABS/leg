@@ -10519,7 +10519,9 @@ mod narrow_layout_tests {
             app.catalog
                 .create_draft(
                     SessionInterface::Tui,
-                    Some(format!("session {index}")),
+                    Some(format!(
+                        "session {index} with a title that needs more than one row"
+                    )),
                     Some(&fixture.workspace),
                 )
                 .unwrap();
@@ -10527,16 +10529,35 @@ mod narrow_layout_tests {
         app.refresh_sessions();
         app.begin_session_picker();
         let visible = app.visible_session_indices();
-        let last = visible.len() - 1;
-        app.picker_index = last;
-        let name = app.sessions[visible[last]].name.clone().unwrap_or_default();
+        // The oldest of the new sessions, which is the last one of the list.
+        let position = visible
+            .iter()
+            .position(|index| {
+                app.sessions[*index]
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("session 0 "))
+            })
+            .expect("the session is in the list");
+        app.picker_index = position;
+        let name = app.sessions[visible[position]]
+            .name
+            .clone()
+            .unwrap_or_default();
         for (columns, height) in [(80u16, 22u16), (80, 24), (120, 40)] {
             let screen = rows(app, columns, height);
             let selected = screen
                 .iter()
                 .find(|row| row.contains("> "))
                 .unwrap_or_else(|| panic!("the selected session is off screen: {screen:?}"));
-            assert!(selected.contains(&name), "{selected}");
+            assert!(selected.contains(&name[..20]), "{selected}");
+            // The rows of a session keep their indent, also when they wrap.
+            let details = screen
+                .iter()
+                .find(|row| row.contains(" turns"))
+                .unwrap_or_else(|| panic!("the details are shown: {screen:?}"));
+            let border = details.find('│').expect("the row has a border");
+            assert!(details[border..].starts_with("│    "), "{details}");
             assert_shows(
                 &screen.join(" "),
                 &[
