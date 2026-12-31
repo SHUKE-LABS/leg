@@ -1,24 +1,24 @@
-status: Succeeded  |  Untitled conv…  |  model: anthropic/trial-f…
-workspace: <workspace> · catalog: Ready · <elapsed>
-┌Rows 1-8 of 8─────────────────────────────────────────────────────────────────┐
-│Turn 1                                                                        │
-│You: terminal size recovery draft                                             │
-│                                                                              │
-│Assistant                                                                     │
-│Fixture ready. This answer came from a local fake provider.                   │
-│                                                                              │
-│Outcome: succeeded                                                            │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-└──────────────────────────────────────────────────────────────────────────────┘
+status: Succeeded  |  Untitled conversation
+You: terminal size recovery draft
+
+Assistant
+Fixture ready. This answer came from a local fake provider.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 ┌Composer (Enter send)─────────────────────────────────────────────────────────┐
-│                                                                              │
+│Ask leg to do anything                                                        │
+│/ commands · @ files · ? keys                                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
-F2/Ctrl-P actions · F1 help · Ctrl-C exit · F3 sessions · F4 inspect · F6 export
+model: anthropic/trial-fixture · 99% context left · <workspace>

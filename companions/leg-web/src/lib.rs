@@ -2815,6 +2815,7 @@ fn stream_event_value(event: &StreamEvent) -> Value {
             capped,
             session_id,
             turn_index,
+            ..
         } => {
             json!({"event":"turn_end","seq":seq,"response":response,"capped":capped,"session_id":session_id,"turn_index":turn_index})
         }
@@ -4075,6 +4076,7 @@ mod tests {
         assert_eq!(model, "round-model");
 
         let (model, switches) = record(StreamEvent::TurnEnd {
+            last_call_context: None,
             seq: 3,
             response: json!({"exchange": {"exchange": {"request": {"model": "final-model"}}}}),
             capped: false,
@@ -4235,6 +4237,7 @@ mod tests {
                 &draft.id,
                 "turn-metadata",
                 StreamEvent::TurnEnd {
+                    last_call_context: None,
                     seq: 4,
                     response: json!({}),
                     capped: true,

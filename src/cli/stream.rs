@@ -200,6 +200,7 @@ fn execute_cold_exchange_core<T: Transport, W: Write>(
         write_turn_warnings(turn, transport.max_tool_rounds(), warning);
     }
     let attempts = Some(call.attempts);
+    let last_call_context = result.as_ref().ok().and_then(|turn| turn.last_call_context);
     let outcome_ts_ms = now_ms();
     let mut turn_error = None;
     let (kind, body, outcome, capped) = match result {
@@ -266,7 +267,14 @@ fn execute_cold_exchange_core<T: Transport, W: Write>(
     );
     emit(sink, &ExchangeEvent::from_outcome(&outcome));
 
-    let terminal = write_turn_end(writer, &response, capped, None, turn_error.is_some());
+    let terminal = write_turn_end(
+        writer,
+        &response,
+        capped,
+        last_call_context,
+        None,
+        turn_error.is_some(),
+    );
     if let Some(error) = turn_error {
         let _ = terminal;
         return Err(error);
@@ -399,6 +407,7 @@ fn execute_session_exchange_core<T: Transport, W: Write>(
         result = Err(error);
     }
 
+    let last_call_context = result.as_ref().ok().and_then(|turn| turn.last_call_context);
     let outcome_ts_ms = now_ms();
     let is_interrupted = matches!(&result, Err(LegError::Interrupted { .. }));
     let (kind, body, outcome, capped, terminal_error) = match result {
@@ -476,6 +485,7 @@ fn execute_session_exchange_core<T: Transport, W: Write>(
         writer,
         &response,
         capped,
+        last_call_context,
         Some((&session_id, turn_index)),
         is_interrupted,
     );
@@ -895,6 +905,7 @@ fn write_turn_end<W: Write>(
     writer: &Rc<RefCell<StreamJsonWriter<W>>>,
     response: &MessageEnvelope,
     capped: bool,
+    last_call_context: Option<(u64, u64)>,
     session: Option<(&str, u64)>,
     interrupted: bool,
 ) -> Result<()> {
@@ -904,6 +915,10 @@ fn write_turn_end<W: Write>(
         serde_json::to_value(response).expect("response serializes"),
     );
     fields.insert("capped".to_string(), Value::Bool(capped));
+    if let Some((used, window)) = last_call_context {
+        fields.insert("last_call_tokens".into(), used.into());
+        fields.insert("context_window_tokens".into(), window.into());
+    }
     insert_session_coordinates(&mut fields, session);
     if interrupted {
         writer

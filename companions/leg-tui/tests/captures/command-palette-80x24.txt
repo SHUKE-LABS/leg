@@ -1,24 +1,24 @@
 s┌Command palette · F2/Ctrl-P─────────────────────────────────────────────────┐
-w│Filter: ▏                                                                   │
-┌│> Browse/switch sessions  [F3]                                              │┐
-││  New conversation  [F3 → N]                                                ││
-││  Rename current session  [F3 → R]                                          ││
-││  Choose/replace workspace  [F3 → W]                                        ││
-││  Search sessions and transcript  [Ctrl-F]                                  ││
-││  Inspect transcript  [F4]                                                  ││
-││× Copy selected field  [F5] · disabled                                      ││
-││× Save selected field  [F7] · disabled                                      ││
-││  Export transcript  [F6]                                                   ││
-││× Retry latest failed turn  [Ctrl-R] · disabled                             ││
-││× Show/hide session rail  [F8] · disabled                                   ││
-││× Choose background session to stop  [Ctrl-C] · disabled                    ││
-││  Attach image file  [F2]                                                   ││
-││  Paste image from clipboard  [F2]                                          ││
-││× Remove draft image  [F2] · disabled                                       ││
-││  Provider settings  [F2]                                                   ││
-││  Keyboard help  [F1]                                                       ││
-└│  Exit and save drafts  [Ctrl-C]                                            │┘
-┌│Enter invokes enabled · ↑/↓ select · Ctrl-U clear · Esc close               │┐
-││                                                                            ││
+Y│Filter: ▏                                                                   │
+ │> Browse/switch sessions  [F3]                                              │
+b│  New conversation  [F3 → N]                                                │
+b│  Rename current session  [F3 → R]                                          │
+b│  Choose/replace workspace  [F3 → W]                                        │
+b│  Search sessions and transcript  [Ctrl-F]                                  │
+b│  Inspect transcript  [F4]                                                  │
+r│× Copy selected field  [F5] · disabled                                      │
+e│× Save selected field  [F7] · disabled                                      │
+b│  Export transcript  [F6]                                                   │
+w│× Retry latest failed turn  [Ctrl-R] · disabled                             │
+l│× Show/hide session rail  [F8] · disabled                                   │
+A│× Choose background session to stop  [Ctrl-C] · disabled                    │
+h│  Attach image file  [F2]                                                   │
+ │  Paste image from clipboard  [F2]                                          │
+ │× Remove draft image  [F2] · disabled                                       │
+ │  Provider settings  [F2]                                                   │
+ │  Keyboard help  [F1]                                                       │
+┌│  Exit and save drafts  [Ctrl-C]                                            │┐
+││Enter invokes enabled · ↑/↓ select · Ctrl-U clear · Esc close               ││
 └│                                                                            │┘
-C└────────────────────────────────────────────────────────────────────────────┘
+C│                                                                            │
+m└────────────────────────────────────────────────────────────────────────────┘e

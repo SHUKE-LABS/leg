@@ -26,12 +26,12 @@ class ResponsivenessHarnessTests(unittest.TestCase):
         self.assertIsNone(harness._transcript_window("Transcript has 1002 entries"))
 
     def test_session_title_visibility_handles_narrow_header_truncation(self) -> None:
-        history_screen = "status: Idle  |  History fixtu\ufffd  |  model: trial-fixture"
+        history_screen = "status: Idle  |  History fixtu\ufffd"
         legacy_history_screen = "│leg-tui  |  status: Idle  |  History fixture  |  model: trial-fixture"
-        stream_screen = "status: Idle  |  Stream 1 A  |  model: trial-fixture"
-        running_screen = "status: Running  |  Stream 1 A  |  model: trial-fixture"
+        stream_screen = "status: Idle  |  Stream 1 A"
+        running_screen = "status: Running  |  Stream 1 A"
         legacy_running_screen = "│leg-tui  |  status: Running  |  Stream 1 A  |  model: trial-fixture"
-        completed_screen = "status: Succeeded  |  Stream 1 A  |  model: trial-fixture"
+        completed_screen = "status: Succeeded  |  Stream 1 A"
 
         self.assertTrue(harness._session_title_visible(history_screen, "History fixture"))
         self.assertTrue(harness._session_title_visible(legacy_history_screen, "History fixture"))

@@ -455,8 +455,6 @@ enum PaletteAction {
     Stop,
     Help,
     Exit,
-    Send,
-    FocusTools,
     AttachImage,
     PasteImage,
     RemoveImage,
@@ -747,7 +745,7 @@ struct ConversationState {
     transcript_new_content: bool,
     /// The provider of the latest turn, empty before the first one.
     provider: String,
-    /// The model shown in the header: the configured one before a turn, then
+    /// The model shown in the status line: the configured one before a turn, then
     /// `provider/model` for the model that serves the turn.
     model: String,
     /// The `/model` choice of this conversation.
@@ -758,7 +756,8 @@ struct ConversationState {
     stop_handle: Option<TurnStopHandle>,
     read_only: bool,
     recovered: bool,
-    external_run_state: String,
+    /// Percentage left after the last call, unknown until usage arrives.
+    context_left: Option<u64>,
 }
 
 struct SearchHit {
@@ -854,13 +853,13 @@ impl ConversationState {
             transcript_page_rows: 1,
             transcript_new_content: false,
             provider: String::new(),
-            model: env::var("LEG_MODEL").unwrap_or_else(|_| "provider default".to_string()),
+            model: env::var("LEG_MODEL").unwrap_or_else(|_| "not set".to_string()),
             chosen_model: None,
             model_after_turn: None,
             stop_handle: None,
             read_only: false,
             recovered: false,
-            external_run_state: "idle".to_string(),
+            context_left: None,
         }
     }
 
@@ -906,7 +905,6 @@ impl ConversationState {
             .collect();
         state.read_only = session.read_only;
         state.recovered = session.recovered;
-        state.external_run_state = format!("{:?}", session.run_state).to_lowercase();
         state.transcript_follow_tail = true;
         state.transcript_scroll = 0;
         match session_action_status(session) {
@@ -1518,6 +1516,7 @@ impl App {
             .transcript
             .iter()
             .enumerate()
+            .filter(|(_, turn)| turn.has_tool_rows())
             .flat_map(|(turn_index, turn)| {
                 turn.source_blocks().into_iter().enumerate().filter_map(
                     move |(source_order, block)| {
@@ -1687,7 +1686,7 @@ impl App {
         self.inspector_open = false;
         self.refresh_sessions();
         self.status = if self.warning_acknowledged {
-            "New session draft. Rename it with F3, then type a prompt.".to_string()
+            "Ready".to_string()
         } else {
             "Review and acknowledge the first-run warning".to_string()
         };
@@ -2145,10 +2144,6 @@ impl App {
             .any(|session| session.run_state == CatalogRunState::Unknown)
     }
 
-    fn has_tool_rows(&self) -> bool {
-        self.transcript.iter().any(TranscriptTurn::has_tool_rows)
-    }
-
     fn action_disabled_inputs(&self) -> ActionDisabledInputs {
         let current_session = self.current_catalog_session();
         ActionDisabledInputs {
@@ -2301,22 +2296,6 @@ impl App {
             PaletteAction::Exit if inputs.has_unverified_session_owner => {
                 Some("Session ownership could not be verified.".to_string())
             }
-            PaletteAction::Send if inputs.current_busy => {
-                Some("Session has an active turn.".to_string())
-            }
-            PaletteAction::Send if inputs.current_owner_unverified => {
-                Some("Session ownership could not be verified.".to_string())
-            }
-            PaletteAction::Send if inputs.current_read_only => {
-                Some("Session is read-only.".to_string())
-            }
-            PaletteAction::Send if !inputs.workspace_available => {
-                Some("Choose an existing workspace.".to_string())
-            }
-            PaletteAction::Send if !self.draft_has_text() => Some("Prompt is empty.".to_string()),
-            PaletteAction::FocusTools if !self.has_tool_rows() => {
-                Some("No tool rows in this conversation.".to_string())
-            }
             PaletteAction::AttachImage | PaletteAction::PasteImage
                 if self.current_record_id().is_none() =>
             {
@@ -2458,72 +2437,43 @@ impl App {
         self.status = "Command palette open".to_string();
     }
 
-    fn idle_footer_text(&self, width: usize) -> String {
-        let inputs = self.action_disabled_inputs();
-        let enabled = |action| {
-            self.action_disabled_reason_with_inputs(action, &inputs)
-                .is_none()
-        };
-        let narrow = is_narrow(width.min(u16::MAX as usize) as u16);
-        let actions = if narrow {
-            "F2 actions"
+    fn status_line(&self, width: usize) -> String {
+        let (_, model) = status_provider_and_model(self);
+        let model = if model == "not set" {
+            "model not set".to_string()
         } else {
-            "F2/Ctrl-P actions"
+            format!("model: {}", sanitize::terminal_safe_text(&model))
         };
-        let mut hints = Vec::new();
-        let esc_stops_turn = self.esc_stops_turn();
-        if esc_stops_turn {
-            hints.push(ESC_STOPS_TURN.to_string());
-        }
-        hints.push(actions.to_string());
-        if enabled(PaletteAction::Send) {
-            hints.push("Enter send".to_string());
-            if !narrow {
-                hints.push("Alt-Enter/Ctrl-J newline".to_string());
-            }
-        }
-        hints.push("F1 help".to_string());
-        if enabled(PaletteAction::Stop) {
-            if !esc_stops_turn {
-                hints.push("Ctrl-C stop".to_string());
-            }
-        } else if enabled(PaletteAction::Exit) {
-            hints.push("Ctrl-C exit".to_string());
-        } else if !inputs.background_stop_targets.is_empty() {
-            hints.push("Ctrl-C choose Stop".to_string());
-        }
-        let mut optional = Vec::new();
-        if enabled(PaletteAction::Sessions) {
-            optional.push("F3 sessions".to_string());
-        }
-        if enabled(PaletteAction::Inspect) {
-            optional.push("F4 inspect".to_string());
-        }
-        if enabled(PaletteAction::ToggleRail) {
-            optional.push("F8 rail".to_string());
-        }
-        if enabled(PaletteAction::FocusTools) {
-            optional.push("Ctrl-↑/↓ tools".to_string());
-        }
-        if enabled(PaletteAction::CopyField) {
-            optional.push("F5 copy".to_string());
-        }
-        if enabled(PaletteAction::SaveField) {
-            optional.push("F7 save".to_string());
-        }
-        if enabled(PaletteAction::Export) {
-            optional.push("F6 export".to_string());
-        }
-        if enabled(PaletteAction::Retry) {
-            optional.push("Ctrl-R retry".to_string());
-        }
-        for hint in optional {
-            let candidate = format!("{} · {hint}", hints.join(" · "));
-            if UnicodeWidthStr::width(candidate.as_str()) <= width {
-                hints.push(hint);
-            }
-        }
-        hints.join(" · ")
+        let context = if self.transcript.is_empty() && self.turn_status == TurnStatus::Idle {
+            "100%".to_string()
+        } else {
+            self.context_left
+                .map(|n| format!("{n}%"))
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        let middle = format!(" · {context} context left · ");
+        let additions = match self.additional_directories.len() {
+            0 => String::new(),
+            count => format!(" +{count}"),
+        };
+        let workspace = self
+            .workspace
+            .as_deref()
+            .map(|path| sanitize::terminal_safe_text(&path.display().to_string()))
+            .unwrap_or_else(|| "(workspace not set)".to_string());
+        let room = width.saturating_sub(UnicodeWidthStr::width(middle.as_str()) + additions.len());
+        let model_width = room.saturating_sub(3);
+        let name = if UnicodeWidthStr::width(model.as_str()) > model_width {
+            model.strip_prefix("model: ").unwrap_or(&model)
+        } else {
+            &model
+        };
+        let model = truncate_to_width(name, model_width);
+        let folder = tail_to_width(
+            &workspace,
+            room.saturating_sub(UnicodeWidthStr::width(model.as_str())),
+        );
+        format!("{model}{middle}{folder}{additions}")
     }
 
     /// Whether Esc stops the viewed turn now: anything open is closed first.
@@ -2541,16 +2491,14 @@ impl App {
             && self.retry_confirmation.is_none()
     }
 
-    /// The footer. While Esc stops the turn it always says so: first on the one
-    /// row of a wide frame, where the end is cut, and on the last row of a
-    /// narrow one.
+    /// Keep the stop cue visible above the status line even with long notices.
     fn footer_rows(&self, width: usize) -> Vec<String> {
         let narrow = is_narrow(width.min(u16::MAX as usize) as u16);
         let message = self
             .footer_message()
             .map(|message| sanitize::terminal_safe_text(&message));
         let esc_stops_turn = self.esc_stops_turn();
-        match message {
+        let mut rows = match message {
             Some(message) if narrow && esc_stops_turn => {
                 let rows = wrap_phrases(&message, width);
                 let mut rows = elide_rows(rows, MAX_NARROW_FOOTER_ROWS - 1, width);
@@ -2568,18 +2516,18 @@ impl App {
                     width,
                 )]
             }
-            message => {
-                let text = message.unwrap_or_else(|| self.idle_footer_text(width));
-                if narrow {
-                    elide_rows(wrap_phrases(&text, width), MAX_NARROW_FOOTER_ROWS, width)
-                } else {
-                    vec![truncate_to_width(&text, width)]
-                }
+            Some(message) if narrow => {
+                elide_rows(wrap_phrases(&message, width), MAX_NARROW_FOOTER_ROWS, width)
             }
-        }
+            Some(message) => vec![truncate_to_width(&message, width)],
+            None if esc_stops_turn => vec![ESC_STOPS_TURN.to_string()],
+            None => Vec::new(),
+        };
+        rows.push(self.status_line(width));
+        rows
     }
 
-    /// The status or activity that takes the footer from the key hints.
+    /// Notices and activity above the status line.
     fn footer_message(&self) -> Option<String> {
         if self.stop_chooser_open {
             return Some(
@@ -2743,7 +2691,6 @@ impl App {
             PaletteAction::PasteImage => self.paste_clipboard_image(),
             PaletteAction::RemoveImage => self.begin_attachment_chooser(),
             PaletteAction::ProviderSettings => self.begin_provider_settings(),
-            PaletteAction::Send | PaletteAction::FocusTools => {}
         }
     }
 
@@ -4076,12 +4023,13 @@ impl App {
         self.clear_command();
         self.provider_state.refresh();
         let (model, source) = self.configured_model();
-        let model = model.unwrap_or_else(|| "provider default".to_string());
+        let model = model.unwrap_or_else(|| "not set".to_string());
         // The name comes last, where a footer cuts it before the rest.
         let message = if self.turn_status.is_active() {
             self.model_after_turn = Some(model.clone());
             format!("Starts with the next turn: model {model}")
         } else {
+            self.context_left = None;
             self.model = model.clone();
             format!("Model from {}: {model}", source.label())
         };
@@ -4247,6 +4195,7 @@ impl App {
                 self.recalled = None;
                 self.note_transcript_change();
                 self.stop_handle = Some(stop_handle);
+                self.context_left = None;
                 self.turn_status = TurnStatus::Starting;
                 self.started_at = Some(Instant::now());
                 self.last_elapsed = Duration::ZERO;
@@ -4488,7 +4437,6 @@ impl App {
                     self.session_id = Some(session_id);
                     self.draft_id = self.session_id.clone();
                 }
-                self.external_run_state = "active".to_string();
                 self.turn_status.mark_running_unless_stopping();
                 self.status.clear();
             }
@@ -4511,7 +4459,16 @@ impl App {
             StreamEvent::ToolRound { .. } | StreamEvent::RouteSwitch { .. } => {
                 self.turn_status.mark_running_unless_stopping();
             }
-            StreamEvent::TurnEnd { response, .. } => {
+            StreamEvent::TurnEnd {
+                response,
+                last_call_context,
+                ..
+            } => {
+                self.context_left = last_call_context.and_then(|(used, window)| {
+                    (u128::from(window.saturating_sub(used)) * 100)
+                        .checked_div(u128::from(window))
+                        .map(|n| n as u64)
+                });
                 if response.get("kind").and_then(serde_json::Value::as_str) == Some("response")
                     && let Some(turn) = self.transcript.last_mut()
                 {
@@ -4537,9 +4494,12 @@ impl App {
         if let Some(turn) = self.transcript.last_mut() {
             turn.finish_stream();
         }
-        self.external_run_state = "idle".to_string();
+        if !matches!(result, Ok(TurnOutcome::Succeeded { .. })) {
+            self.context_left = None;
+        }
         self.status.clear();
         if let Some(model) = self.model_after_turn.take() {
+            self.context_left = None;
             self.model = model;
         }
         match result {
@@ -4794,12 +4754,6 @@ fn build_transcript_turn_rows(
     for row in &mut rows {
         row.anchor.turn_index = turn_index;
     }
-    if let Some(header) = rows.first_mut() {
-        header.line = Line::from(Span::styled(
-            format!("Turn {}", turn_index + 1),
-            transcript_style(TranscriptBlockKind::Outcome, use_color),
-        ));
-    }
     rows
 }
 
@@ -4861,20 +4815,6 @@ fn build_transcript_rows_with_focus(
     let width = width.max(1);
     let mut rows = Vec::new();
     for (turn_index, turn) in turns.iter().enumerate() {
-        let header_anchor = TranscriptAnchor {
-            turn_index,
-            source_id: TranscriptSourceId::Prompt,
-            source_order: usize::MAX,
-            byte_offset: 0,
-        };
-        rows.push(TranscriptRow {
-            line: Line::from(Span::styled(
-                format!("Turn {}", turn_index + 1),
-                transcript_style(TranscriptBlockKind::Outcome, use_color),
-            )),
-            anchor: header_anchor,
-        });
-
         for (source_order, block) in turn.source_blocks().into_iter().enumerate() {
             let anchor = TranscriptAnchor {
                 turn_index,
@@ -4927,10 +4867,16 @@ fn build_transcript_rows_with_focus(
                         anchor: anchor.clone(),
                     });
                 }
+                TranscriptBlockKind::Outcome if block.text == "succeeded" => continue,
                 TranscriptBlockKind::Outcome => push_labeled_text_block(
                     &mut rows,
-                    "Outcome: ",
-                    &block.text,
+                    "",
+                    match block.text.as_str() {
+                        "interrupted" => "Stopped",
+                        "failed" => "Failed",
+                        "incomplete" => "Incomplete",
+                        other => other,
+                    },
                     &anchor,
                     width,
                     transcript_style(block.kind, use_color),
@@ -5786,7 +5732,7 @@ fn draw_narrow_session_picker(frame: &mut Frame<'_>, app: &App) {
         if current {
             details.push(format!(
                 "model: {}",
-                sanitize::terminal_safe_text(&app.model)
+                sanitize::terminal_safe_text(&status_provider_and_model(app).1)
             ));
         }
         for directory in &session.additional_directories {
@@ -5963,7 +5909,10 @@ fn wide_picker_session_lines(
         .map(|path| path.to_string())
         .unwrap_or_else(|| "(workspace not set)".to_string());
     let model = if current {
-        format!("  ·  model: {}", sanitize::terminal_safe_text(&app.model))
+        format!(
+            "  ·  model: {}",
+            sanitize::terminal_safe_text(&status_provider_and_model(app).1)
+        )
     } else {
         String::new()
     };
@@ -6320,42 +6269,6 @@ const NARROW_HELP: [&str; 22] = [
     "?/F1 this help · Esc closes what is open.",
 ];
 
-/// The three header rows of a narrow frame. The directory count and the elapsed
-/// time are never elided; the other fields end in `…` when they do not fit.
-#[allow(clippy::too_many_arguments)]
-fn narrow_header_rows(
-    status: &str,
-    title: &str,
-    workspace: &str,
-    additions: &str,
-    catalog_state: &str,
-    elapsed: &str,
-    detail: &str,
-    width: usize,
-) -> [String; 3] {
-    let fill = |head: String, field: &str, tail: &str| {
-        let used = UnicodeWidthStr::width(head.as_str()) + UnicodeWidthStr::width(tail);
-        let field = truncate_to_width(field, width.saturating_sub(used));
-        truncate_to_width(&format!("{head}{field}{tail}"), width)
-    };
-    [
-        fill(
-            format!("status: {} | ", truncate_to_width(status, 21)),
-            title,
-            "",
-        ),
-        fill("workspace: ".to_string(), workspace, additions),
-        fill(
-            format!(
-                "catalog: {} · {elapsed} · ",
-                truncate_to_width(catalog_state, 18)
-            ),
-            detail,
-            "",
-        ),
-    ]
-}
-
 fn start_error_rows(app: &App, width: usize) -> Vec<Line<'static>> {
     let Some(reason) = &app.start_error else {
         return Vec::new();
@@ -6371,7 +6284,12 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     let frame_area = frame.area();
     let composer_width = composer_width(frame_area.width);
     let (composer_lines, (cursor_row, cursor_column)) = app.composer_layout(composer_width);
-    let composer_content_rows = composer_lines.len().clamp(1, MAX_COMPOSER_CONTENT_ROWS);
+    let show_hint = app.composer.text().is_empty() && !app.read_only && app.has_workspace();
+    let composer_content_rows = if show_hint {
+        2
+    } else {
+        composer_lines.len().clamp(1, MAX_COMPOSER_CONTENT_ROWS)
+    };
     let composer_panel_height = (composer_content_rows as u16).saturating_add(2);
     let image_lines = draft_image_lines(app, composer_width);
     let images_panel_height = if image_lines.is_empty() {
@@ -6381,10 +6299,37 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     };
     let narrow = is_narrow(frame_area.width);
     let footer_rows = app.footer_rows(frame_area.width as usize);
+    let active_id = app.current_record_id();
+    let title = app.current_session_title();
+    let catalog_state = app
+        .current_catalog_session()
+        .filter(|session| {
+            session.run_state != CatalogRunState::Active || !app.turn_status.is_active()
+        })
+        .map(session_state_label)
+        .filter(|state| *state != "Ready");
+    let width = frame_area.width as usize;
+    let mut header_rows = vec![truncate_to_width(
+        &format!("status: {}  |  {title}", app.turn_status.display()),
+        width,
+    )];
+    let mut details = Vec::new();
+    if let Some(state) = catalog_state {
+        details.push(format!("catalog: {state}"));
+    }
+    if app.turn_status.is_active() {
+        details.push(format_duration(app.elapsed()));
+    }
+    if let Some(tool) = &app.active_tool {
+        details.push(format!("tool: {}", sanitize::terminal_safe_text(tool)));
+    }
+    if !details.is_empty() {
+        header_rows.push(truncate_to_width(&details.join(" · "), width));
+    }
     let mut chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(if narrow { 3 } else { 2 }),
+            Constraint::Length(header_rows.len() as u16),
             Constraint::Min(1),
             Constraint::Length(images_panel_height),
             Constraint::Length(composer_panel_height),
@@ -6393,78 +6338,6 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         .split(frame_area)
         .to_vec();
     let images_area = chunks.remove(2);
-
-    let active_id = app.session_id.as_deref().or(app.draft_id.as_deref());
-    let active = active_id.and_then(|id| app.sessions.iter().find(|session| session.id == id));
-    let title = active
-        .and_then(|session| session.name.as_deref())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or("Untitled conversation");
-    let workspace = app
-        .workspace
-        .as_deref()
-        .map(Path::display)
-        .map(|path| path.to_string())
-        .unwrap_or_else(|| "(workspace not set)".to_string());
-    let elapsed = format_duration(app.elapsed());
-    let catalog_state = active
-        .map(|session| session_state_label(session).to_string())
-        .unwrap_or_else(|| app.external_run_state.clone());
-    let catalog_summary = format!("{catalog_state} · {elapsed}");
-    let narrow_header = frame_area.width < 120;
-    let (status_width, title_width, model_width) = if narrow_header {
-        (23, 14, 18)
-    } else {
-        (27, 32, 30)
-    };
-    let header_first = format!(
-        "status: {}  |  {}  |  model: {}",
-        truncate_to_width(&app.turn_status.display(), status_width),
-        truncate_to_width(&sanitize::terminal_safe_text(title), title_width),
-        truncate_to_width(&sanitize::terminal_safe_text(&app.model), model_width),
-    );
-    let (workspace_width, catalog_width, tool_width) = if narrow_header {
-        (19, 14, 12)
-    } else {
-        (32, 20, 24)
-    };
-    let tool = app
-        .active_tool
-        .as_deref()
-        .map(|tool| format!(" · tool: {}", truncate_to_width(tool, tool_width)))
-        .unwrap_or_default();
-    let additions = match app.additional_directories.len() {
-        0 => String::new(),
-        count => format!(" +{count}"),
-    };
-    let header_second = format!(
-        "workspace: {}{additions} · catalog: {}{}",
-        truncate_to_width(&sanitize::terminal_safe_text(&workspace), workspace_width),
-        truncate_to_width(&catalog_summary, catalog_width),
-        tool,
-    );
-    let header_rows = if narrow {
-        let detail = match app.active_tool.as_deref() {
-            Some(tool) => format!("tool: {tool}"),
-            None => format!("model: {}", app.model),
-        };
-        narrow_header_rows(
-            &app.turn_status.display(),
-            &sanitize::terminal_safe_text(title),
-            &sanitize::terminal_safe_text(&workspace),
-            &additions,
-            &catalog_state,
-            &elapsed,
-            &sanitize::terminal_safe_text(&detail),
-            frame_area.width as usize,
-        )
-        .to_vec()
-    } else {
-        [header_first, header_second]
-            .iter()
-            .map(|row| truncate_to_width(row, frame_area.width as usize))
-            .collect()
-    };
     let header = Paragraph::new(header_rows.into_iter().map(Line::from).collect::<Vec<_>>());
     frame.render_widget(
         if app.use_color {
@@ -6498,14 +6371,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     if rail_visible {
         let mut rail_lines = vec![
             Line::from("F3 picker · F8 hide"),
-            Line::from(truncate_to_width(
-                &sanitize::terminal_safe_text(title),
-                (SESSION_RAIL_WIDTH - 2) as usize,
-            )),
-            Line::from(truncate_to_width(
-                &format!("Status: {catalog_state}"),
-                (SESSION_RAIL_WIDTH - 2) as usize,
-            )),
+            Line::from(truncate_to_width(&title, (SESSION_RAIL_WIDTH - 2) as usize)),
             Line::from(""),
         ];
         for session in app.sessions.iter().take(4) {
@@ -6539,8 +6405,7 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     let transcript_area = body[transcript_index];
-    let transcript_height = transcript_area.height.saturating_sub(2).max(1) as usize;
-    let transcript_width = transcript_area.width.saturating_sub(2).max(1) as usize;
+    let transcript_width = transcript_area.width.max(1) as usize;
     let error_rows = start_error_rows(app, transcript_width);
     let (rebuilt_turns, built_rows, cached_rows) = {
         let view = &mut app.view;
@@ -6564,6 +6429,11 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         .saturating_add(built_rows as u64);
     // The start error scrolls with the transcript, as its last rows.
     let total_rows = cached_rows + error_rows.len();
+    let show_position = total_rows > transcript_area.height as usize || app.transcript_new_content;
+    let transcript_height = transcript_area
+        .height
+        .saturating_sub(u16::from(show_position))
+        .max(1) as usize;
     let max_scroll = total_rows.saturating_sub(transcript_height);
     app.transcript_max_scroll = max_scroll;
     app.transcript_page_rows = transcript_height;
@@ -6593,13 +6463,16 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         .inspector_turn
         .min(app.transcript.len().saturating_sub(1));
     let end_row = (start_row + transcript_height).min(total_rows);
-    let wrapped_transcript = if total_rows == 0 {
-        let hint = if app.has_workspace() {
-            "Type a message and press Enter to send it."
+    let mut wrapped_transcript: Vec<Line> = if total_rows == 0 {
+        if app.has_workspace() {
+            vec![
+                Line::from("What’s in this folder?"),
+                Line::from("Find the largest files here."),
+                Line::from("Create a notes file with a to-do list."),
+            ]
         } else {
-            "Press W to choose a workspace."
-        };
-        vec![Line::from(hint)]
+            vec![Line::from("Press W to choose a workspace.")]
+        }
     } else {
         let visible_errors =
             start_row.saturating_sub(cached_rows)..end_row.saturating_sub(cached_rows);
@@ -6618,33 +6491,22 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
             .chain(error_rows[visible_errors].iter().cloned())
             .collect()
     };
-    let transcript_title = if total_rows == 0 {
-        "Conversation".to_string()
-    } else if app.transcript_new_content && narrow {
-        format!(
-            "Rows {}-{} of {} · new ↓ Ctrl-End",
-            start_row + 1,
-            end_row,
-            total_rows
-        )
-    } else if app.transcript_new_content {
-        format!(
-            "Rows {}-{} of {} · new content below (Ctrl-End)",
-            start_row + 1,
-            end_row,
-            total_rows
-        )
-    } else {
-        format!("Rows {}-{} of {}", start_row + 1, end_row, total_rows)
-    };
-    frame.render_widget(
-        Paragraph::new(wrapped_transcript).block(titled_block(
-            frame_area,
-            transcript_area,
-            &transcript_title,
-        )),
-        transcript_area,
-    );
+    if show_position {
+        let cue = match (app.transcript_new_content, narrow) {
+            (true, true) => " · new ↓ Ctrl-End",
+            (true, false) => " · new content below (Ctrl-End)",
+            _ => "",
+        };
+        wrapped_transcript.insert(
+            0,
+            Line::from(format!(
+                "Rows {}-{} of {total_rows}{cue}",
+                start_row + 1,
+                end_row
+            )),
+        );
+    }
+    frame.render_widget(Paragraph::new(wrapped_transcript), transcript_area);
     if app.inspector_open {
         if inspector_docked {
             draw_inspector(frame, app, body[transcript_index + 1]);
@@ -6679,10 +6541,22 @@ fn draw_conversation(frame: &mut Frame<'_>, app: &mut App) {
         );
     }
     let composer_height = chunks[2].height.saturating_sub(2).max(1) as usize;
-    let composer_text = composer_lines
-        .into_iter()
-        .map(|line| Line::from(sanitize::terminal_safe_text(&line)))
-        .collect::<Vec<_>>();
+    let composer_text = if show_hint {
+        let style = if app.use_color {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        };
+        vec![
+            Line::styled("Ask leg to do anything", style),
+            Line::styled("/ commands · @ files · ? keys", style),
+        ]
+    } else {
+        composer_lines
+            .into_iter()
+            .map(|line| Line::from(sanitize::terminal_safe_text(&line)))
+            .collect::<Vec<_>>()
+    };
     let composer_scroll = cursor_row.saturating_sub(composer_height.saturating_sub(1));
     frame.render_widget(
         Paragraph::new(composer_text)
@@ -8053,7 +7927,7 @@ mod responsiveness_tests {
                 draw_terminal(&mut terminal, &mut app)
                     .expect("headless stream frame draws successfully");
                 if completion_received_at.is_some() && first_completion_draw.is_none() {
-                    assert!(buffer_text(&terminal).contains("Outcome: succeeded"));
+                    assert!(buffer_text(&terminal).contains("status: Succeeded"));
                     first_completion_draw = Some(now);
                 }
                 scheduler.mark_drawn(now);
@@ -8161,7 +8035,7 @@ mod responsiveness_tests {
         scheduler.request();
         assert!(scheduler.is_due(now));
         assert!(!scheduler.is_due_after_batch(now, app.turn_messages_this_cycle));
-        assert!(!buffer_text(&terminal).contains("Outcome: succeeded"));
+        assert!(!buffer_text(&terminal).contains("status: Succeeded"));
 
         app.begin_turn_message_cycle();
         let completion_batch = app.receive_turn_messages(MAX_TURN_MESSAGES_PER_CYCLE);
@@ -8172,7 +8046,7 @@ mod responsiveness_tests {
             .expect("completed state draws on the headless backend");
         scheduler.mark_drawn(now);
 
-        assert!(buffer_text(&terminal).contains("Outcome: succeeded"));
+        assert!(buffer_text(&terminal).contains("status: Succeeded"));
         assert_eq!(
             app.render_counters.turn_messages,
             MAX_TURN_MESSAGES_PER_CYCLE as u64 + 1
@@ -8945,7 +8819,7 @@ mod image_draft_tests {
     }
 
     #[test]
-    fn the_header_model_follows_the_route_that_serves_the_turn() {
+    fn the_status_model_follows_the_route_that_serves_the_turn() {
         let mut fixture = fixture("serving-model");
         let app = &mut fixture.app;
         app.transcript.push(TranscriptTurn::new("prompt"));
@@ -8977,6 +8851,7 @@ mod image_draft_tests {
         });
         assert_eq!(app.model, "anthropic/second-fallback");
         app.handle_stream_event(StreamEvent::TurnEnd {
+            last_call_context: None,
             seq: 3,
             response: json!({
                 "kind": "response",
@@ -10205,7 +10080,7 @@ mod workspace_directory_tests {
     }
 
     #[test]
-    fn picker_and_header_show_directory_order_and_a_missing_directory() {
+    fn picker_and_status_line_show_directory_order_and_a_missing_directory() {
         let root = root("render");
         let workspace = directory(&root, "w");
         let first = directory(&root, "a");
@@ -10215,8 +10090,11 @@ mod workspace_directory_tests {
         submit_draft(&mut app, &format!("/add-dir {}", gone.display()));
         std::fs::remove_dir(&gone).unwrap();
 
-        let header = rendered(&mut app, 80, 24);
-        assert!(header.contains(" +2 · catalog:"), "{header}");
+        let screen = rendered(&mut app, 80, 24);
+        assert!(
+            screen.lines().last().unwrap().trim_end().ends_with(" +2"),
+            "{screen}"
+        );
 
         app.begin_session_picker();
         let picker = rendered(&mut app, 600, 40);
@@ -10252,7 +10130,7 @@ mod narrow_layout_tests {
     use super::{
         App, InfoDialog, NARROW_HELP, SESSION_PICKER_TITLE, Screen, StopTarget,
         TranscriptBlockKind, TranscriptTurn, TurnStatus, WARNING, chooser_window, draw_terminal,
-        elide_rows, narrow_header_rows, titled_block, wrap_phrases,
+        elide_rows, titled_block, wrap_phrases,
     };
 
     fn rows(app: &mut App, columns: u16, rows: u16) -> Vec<String> {
@@ -10317,6 +10195,150 @@ mod narrow_layout_tests {
     const CREDENTIAL_ERROR: &str = "Could not start the turn: error: configuration error: no Anthropic credential set: set one of ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN";
 
     #[test]
+    fn conversation_states() {
+        for (width, height) in [(80, 22), (120, 40)] {
+            for (state, status) in [
+                ("empty", TurnStatus::Idle),
+                ("running", TurnStatus::Running),
+                ("finished", TurnStatus::Succeeded),
+                ("failed", TurnStatus::Failed),
+                ("stopped", TurnStatus::Interrupted),
+            ] {
+                let mut fixture = fixture("conversation-states");
+                let app = &mut fixture.app;
+                app.workspace = Some(".".into());
+                app.turn_status = status;
+                if state != "empty" {
+                    let mut turn = TranscriptTurn::new("What is in this folder?");
+                    match state {
+                        "finished" => {
+                            turn = answered_turn(
+                                "What is in this folder?",
+                                "It contains a README and a src folder.",
+                            );
+                            turn.set_outcome("succeeded", None);
+                        }
+                        "failed" => turn.set_outcome("failed", Some("Connection lost")),
+                        "stopped" => turn.set_outcome("interrupted", None),
+                        _ => {}
+                    }
+                    app.transcript.push(turn);
+                }
+                let screen = rows(app, width, height).join("\n");
+                let (_, body) = screen.split_once('\n').unwrap();
+                assert_shows(
+                    &screen,
+                    &[
+                        "Ask leg to do anything",
+                        "/ commands · @ files · ? keys",
+                        "context left · .",
+                    ],
+                );
+                for hidden in [
+                    "Turn 1",
+                    "Outcome:",
+                    "Conversation─",
+                    "catalog: Ready",
+                    "provider default",
+                    "F1 help",
+                ] {
+                    assert!(!screen.contains(hidden), "{screen}");
+                }
+                if state != "running" {
+                    assert!(!screen.contains("0:00"), "{screen}");
+                }
+                match state {
+                    "empty" => {
+                        let model = app
+                            .configured_model()
+                            .0
+                            .unwrap_or_else(|| "model not set".into());
+                        assert_shows(
+                            &screen,
+                            &[
+                                &model,
+                                "100% context left",
+                                "What’s in this folder?",
+                                "Find the largest files here.",
+                                "Create a notes file with a to-do list.",
+                            ],
+                        );
+                    }
+                    "running" => assert_shows(
+                        &screen,
+                        &[
+                            "status: Running",
+                            "0:00",
+                            "Composer (turn active; Enter disabled)",
+                            super::ESC_STOPS_TURN,
+                        ],
+                    ),
+                    "finished" => {
+                        assert_shows(&screen, &["It contains a README", "unknown context left"])
+                    }
+                    "failed" => assert_shows(body, &["Failed", "Error: Connection lost"]),
+                    "stopped" => assert_shows(body, &["Stopped"]),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn running_with_four_draft_rows_and_a_catalog_problem() {
+        let mut fixture = fixture("running-draft");
+        let app = &mut fixture.app;
+        app.sessions[0].read_only = true;
+        app.turn_status = TurnStatus::Running;
+        app.transcript
+            .push(answered_turn("hello", "line\n".repeat(30).trim_end()));
+        for _ in 0..3 {
+            type_text(app, "draft");
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        }
+        type_text(app, "draft");
+        let screen = rows(app, 80, 22).join("\n");
+        assert_shows(
+            &screen,
+            &["catalog: Read-only", "Rows ", super::ESC_STOPS_TURN, "0:00"],
+        );
+        assert_eq!(screen.matches("draft").count(), 4);
+        assert!(screen.matches("line").count() >= 10, "{screen}");
+
+        app.sessions[0].run_state = super::CatalogRunState::Active;
+        assert!(!flat_size(app, 80, 22).contains("catalog: Busy"));
+        app.turn_status = TurnStatus::Idle;
+        assert_shows(&flat_size(app, 80, 22), &["catalog: Busy"]);
+    }
+
+    #[test]
+    fn context_estimate_tracks_the_last_call_and_clears_after_a_stop() {
+        let mut fixture = fixture("context");
+        let app = &mut fixture.app;
+        app.transcript.push(answered_turn("hello", "there"));
+        for (last_call_context, expected) in [
+            (Some((25, 100)), "75%"),
+            (None, "unknown"),
+            (Some((130, 100)), "0%"),
+        ] {
+            app.handle_stream_event(StreamEvent::TurnEnd {
+                seq: 1,
+                last_call_context,
+                response: serde_json::json!({"kind":"response","body":"there"}),
+                capped: false,
+                session_id: None,
+                turn_index: None,
+            });
+            assert!(
+                app.status_line(80)
+                    .contains(&format!("{expected} context left"))
+            );
+        }
+        app.finish_turn(Ok(TurnOutcome::Stopped { response: None }));
+        assert!(app.status_line(80).contains("unknown context left"));
+    }
+
+    #[test]
     fn the_first_screen_is_the_warning_the_workspace_and_two_choices() {
         let mut fixture = fixture("first-screen");
         let long = fixture.workspace.join("deep/".repeat(60)).join("the-end");
@@ -10360,14 +10382,14 @@ mod narrow_layout_tests {
         for columns in [80, 48] {
             app.workspace = workspace.clone();
             let screen = flat_at(app, columns);
-            assert_shows(&screen, &["Type a message and press Enter to send it."]);
+            assert_shows(&screen, &["Ask leg to do anything"]);
             assert!(!screen.contains("acknowledge"), "{screen}");
             assert!(!screen.contains("Choose a workspace"), "{screen}");
             for missing in [None, Some("/no/such/workspace".into())] {
                 app.workspace = missing;
                 let screen = flat_at(app, columns);
                 assert_shows(&screen, &["Press W to choose a workspace."]);
-                assert!(!screen.contains("Type a message"), "{screen}");
+                assert!(!screen.contains("What’s in this folder?"), "{screen}");
             }
         }
         app.handle_key(key(KeyCode::Char('w')));
@@ -10390,7 +10412,7 @@ mod narrow_layout_tests {
                     "Turn not started; the reason is above.",
                 ],
             );
-            assert!(!screen.contains("Type a message"), "{screen}");
+            assert!(!screen.contains("What’s in this folder?"), "{screen}");
         }
 
         app.transcript.push(answered_turn("earlier", "an answer"));
@@ -10538,13 +10560,13 @@ mod narrow_layout_tests {
             type_text(app, line);
             app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         }
-        let words = (0..120)
+        let words = (0..180)
             .map(|number| format!("w{number:03}"))
             .collect::<Vec<_>>();
         app.fail_start(words.join(" "));
 
         let tail = flat(app);
-        assert_shows(&tail, &["w119"]);
+        assert_shows(&tail, &["w179"]);
         assert!(!tail.contains("w000"), "the error needs paging: {tail}");
         let mut seen = tail;
         while app.transcript_scroll > 0 {
@@ -10562,7 +10584,7 @@ mod narrow_layout_tests {
             app.handle_key(key(KeyCode::PageDown));
             rows(app, 48, 24);
         }
-        assert_shows(&flat(app), &["w119"]);
+        assert_shows(&flat(app), &["w179"]);
     }
 
     #[test]
@@ -10574,10 +10596,7 @@ mod narrow_layout_tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         type_text(app, "second line");
         let screen = rows(app, 48, 24);
-        assert_eq!(
-            screen[23].trim_end(),
-            "F2 actions · Enter send · F1 help · Ctrl-C exit"
-        );
+        assert!(screen[23].contains("100% context left"));
         assert!(
             screen[18].starts_with("┌Composer (Enter send)"),
             "{screen:?}"
@@ -11152,8 +11171,8 @@ mod narrow_layout_tests {
         let mut seen = String::new();
         for _ in 0..20 {
             let screen = rows(app, 48, 24);
-            assert!(screen[20].starts_with("┌Composer"), "{screen:?}");
-            let body = screen[1..19]
+            assert!(screen[19].starts_with("┌Composer"), "{screen:?}");
+            let body = screen[1..18]
                 .iter()
                 .map(|row| row.trim_matches('│'))
                 .skip_while(|row| !row.trim().is_empty())
@@ -11210,59 +11229,26 @@ mod narrow_layout_tests {
         app.status = "Tool row focused · Ctrl-Up/Down move · F4 inspect".to_string();
         let screen = rows(app, 48, 24);
         assert_eq!(
-            screen[22].trim_end(),
+            screen[21].trim_end(),
             "Tool row focused · Ctrl-Up/Down move"
         );
-        assert_eq!(screen[23].trim_end(), "F4 inspect");
+        assert_eq!(screen[22].trim_end(), "F4 inspect");
 
         app.set_blocking_status("word ".repeat(80));
         let screen = rows(app, 48, 24);
-        assert!(screen[20].starts_with('└'), "{screen:?}");
-        assert!(screen[23].trim_end().ends_with('…'), "{screen:?}");
+        assert!(screen[19].starts_with('└'), "{screen:?}");
+        assert!(screen[22].trim_end().ends_with('…'), "{screen:?}");
     }
 
     #[test]
-    fn overlong_header_fields_are_marked_and_fixed_parts_stay_whole() {
-        for text in ["long-value-".repeat(10), "宽字".repeat(30)] {
-            for detail in ["model", "tool"] {
-                let header = narrow_header_rows(
-                    "Incomplete (forced cleanup)",
-                    &text,
-                    &text,
-                    " +2",
-                    "Workspace required",
-                    "120:05",
-                    &format!("{detail}: {text}"),
-                    48,
-                );
-                for row in &header {
-                    assert!(UnicodeWidthStr::width(row.as_str()) <= 48, "{row}");
-                }
-                assert!(header[0].starts_with("status: Incomplete (forced c… | "));
-                assert!(header[0].ends_with('…'), "{}", header[0]);
-                assert!(header[1].ends_with("… +2"), "{}", header[1]);
-                assert!(header[2].starts_with("catalog: Workspace required · 120:05 · "));
-                assert!(header[2].ends_with('…'), "{}", header[2]);
-            }
-        }
-        let header = narrow_header_rows(
-            "Succeeded (truncated)",
-            "Short title",
-            "/work",
-            "",
-            "Ownership unknown",
-            "0:07",
-            "tool: bash",
-            48,
-        );
-        assert_eq!(
-            header,
-            [
-                "status: Succeeded (truncated) | Short title",
-                "workspace: /work",
-                "catalog: Ownership unknown · 0:07 · tool: bash",
-            ]
-        );
+    fn long_status_fields_keep_the_context_and_directory_count() {
+        let mut fixture = fixture("long-status");
+        let app = &mut fixture.app;
+        app.chosen_model = Some("宽字".repeat(30));
+        app.additional_directories = vec!["a".into(), "b".into()];
+        let status = app.status_line(48);
+        assert!(UnicodeWidthStr::width(status.as_str()) <= 48);
+        assert_shows(&status, &["… · 100% context left · …", " +2"]);
     }
 
     #[test]
@@ -11385,7 +11371,7 @@ mod narrow_layout_tests {
             app.screen = Screen::Conversation;
             assert_shows(
                 &flat_size(app, columns, height),
-                &["F2/Ctrl-P actions", "Enter send", "F1 help"],
+                &["model:", "Enter send", "context left"],
             );
 
             // The warning and its two keys.
@@ -11566,17 +11552,13 @@ mod narrow_layout_tests {
     }
 
     #[test]
-    fn the_wide_layout_starts_at_80_columns() {
+    fn the_status_line_fits_on_both_sides_of_the_width_boundary() {
         let mut fixture = fixture("narrow-boundary");
-        let app = &mut fixture.app;
-        app.status = "Ready".to_string();
-        let narrow = rows(app, 79, 24);
-        assert!(narrow[2].starts_with("catalog: "), "{}", narrow[2]);
-        assert!(narrow[3].starts_with("┌Conversation"), "{}", narrow[3]);
-        let wide = rows(app, 80, 24);
-        assert!(wide[1].contains(" · catalog: "), "{}", wide[1]);
-        assert!(wide[2].starts_with("┌Conversation"), "{}", wide[2]);
-        assert!(wide[23].starts_with("F2/Ctrl-P actions"), "{}", wide[23]);
+        for width in [79, 80] {
+            let screen = rows(&mut fixture.app, width, 24);
+            assert!(screen[1].starts_with("What’s in this folder?"));
+            assert!(screen[23].contains("100% context left"));
+        }
     }
 
     #[test]
@@ -12039,8 +12021,8 @@ mod command_tests {
         assert_not_sent(app);
         for columns in [80, 48] {
             let shown = screen(app, columns);
-            let header = shown.lines().take(3).collect::<String>();
-            assert!(header.contains("model: vendor/model-x"), "{shown}");
+            let status = shown.lines().last().unwrap();
+            assert!(status.contains("model: vendor/model-x"), "{shown}");
             assert!(shown.contains("Model from this conversation: "), "{shown}");
         }
 
@@ -12106,11 +12088,13 @@ mod command_tests {
         assert!(flat(app, 48).contains("It starts with the next turn."));
         app.handle_key(key(KeyCode::Esc));
 
+        app.context_left = Some(85);
         app.finish_turn(Ok(TurnOutcome::Succeeded {
             response: serde_json::json!({}),
             capped: false,
         }));
         assert_eq!(app.model, "model-x");
+        assert_eq!(app.context_left, None);
         enter(app, "/model");
         assert!(!flat(app, 48).contains("It starts with the next turn."));
     }
@@ -13229,7 +13213,7 @@ mod composer_key_tests {
     }
 
     #[test]
-    fn the_last_line_says_that_esc_stops_the_turn() {
+    fn the_footer_says_that_esc_stops_the_turn() {
         let mut fixture = fixture("esc-footer");
         let app = &mut fixture.app;
         send(app, &["one"]);
@@ -13238,7 +13222,7 @@ mod composer_key_tests {
         for columns in [80, 48] {
             for status in ["", "Ready", "Tool running: bash", &long] {
                 app.status = status.to_string();
-                let last = rows(app, columns).pop().unwrap();
+                let last = rows(app, columns)[22].clone();
                 assert!(last.contains(ESC_STOPS_TURN), "{columns} {status}: {last}");
             }
         }
@@ -13250,7 +13234,7 @@ mod composer_key_tests {
         app.status.clear();
         for columns in [80, 48] {
             let screen = rows(app, columns);
-            assert!(screen[23].contains(ESC_STOPS_TURN), "{screen:?}");
+            assert!(screen[22].contains(ESC_STOPS_TURN), "{screen:?}");
             assert!(screen.concat().contains("Background: "), "{screen:?}");
             assert!(!screen.concat().contains("choose Stop"), "{screen:?}");
         }
@@ -13258,11 +13242,11 @@ mod composer_key_tests {
 
         // Where Esc does something else, or nothing, the line does not say it.
         app.inspector_open = true;
-        assert!(!rows(app, 80)[23].contains(ESC_STOPS_TURN));
+        assert!(!rows(app, 80).concat().contains(ESC_STOPS_TURN));
         app.inspector_open = false;
         for status in [TurnStatus::Stopping, TurnStatus::Succeeded] {
             app.turn_status = status;
-            assert!(!rows(app, 80)[23].contains(ESC_STOPS_TURN));
+            assert!(!rows(app, 80).concat().contains(ESC_STOPS_TURN));
         }
     }
 
