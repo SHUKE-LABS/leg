@@ -409,6 +409,22 @@ final class GuestHostLifecycleTests: XCTestCase {
         }
     }
 
+    func testTheGuestGetsTheOffsetOfThePhoneAsAPOSIXZone() throws {
+        let rows = [
+            ("Pacific/Auckland", "2026-01-15T00:00:00Z", "TZ=<+13>-13"),
+            ("Pacific/Auckland", "2026-07-15T00:00:00Z", "TZ=<+12>-12"),
+            ("Asia/Kolkata", "2026-01-15T00:00:00Z", "TZ=<+0530>-5:30"),
+            ("America/St_Johns", "2026-01-15T00:00:00Z", "TZ=<-0330>3:30"),
+            ("America/Los_Angeles", "2026-01-15T00:00:00Z", "TZ=<-08>8"),
+            ("GMT", "2026-01-15T00:00:00Z", "TZ=<+00>-0"),
+        ]
+        for (name, text, expected) in rows {
+            let zone = try XCTUnwrap(TimeZone(identifier: name), name)
+            let date = try XCTUnwrap(BridgeValidation.parseRFC3339(text), text)
+            XCTAssertEqual(GuestHostController.timeZoneVariable(zone, at: date), expected, name)
+        }
+    }
+
     /// The program arguments of a launch keep their order, and a control
     /// without its value is dropped.
     func testTheProgramArgumentsKeepTheirOrder() {

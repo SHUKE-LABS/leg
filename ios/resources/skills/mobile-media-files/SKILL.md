@@ -48,6 +48,12 @@ Input: `{"filter":{"media_type":"video","created_after"?:RFC3339,"created_before
 Result: `{"authorization":"full"|"limited","assets":[{"asset_id","media_type":"video","duration_ms","created_at","width","height"}],"truncated":bool}`.
 `truncated` is true when more matches exist beyond `limit`. With `limited`
 authorization the user shared only some videos; say so when it matters.
+Times are local: `created_at` has the offset the phone's time zone has at that
+date, for example `2026-01-15T13:00:00+13:00`, and `date` shows the time of the
+phone. Write `created_after` and `created_before` with an offset too, and with
+its colon: `date +%z` prints `+1300`, a request needs `+13:00`. That is the
+offset of today; for a date on the other side of a clock change, take the offset
+from the `created_at` of a video near that date.
 For "my longest video", use `"sort":"duration_desc","limit":1`.
 
 ## photos.export (approval required)
