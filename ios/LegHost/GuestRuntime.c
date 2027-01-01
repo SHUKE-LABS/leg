@@ -1933,4 +1933,131 @@ int guest_runtime_check_exit_exe_race(int rounds) {
     free(group);
     return passed;
 }
+
+#define FILES_CHECK_THREADS 4
+#define FILES_CHECK_FILES 32
+
+/* The commands of fcntl of a Linux guest. */
+#define FILES_CHECK_DUPFD 0
+#define FILES_CHECK_GETFD 1
+#define FILES_CHECK_SETFD 2
+#define FILES_CHECK_DUPFD_CLOEXEC 1030
+
+static const struct fd_ops files_check_ops;
+
+struct files_check_thread {
+    struct task *task;
+    atomic_bool *start;
+    bool passed;
+};
+
+static bool files_check_marked(fd_t f) {
+    return f >= 0 && sys_fcntl(f, FILES_CHECK_GETFD, 0) == 1;
+}
+
+static void *files_check_run(void *context) {
+    struct files_check_thread *thread = context;
+    current = thread->task;
+    while (!atomic_load(thread->start))
+        ;
+    thread->passed = true;
+    for (int index = 0; index < FILES_CHECK_FILES && thread->passed; index++) {
+        /* musl marks the file with fcntl after each open with O_CLOEXEC. */
+        struct fd *file = fd_create(&files_check_ops);
+        fd_t f = file == NULL ? -1 : f_install(file, 0);
+        sys_fcntl(f, FILES_CHECK_SETFD, 1);
+        bool marked = files_check_marked(f);
+        fd_t copy = sys_fcntl(f, FILES_CHECK_DUPFD_CLOEXEC, 0);
+        marked = marked && files_check_marked(copy);
+        marked = marked && sys_dup3(f, copy, O_CLOEXEC_) == (dword_t) copy &&
+            files_check_marked(copy);
+        sys_ioctl(f, FIONCLEX_, 0);
+        sys_ioctl(f, FIOCLEX_, 0);
+        thread->passed = marked && files_check_marked(f);
+    }
+    current = NULL;
+    return NULL;
+}
+
+static bool files_check_round(struct task **tasks) {
+    struct fdtable *table = fdtable_new(1);
+    if (IS_ERR(table))
+        return false;
+    atomic_bool start = false;
+    struct files_check_thread threads[FILES_CHECK_THREADS];
+    pthread_t ids[FILES_CHECK_THREADS];
+    int started = 0;
+    for (; started < FILES_CHECK_THREADS; started++) {
+        tasks[started]->files = table;
+        threads[started] = (struct files_check_thread) {.task = tasks[started], .start = &start};
+        if (pthread_create(&ids[started], NULL, files_check_run, &threads[started]) != 0)
+            break;
+    }
+    atomic_store(&start, true);
+    bool passed = started == FILES_CHECK_THREADS;
+    for (int index = 0; index < started; index++) {
+        pthread_join(ids[index], NULL);
+        passed = passed && threads[index].passed;
+    }
+    for (int index = 0; index < FILES_CHECK_THREADS; index++)
+        tasks[index]->files = NULL;
+    fdtable_release(table);
+    return passed;
+}
+
+/* Makes count tasks of one group. Returns false when one could not be made; the
+ * caller releases what was made either way. */
+static bool files_check_tasks(struct tgroup *group, struct task **tasks, int count) {
+    for (int index = 0; index < count; index++) {
+        tasks[index] = group == NULL ? NULL : task_create_(NULL);
+        if (tasks[index] == NULL)
+            return false;
+        tasks[index]->group = group;
+    }
+    return true;
+}
+
+static void files_check_release(struct tgroup *group, struct task **tasks, int count) {
+    lock(&pids_lock);
+    for (int index = 0; index < count; index++)
+        if (tasks[index] != NULL)
+            task_destroy(tasks[index]);
+    unlock(&pids_lock);
+    free(group);
+}
+
+int guest_runtime_check_files_race(int rounds) {
+    struct task *tasks[FILES_CHECK_THREADS] = {0};
+    struct tgroup *group = check_group_new();
+    int passed = 0;
+    if (files_check_tasks(group, tasks, FILES_CHECK_THREADS))
+        while (passed < rounds && files_check_round(tasks))
+            passed++;
+    files_check_release(group, tasks, FILES_CHECK_THREADS);
+    return passed;
+}
+
+int guest_runtime_check_negative_dup(int *dup3_result, int *dupfd_result) {
+    struct task *previous = current;
+    struct task *task = NULL;
+    struct tgroup *group = check_group_new();
+    struct fdtable *table = fdtable_new(1);
+    struct fd *file = fd_create(&files_check_ops);
+    bool ready = files_check_tasks(group, &task, 1) && !IS_ERR(table) && file != NULL;
+    if (ready) {
+        task->files = table;
+        current = task;
+        fd_t f = f_install(file, 0);
+        *dup3_result = sys_dup3(f, -1, 0);
+        *dupfd_result = sys_fcntl(f, FILES_CHECK_DUPFD, -1);
+        current = previous;
+        task->files = NULL;
+    } else if (file != NULL) {
+        fd_close(file);
+    }
+    if (!IS_ERR(table))
+        fdtable_release(table);
+    files_check_release(group, &task, 1);
+    return ready ? 0 : 1;
+}
 #endif

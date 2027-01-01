@@ -383,6 +383,12 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(model.waitForExistence(timeout: 30), "the model field is missing")
         XCTAssertEqual(model.value as? String, "claude-sonnet-5-6",
                        "the form does not offer the default model")
+        let contextWindow = app.textFields["provider-context-window"]
+        XCTAssertFalse(contextWindow.exists, "the first run asks for the context window")
+        app.buttons["Advanced"].tap()
+        XCTAssertTrue(contextWindow.waitForExistence(timeout: 10), "the advanced part did not open")
+        XCTAssertEqual(contextWindow.value as? String, "200000")
+        app.buttons["Advanced"].tap()
         key.tap()
         key.typeText("IOS_FIXTURE_CREDENTIAL_SENTINEL")
         app.buttons["provider-save"].tap()

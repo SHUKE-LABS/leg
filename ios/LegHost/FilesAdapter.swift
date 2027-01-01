@@ -222,7 +222,7 @@ final class FilesAdapter: BridgeCapabilityAdapter {
         let name = input.filename ?? input.name
         return .object([
             "action": .string("files.export"),
-            "summary": .string("Save a copy of the guest file \(input.copyID)/\(input.name) as \(name) in a folder you pick in Files"),
+            "summary": .string("Save a copy of leg's file \(input.copyID)/\(input.name) as \(name) in a folder you pick in Files"),
             "relative_path": .string("\(input.copyID)/\(input.name)"),
             "name": .string(name),
             "destination": .string("files_picker"),
@@ -288,7 +288,7 @@ final class FilesAdapter: BridgeCapabilityAdapter {
         let size = try BridgeFileSystem.withManagedCopy(managedRoot: managedRoot, copyID: input.copyID,
                                                         name: input.name) { $0.size }
         guard size <= limit else {
-            throw BridgeFailure.error("size_limit", "the guest file is larger than the \(limit) byte limit")
+            throw BridgeFailure.error("size_limit", "the file is larger than the \(limit) byte limit")
         }
         let directory = try await presenter.pickExportDirectory()
         guard presenter.startAccessing(directory) else {
@@ -299,7 +299,7 @@ final class FilesAdapter: BridgeCapabilityAdapter {
         let staged: BridgeStagedFile = try await BridgeIO.run(deadline: context.deadline) { [self] flag in
             try BridgeFileSystem.withManagedCopy(managedRoot: managedRoot, copyID: input.copyID, name: input.name) { source in
                 guard source.size <= limit else {
-                    throw BridgeFailure.error("size_limit", "the guest file is larger than the \(limit) byte limit")
+                    throw BridgeFailure.error("size_limit", "the file is larger than the \(limit) byte limit")
                 }
                 return try stage(from: source.descriptor, context: context, limit: limit, flag: flag) { transfer in
                     try BridgeCommit.commitToDirectory(transfer, directory: directory, name: name,
@@ -641,7 +641,7 @@ enum BridgeFileSystem {
         do {
             root = try openManagedRoot(managedRoot, create: false)
         } catch {
-            throw invalidSelection("the guest holds no managed copy \(copyID)/\(name)")
+            throw invalidSelection("leg's files hold no managed copy \(copyID)/\(name)")
         }
         let source = try openRegular(below: root, components: [copyID, name])
         defer { close(source.descriptor) }
