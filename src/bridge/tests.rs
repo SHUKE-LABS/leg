@@ -414,6 +414,48 @@ fn requests_are_validated_before_they_reach_the_host() {
 }
 
 #[test]
+fn only_a_request_that_opens_a_picker_may_take_five_minutes() {
+    let photo = |destination| json!({"asset_id": "a-1", "destination": destination});
+    let search = json!({"filter": {"media_type": "video"}, "sort": "created_desc"});
+    let file = json!({
+        "copy_id": "c0ffee",
+        "relative_path": "c0ffee/notes.txt",
+        "destination": "files_picker",
+    });
+    let cases = [
+        (
+            "files.import",
+            json!({"destination": "guest_workspace"}),
+            300_000,
+        ),
+        ("files.export", file, 300_000),
+        ("photos.export", photo("files_picker"), 300_000),
+        ("photos.export", photo("guest_workspace"), 30_000),
+        ("photos.search", search, 30_000),
+        ("shortcuts.invoke", json!({"name": "Example"}), 30_000),
+    ];
+    for (capability, input, longest) in cases {
+        let validate = |timeout: u64| {
+            protocol::validate_request(&json!({
+                "version": 1,
+                "request_id": "r-1",
+                "capability": capability,
+                "input": input,
+                "timeout_ms": timeout,
+            }))
+        };
+        let accepted = validate(longest).expect("the longest deadline is accepted");
+        assert_eq!(accepted.timeout_ms, Some(longest));
+        let error = validate(longest + 1).expect_err("a longer deadline was accepted");
+        assert_eq!(error.reason, "invalid_timeout", "{capability} {input}");
+        assert!(
+            error.remediation.contains(&longest.to_string()),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn malformed_and_oversized_requests_are_refused() {
     let scratch = scratch("malformed");
     let mut bridge = bridge(
@@ -1359,6 +1401,30 @@ fn a_request_that_waited_for_the_state_sends_the_time_it_has_left() {
     assert!(
         (100..=9_700).contains(&sent),
         "the frame does not carry the time the request has left: {sent}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_request_that_opens_a_picker_gives_the_host_its_whole_time() {
+    let scratch = scratch("picker-time");
+    let path = scratch.path.join("host.sock");
+    let host = read_one_frame(&path, Duration::ZERO);
+    let line = request(
+        "r-1",
+        "files.import",
+        json!({"destination": "guest_workspace"}),
+    )
+    .replace(r#""version":1"#, r#""version":1,"timeout_ms":300000"#);
+
+    socket_bridge(&path, &scratch).handle(&line);
+
+    let sent = host.join().expect("the host finished")["timeout_ms"]
+        .as_u64()
+        .expect("the frame carries a deadline");
+    assert!(
+        (270_000..=300_000).contains(&sent),
+        "the frame carries {sent}"
     );
 }
 
