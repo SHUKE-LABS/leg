@@ -431,14 +431,21 @@ impl Bridge {
         let token = request.approval_token.clone();
         let requires_approval =
             protocol::capability(&capability).is_some_and(|entry| entry.requires_approval);
+        // The host owns the consent, so on a transport that allows it the
+        // host may ask the user and run one of these in the same exchange.
+        let host_may_run_it = self.adapter.host_may_ask_user()
+            && matches!(
+                capability.as_str(),
+                "shortcuts.invoke" | "photos.export" | "files.export"
+            );
         // The approval the host issued, when it issued one.
         let mut issued: Option<String> = None;
 
         let (status, result, error) = match outcome {
-            // A capability that needs an approval and carries no token was
-            // dispatched as a preview: the host may only describe what it
-            // would do. A host that ran it anyway broke the protocol.
-            HostOutcome::Ok(_) if requires_approval && token.is_none() => (
+            // Any other capability that needs an approval and carries no
+            // token was dispatched as a preview: the host may only describe
+            // what it would do. A host that ran it anyway broke the protocol.
+            HostOutcome::Ok(_) if requires_approval && token.is_none() && !host_may_run_it => (
                 BridgeStatus::Error,
                 None,
                 Some(BridgeError::new(
