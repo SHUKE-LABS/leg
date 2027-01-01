@@ -32,6 +32,7 @@ struct ShortcutSetupView: View {
                             Text(kind.title).tag(kind)
                         }
                     }
+                    .pickerStyle(.menu)
                     .accessibilityIdentifier("shortcut-input-kind")
                     Text(inputKind.explanation)
                         .font(.caption)

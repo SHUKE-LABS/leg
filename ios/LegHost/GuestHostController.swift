@@ -713,7 +713,17 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     var sessionClient: GuestSessionClient { GuestSessionClient(service: sessionService) }
 
     /// The host-owned list of exact Shortcuts the guest may invoke.
-    let shortcutRegistry = ShortcutRegistrationStore()
+    private(set) lazy var shortcutRegistry: ShortcutRegistrationStore = {
+        #if DEBUG
+        if options.fixtureScenario == .chat && options.shortcutsFixture {
+            let suite = "LegHost.ChatShortcutFixture"
+            let defaults = UserDefaults(suiteName: suite)!
+            defaults.removePersistentDomain(forName: suite)
+            return ShortcutRegistrationStore(defaults: defaults)
+        }
+        #endif
+        return ShortcutRegistrationStore()
+    }()
     /// The native adapter behind the fixed capability bridge.
     private lazy var shortcutsAdapter: ShortcutsAdapter = {
         #if DEBUG
@@ -722,7 +732,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         }
         return ShortcutsAdapter(
             registry: shortcutRegistry,
-            confirmation: { _, _ in true },
+            confirmation: { [useSheet = options.fixtureScenario == .chat] name, summary in
+                if useSheet { return await ShortcutConfirmation.confirm(name: name, summary: summary) }
+                return true
+            },
             opener: { [weak self] url in
                 guard let self,
                       let callback = Self.shortcutsFixtureCallback(from: url) else {
@@ -987,6 +1000,9 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         #endif
         do {
             #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-leghost-chat-paste") {
+                UIPasteboard.general.string = "chat clipboard"
+            }
             try configureShortcutsFixtureIfNeeded()
             if providerReset.consume(options.resetProvider) {
                 try ProviderConfigurationStore.clear()
@@ -1036,7 +1052,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// flow. The adapter still performs its normal exact-name lookup and
     /// approval binding for every request.
     private func configureShortcutsFixtureIfNeeded() throws {
-        guard options.shortcutsFixture,
+        guard options.shortcutsFixture, options.fixtureScenario != .chat,
               shortcutRegistry.registration(named: Self.shortcutsFixtureName) == nil else {
             return
         }
@@ -1841,6 +1857,57 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
 
     // MARK: - Image attachments
 
+    func pickForChat(photo: Bool) async throws -> ChatPreview {
+        let item: ImageAttachmentCandidate
+        if photo { item = try await attachmentSources.pickPhoto() }
+        else {
+            do { item = try await attachmentSources.pickFile() }
+            catch let failure as ImageAttachmentFailure where failure == .tooLarge(.shared) {
+                throw ImageAttachmentFailure.chatFileTooLarge
+            }
+        }
+        return try ChatPreview.picked(item, photo: photo)
+    }
+
+    private var chatRoot: URL {
+        URL(fileURLWithPath: activeRoot).appendingPathComponent("data" + BridgeListener.managedGuestPath)
+    }
+
+    /// Commit once per preview. Resending uses the same guest path.
+    private var pendingCopy: String?
+
+    func publishChatFile(_ data: Data, name: String, id: String) throws {
+        guard phase == .running else { throw GuestSessionError.notRunning }
+        if pendingCopy == id,
+           (try? BridgeFileSystem.withManagedCopy(managedRoot: chatRoot, copyID: id, name: name, { $0.size })) != nil {
+            return
+        }
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let transfer = try BridgeTransfer(staging: staging)
+        defer { transfer.discard() }
+        try transfer.append(data)
+        try BridgeCommit.commitToManagedRoot(transfer.finish(), managedRoot: chatRoot, copyID: id, name: name,
+                                              publish: { copy in
+            let path = BridgeListener.managedGuestPath + "/" + copy
+            guard path.withCString({ guest_runtime_adopt_host_tree($0) }) == 0 else {
+                throw BridgeFailure.error("io_failure", "Could not publish the file.")
+            }
+        }, beforeCommit: nil)
+        pendingCopy = id
+    }
+
+    func discardChatFile(_ name: String, id: String) {
+        guard pendingCopy == id, !activeRoot.isEmpty,
+              let root = try? BridgeFileSystem.openManagedRoot(chatRoot, create: false) else { return }
+        defer { close(root) }
+        let folder = openat(root, id, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { return }
+        defer { close(folder) }
+        unlinkat(folder, name, 0)
+        unlinkat(root, id, AT_REMOVEDIR)
+        pendingCopy = nil
+    }
+
     /// Starts the image staging and the guest handoff directory of a new
     /// session.
     ///
@@ -1901,8 +1968,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
                 // A session that ended while the picker was up does not
                 // take the image: the store refuses its generation.
                 let staged = try store.stage(candidate, source: source, generation: generation)
-                self.attachmentPreviews[staged.id] = UIImage(data: candidate.data)?
-                    .preparingThumbnail(of: CGSize(width: 64, height: 64))
+                self.attachmentPreviews[staged.id] = candidate.thumbnail
                 self.publishAttachments(status: "\(staged.label) is ready to insert.")
             } catch {
                 self.publishAttachments(status: (error as? ImageAttachmentFailure ?? .unreadable).message)
@@ -2077,6 +2143,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guard scenario == .delayed || scenario == .chat else { return environment }
         environment.removeAll { $0.hasPrefix("LEG_TIMEOUT_SECS=")
             || $0.hasPrefix("LEG_STREAM_IDLE_TIMEOUT_SECS=") }
+        if scenario == .chat {
+            // A file Shortcut can open Files and then ask for approval.
+            environment.removeAll { $0.hasPrefix("LEG_BASH_TIMEOUT_SECS=") }
+            environment.append("LEG_BASH_TIMEOUT_SECS=100")
+        }
         environment.append("LEG_TIMEOUT_SECS=120")
         environment.append("LEG_STREAM_IDLE_TIMEOUT_SECS=120")
         return environment

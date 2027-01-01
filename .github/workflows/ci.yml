@@ -851,6 +851,20 @@ jobs:
               testTheFirstRunAsksForAProviderAndThenOpensTheChat
               testAReplyRendersMarkdownAndItsTextIsCopied
               testTheScreensFitTheLargestTextInBothLanguages
+          - shard: ui-chat-actions
+            device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-12
+            class: ChatUITests
+            tests: >-
+              testAnExamplePreservesTypedText
+              testChatVideoExample
+              testDeniedVideosStayHidden
+              testChatFilePreview
+              testChatFilesExample
+              testChatTextShortcut
+              testChatJSONShortcut
+              testChatFileShortcut
+              testChatPhotoPreview
+              testChatPastePreview
           # The narrowest screen the terminal has to be readable on: 390x844.
           - shard: ui-turn
             class: LegHostFixtureUITests
@@ -957,6 +971,29 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a tests <<<"${TESTS}"
+          if [[ "${{ matrix.shard }}" == ui-chat-actions ]]; then
+            # Seed On My iPhone on this disposable simulator before its first reboot.
+            # Files does not expose the local provider's group via get_app_container.
+            python3 - "${CREATED_SIMULATOR_UDID:?}" <<'PY'
+          import json, plistlib, subprocess, sys
+          from pathlib import Path
+
+          devices = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
+          device, = [d for runtime in devices.values() for d in runtime if d["udid"] == sys.argv[1]]
+          groups = Path(device["dataPath"]) / "Containers/Shared/AppGroup"
+          identifiers = {
+              path.parent: plistlib.loads(path.read_bytes()).get("MCMMetadataIdentifier")
+              for path in groups.glob("*/.com.apple.mobile_container_manager.metadata.plist")
+          }
+          matches = [p for p, name in identifiers.items() if name == "group.com.apple.FileProvider.LocalStorage"]
+          if len(matches) != 1:
+              sys.exit(f"Expected one local Files provider in {groups}, found groups {list(identifiers.values())}")
+          storage = matches[0] / "File Provider Storage"
+          storage.mkdir(exist_ok=True)
+          (storage / "Example.txt").write_bytes(b"chat document")
+          PY
+            export CHAT_ACTION_RESULTS="$PWD/build/chat-actions"
+          fi
           ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" \
             --class "LegHostUITests/${TEST_CLASS}" "${tests[@]}"
 
@@ -966,6 +1003,7 @@ jobs:
         with:
           name: ios-bridge-lifecycle-${{ matrix.shard }}-xcresult-${{ github.sha }}
           path: |
+            build/chat-actions/*.xcresult
             build/dd/Logs/Test/*.xcresult
             ~/Library/Logs/DiagnosticReports/LegHost*
           if-no-files-found: warn

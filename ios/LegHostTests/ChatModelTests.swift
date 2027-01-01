@@ -51,6 +51,123 @@ final class ChatModelTests: XCTestCase {
         XCTAssertTrue(guest.created.isEmpty, "an empty chat made a session")
     }
 
+    func testPasteChecksEncodedSizeAndReturnsWithTheDraft() {
+        chat.draft = "Read"
+        chat.paste(String(repeating: "\"", count: 33000))
+        XCTAssertNil(chat.preview)
+        XCTAssertTrue(chat.inputError?.contains("64 KiB") == true)
+        chat.paste("  words\n")
+        chat.send()
+        XCTAssertEqual(chat.exchanges.last?.prompt, "Read\n  words\n")
+        chat.stop()
+        XCTAssertEqual(chat.preview?.label, "  words\n")
+        XCTAssertEqual(chat.draft, "Read")
+        chat.removePreview()
+        XCTAssertNil(chat.preview)
+    }
+
+    private func pickImage() throws {
+        let item = ImageAttachmentCandidate(data: FixtureImageAttachmentSources.png,
+                                            filename: "pic.png", declaredMediaType: "image/png")
+        chat.preview = try ChatPreview.picked(item, photo: true)
+    }
+
+    func testRejectedUploadRestoresTheMessageAndPhoto() async throws {
+        try pickImage()
+        guest.onUpload = { throw GuestSessionError.api(status: 400, code: "attachment_invalid") }
+        chat.hostChanged(isRunning: true)
+        send("Inspect")
+        try await waitUntil { self.chat.inputError != nil }
+        XCTAssertTrue(chat.inputError?.contains("attachment_invalid") == true)
+        XCTAssertEqual(chat.draft, "Inspect")
+        XCTAssertEqual(chat.preview?.label, "pic.png")
+        XCTAssertTrue(guest.submits.isEmpty)
+    }
+
+    func testStopDuringUploadRestoresTheMessageAndPhoto() async throws {
+        try pickImage()
+        guest.onUpload = { [weak self] in self?.chat.stop() }
+        chat.hostChanged(isRunning: true)
+        send("Inspect")
+        try await waitUntil { !self.guest.uploads.isEmpty && !self.chat.isBusy }
+        XCTAssertEqual(chat.draft, "Inspect")
+        XCTAssertEqual(chat.preview?.label, "pic.png")
+        XCTAssertTrue(guest.submits.isEmpty)
+    }
+
+    private func retryWithAnotherDraft() async throws {
+        try pickImage()
+        try await startTurn("Inspect")
+        guest.turns = [turn(0, "Inspect", "failed", extra: ["failure_kind": "server"])]
+        guest.end("failed")
+        try await waitUntil { self.chat.exchanges.last?.canRetry == true }
+        chat.draft = "new"
+        chat.paste("keep me")
+        guest.submitError = .api(status: 409, code: "retry_unavailable")
+    }
+
+    func testStoppingAFallbackUploadLeavesTheNewDraftAlone() async throws {
+        try await retryWithAnotherDraft()
+        guest.onUpload = { [weak self] in self?.chat.stop() }
+        chat.retry()
+        try await waitUntil { self.guest.uploads.count == 2 && !self.chat.isBusy }
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0])
+        XCTAssertEqual(chat.draft, "new")
+        XCTAssertEqual(chat.preview?.label, "keep me")
+    }
+
+    func testRejectedFallbackUploadLeavesTheNewDraftAlone() async throws {
+        try await retryWithAnotherDraft()
+        guest.onUpload = { throw GuestSessionError.api(status: 400, code: "attachment_invalid") }
+        chat.retry()
+        try await waitUntil { self.guest.uploads.count == 2 && !self.chat.isBusy }
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0])
+        XCTAssertEqual(chat.draft, "new")
+        XCTAssertEqual(chat.preview?.label, "keep me")
+    }
+
+    func testDocumentErrorsDescribeTheFile() {
+        let unsafe = ImageAttachmentCandidate(data: Data([42]), filename: ".hidden", declaredMediaType: nil)
+        XCTAssertThrowsError(try ChatPreview.picked(unsafe, photo: false)) { error in
+            XCTAssertEqual((error as? ImageAttachmentFailure)?.reason, "unsafe_filename")
+        }
+        let large = ImageAttachmentCandidate(data: Data(count: 7_500_001), filename: "large.pdf", declaredMediaType: nil)
+        XCTAssertThrowsError(try ChatPreview.picked(large, photo: false)) { error in
+            XCTAssertTrue((error as? ImageAttachmentFailure)?.message.contains("7.5 MB") == true)
+        }
+    }
+
+    func testFileSurvivesRestartAndCannotSendAlone() async throws {
+        var published: [String] = []
+        chat.publishFile = { _, _, id in published.append(id) }
+        chat.preview = .file(Data([42]), "test.txt", "abc")
+        chat.hostChanged(isRunning: false)
+        XCTAssertFalse(chat.canSend)
+        XCTAssertEqual(chat.preview?.label, "test.txt")
+        try await startTurn("Inspect")
+        XCTAssertEqual(published, ["abc"])
+        XCTAssertEqual(guest.submits.first?.prompt, "Inspect\nFile: /root/.local/share/leg/bridge/abc/test.txt")
+        XCTAssertNil(chat.preview)
+    }
+
+    func testImageFromFilesUploadsOnlyForANewTurn() async throws {
+        let png = FixtureImageAttachmentSources.png
+        chat.preview = try ChatPreview.picked(.init(data: png, filename: "pic.png", declaredMediaType: "image/png"),
+                                             photo: false)
+        XCTAssertFalse(chat.canSend)
+        try await startTurn("Inspect")
+        XCTAssertEqual(guest.uploads, [png])
+        guest.turns = [turn(0, "Inspect", "failed", extra: ["failure_kind": "server"])]
+        guest.end("failed")
+        try await waitUntil { self.chat.exchanges.last?.canRetry == true }
+        guest.submitError = .api(status: 409, code: "retry_unavailable")
+        chat.retry()
+        try await waitUntil { self.guest.submits.count == 3 }
+        XCTAssertEqual(guest.attachmentIDs, [["image-1"], [], ["image-2"]])
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0, nil])
+        XCTAssertEqual(guest.uploads, [png, png])
+    }
+
     func testAnEmptyDraftIsNotSent() {
         chat.draft = " \n"
         XCTAssertFalse(chat.canSend)
@@ -310,6 +427,22 @@ final class ChatModelTests: XCTestCase {
         XCTAssertTrue(guest.created.isEmpty, "the prompt went to a new session")
     }
 
+    func testRetryFallbackNeverUploadsAnImageFromAnotherConversation() async throws {
+        try await retryWithAnotherDraft()
+        guest.turns = [turn(0, "Other", "failed", extra: ["failure_kind": "server"])]
+        guest.listed = [listed("s-other", guest.turns)]
+        await chat.loadConversations()
+        chat.open(try XCTUnwrap(chat.conversations?.first))
+        XCTAssertEqual(chat.exchanges.last?.prompt, "Other")
+        chat.retry()
+        try await waitUntil { self.guest.submits.count == 3 }
+        XCTAssertEqual(guest.submitted.suffix(2), ["s-other", "s-other"])
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0, nil])
+        XCTAssertEqual(guest.attachmentIDs, [["image-1"], [], []])
+        XCTAssertEqual(guest.uploads.count, 1)
+        XCTAssertEqual(chat.preview?.label, "keep me")
+    }
+
     func testAnotherConversationOpensWhileATurnRuns() async throws {
         try await startTurn("long")
         guest.stream(["event": "text_delta", "text": "part"])
@@ -338,6 +471,10 @@ final class ChatModelTests: XCTestCase {
         await chat.loadConversations()
         chat.open(try XCTUnwrap(chat.conversations?.first))
         XCTAssertTrue(chat.isReadOnly)
+        chat.paste("keep this")
+        XCTAssertFalse(chat.canSend)
+        chat.send()
+        XCTAssertTrue(guest.submits.isEmpty)
         chat.startNewConversation()
         XCTAssertFalse(chat.isReadOnly)
         XCTAssertNil(chat.title)
@@ -528,8 +665,19 @@ private final class FakeSessions: ChatSessions {
         return try snapshot(id)
     }
 
-    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64?,
+    var onUpload: () throws -> Void = {}
+    var uploads: [Data] = []
+    var attachmentIDs: [[String]] = []
+
+    func upload(_ data: Data, mediaType: String, to id: String) async throws -> String {
+        uploads.append(data)
+        try onUpload()
+        return "image-\(uploads.count)"
+    }
+
+    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64?, attachments: [String],
                 to id: String) async throws -> GuestTurnReceipt {
+        attachmentIDs.append(attachments)
         submitted.append(id)
         submits.append(Submit(prompt: prompt, requestID: requestID, retryTurnIndex: retryTurnIndex))
         let error = submitError

@@ -91,7 +91,13 @@ for test in "${tests[@]}"; do
     xcrun simctl bootstatus "${udid}" -b >/dev/null 2>&1
     xcrun simctl terminate "${udid}" com.shukelabs.leg >/dev/null 2>&1 || true
     sleep 2
-    if ! xcodebuild test-without-building \
+    # Xcode rotates Logs/Test before the last chat action runs.
+    set --
+    if [[ -n "${CHAT_ACTION_RESULTS:-}" ]]; then
+        mkdir -p "${CHAT_ACTION_RESULTS}"
+        set -- -resultBundlePath "${CHAT_ACTION_RESULTS}/${test}.xcresult"
+    fi
+    if ! xcodebuild test-without-building "$@" \
         -project "${PROJECT}" \
         -scheme "${SCHEME}" \
         -sdk iphonesimulator \

@@ -54,19 +54,19 @@ struct ImageAttachmentFailure: Error, Equatable {
         message: "The clipboard holds no image. Copy an image first; text pastes through the keyboard.")
     static let photoUnreadable = ImageAttachmentFailure(
         reason: "unreadable",
-        message: "The photo could not be read. If it is stored in iCloud, open it in Photos to download it, then pick it again.")
+        message: String(localized: "The photo could not be read. If it is stored in iCloud, open it in Photos to download it, then pick it again."))
     static let accessRevoked = ImageAttachmentFailure(
         reason: "permission_revoked",
-        message: "The Files provider no longer grants access to the picked file. Pick it again.")
+        message: String(localized: "The Files provider no longer grants access to the picked file. Pick it again."))
     static let unreadable = ImageAttachmentFailure(
         reason: "unreadable",
-        message: "The picked file could not be read. Pick it again or choose another file.")
+        message: String(localized: "The picked file could not be read. Pick it again or choose another file."))
     static let unsupportedType = ImageAttachmentFailure(
         reason: "unsupported_image",
-        message: "Only JPEG, PNG, GIF, and WebP images can be attached.")
+        message: String(localized: "Only JPEG, PNG, GIF, and WebP images can be attached."))
     static let typeMismatch = ImageAttachmentFailure(
         reason: "media_type_mismatch",
-        message: "The image content does not match its declared type. Export it again as JPEG or PNG.")
+        message: String(localized: "The image content does not match its declared type. Export it again as JPEG or PNG."))
     static let stagingUnavailable = ImageAttachmentFailure(
         reason: "staging_unavailable",
         message: "LegHost could not stage the image. Free some storage, then try again.")
@@ -83,11 +83,14 @@ struct ImageAttachmentFailure: Error, Equatable {
         reason: "receiver_not_responding",
         message: "The guest program did not take the image; it stays here until a program that receives images runs.")
 
+    static let chatFileTooLarge = ImageAttachmentFailure(
+        reason: "file_too_large", message: String(localized: "The file exceeds the 7.5 MB limit. Pick a smaller file."))
+
     static func tooLarge(_ limits: ImageAttachmentLimits) -> ImageAttachmentFailure {
-        ImageAttachmentFailure(
+        let limit = String(limits.maxEncodedBytesPerImage / 1_000_000)
+        return ImageAttachmentFailure(
             reason: "image_too_large",
-            message: "The image is over the \(limits.maxEncodedBytesPerImage / 1_000_000) MB per-image limit. "
-                + "Pick a smaller image.")
+            message: String(localized: "The image is over the \(limit) MB per-image limit. Pick a smaller image."))
     }
 
     static func turnFull(_ limits: ImageAttachmentLimits) -> ImageAttachmentFailure {
@@ -104,6 +107,10 @@ struct ImageAttachmentCandidate {
     let data: Data
     let filename: String?
     let declaredMediaType: String?
+
+    var thumbnail: UIImage? {
+        UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 64, height: 64))
+    }
 }
 
 /// The image types a turn can carry.

@@ -71,6 +71,36 @@
         }
       }
     },
+    "Add" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加"
+          }
+        }
+      }
+    },
+    "Add a message to send this item." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先输入消息，再发送此项目。"
+          }
+        }
+      }
+    },
+    "Add Shortcut" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加快捷指令"
+          }
+        }
+      }
+    },
     "Allow" : {
       "localizations" : {
         "zh-Hans" : {
@@ -261,6 +291,26 @@
         }
       }
     },
+    "Copy some text first." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先复制一些文字。"
+          }
+        }
+      }
+    },
+    "Could not open this item." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法打开此项目。"
+          }
+        }
+      }
+    },
     "Counters" : {
       "localizations" : {
         "zh-Hans" : {
@@ -431,6 +481,26 @@
         }
       }
     },
+    "File: %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件：%@"
+          }
+        }
+      }
+    },
+    "Find recent videos in Photos" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在“照片”中查找最近的视频"
+          }
+        }
+      }
+    },
     "GNU GPL, version 3" : {
       "localizations" : {
         "zh-Hans" : {
@@ -477,6 +547,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "根文件系统"
+          }
+        }
+      }
+    },
+    "Import a file from Files" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从“文件”导入一个文件"
+          }
+        }
+      }
+    },
+    "Import a file from Files and run %@ with it, replacing the clipboard" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从“文件”导入一个文件，用它运行快捷指令“%@”，并覆盖剪贴板内容"
           }
         }
       }
@@ -711,6 +801,16 @@
         }
       }
     },
+    "Only JPEG, PNG, GIF, and WebP images can be attached." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只能添加 JPEG、PNG、GIF 和 WebP 图片。"
+          }
+        }
+      }
+    },
     "Opened the skill %@" : {
       "localizations" : {
         "zh-Hans" : {
@@ -741,12 +841,32 @@
         }
       }
     },
+    "Paste" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粘贴"
+          }
+        }
+      }
+    },
     "Paste image" : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "粘贴图片"
+          }
+        }
+      }
+    },
+    "Pasted text is too long. The message must fit in 64 KiB." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粘贴的文字过长。消息不能超过 64 KiB。"
           }
         }
       }
@@ -961,6 +1081,16 @@
         }
       }
     },
+    "Rename the file with a short, simple name and pick it again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请将文件改为简短的名称，再重新选择。"
+          }
+        }
+      }
+    },
     "Replace or clear the provider leg uses." : {
       "localizations" : {
         "zh-Hans" : {
@@ -1041,6 +1171,26 @@
         }
       }
     },
+    "Run %@ with JSON {\"message\":\"Hello\"}" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用 JSON {\"message\":\"Hello\"} 运行快捷指令“%@”"
+          }
+        }
+      }
+    },
+    "Run %@ with the text Hello" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用文本 Hello 运行快捷指令“%@”"
+          }
+        }
+      }
+    },
     "Run Shortcut?" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1117,6 +1267,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "快捷指令"
+          }
+        }
+      }
+    },
+    "Shorten the message to fit in 64 KiB." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请将消息缩短至 64 KiB 以内。"
           }
         }
       }
@@ -1261,6 +1421,26 @@
         }
       }
     },
+    "The file exceeds the 7.5 MB limit. Pick a smaller file." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件超过 7.5 MB 的限制。请选择较小的文件。"
+          }
+        }
+      }
+    },
+    "The Files provider no longer grants access to the picked file. Pick it again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件提供方已停止授权访问所选文件。请重新选择。"
+          }
+        }
+      }
+    },
     "The guest could not start" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1287,6 +1467,56 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "程序已结束"
+          }
+        }
+      }
+    },
+    "The image content does not match its declared type. Export it again as JPEG or PNG." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图片内容与声明的类型不符。请重新导出为 JPEG 或 PNG。"
+          }
+        }
+      }
+    },
+    "The image is over the %@ MB per-image limit. Pick a smaller image." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图片超过每张 %@ MB 的限制。请选择较小的图片。"
+          }
+        }
+      }
+    },
+    "The item could not be sent (%@). Try again or remove it." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法发送此项目（%@）。请重试或移除它。"
+          }
+        }
+      }
+    },
+    "The photo could not be read. If it is stored in iCloud, open it in Photos to download it, then pick it again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取照片。若照片存储在 iCloud 中，请在“照片”中打开并下载，再重新选择。"
+          }
+        }
+      }
+    },
+    "The picked file could not be read. Pick it again or choose another file." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取所选文件。请重新选择或改选其他文件。"
           }
         }
       }

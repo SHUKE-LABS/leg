@@ -61,7 +61,8 @@ final class LiveDocumentPresenter: BridgeDocumentPresenter {
     nonisolated init() {}
 
     func pickFileToImport() async throws -> URL {
-        try await present(UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false))
+        // Import accepts regular files. Directory selection belongs to export.
+        try await present(UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: false))
     }
 
     func pickExportDirectory() async throws -> URL {

@@ -67,6 +67,32 @@ runs goes on when another conversation is opened.
   chat: the app starts the guest again first, which also ends a turn in the
   terminal.
 
+### Examples and attachments
+
+An empty chat shows up to four requests. Tap one to append it to the draft,
+edit it, then tap **Send**. Requests need a configured provider and a running
+guest to complete.
+
+| Request | What it needs |
+| --- | --- |
+| Find recent videos in Photos | Allow Photos access when prompted. Limited access searches only shared videos. Denied or restricted access hides this request. |
+| Import a file from Files | Pick a readable file in the system picker. The guest receives a managed copy. |
+| Run a named Shortcut with text or JSON | Register an existing Shortcut under Shortcuts in the side list with its exact name and input kind. The examples use “Hello” or `{"message":"Hello"}`. Review and allow the run. |
+| Run a named Shortcut with a file | Register it for File input. Pick a file to import, then approve the run. The copy temporarily replaces the clipboard contents. |
+
+**Add Shortcut** opens registration when the list is empty. The Shortcuts screen lists
+all registrations, including those that do not fit in the examples.
+
+When the guest is ready, tap **+** to preview one item. **Photo** and **File**
+send JPEG, PNG, GIF and WebP images as images. Other documents selected
+through **File** are copied into the guest on Send and referenced by path.
+The picker limit is 7,500,000 bytes. Include a message with a photo or file.
+**Paste** adds literal clipboard text, which can also be sent alone. The
+encoded message must fit in 64 KiB, including JSON escaping and metadata.
+
+**Remove** drops the preview. An unsent preview survives a guest restart
+in memory. Stopping before submission restores it with the draft.
+
 ## The guest root
 
 `leg-tui` uses the directory it starts in as the workspace of a new session,
@@ -351,7 +377,7 @@ the hook.
 
 ## Image attachments
 
-While a guest runs, the row under the on-screen keys attaches an image to the
+In the terminal opened from the side list, the row under the on-screen keys attaches an image to the
 guest draft from **Photo** (the system Photos picker), **File** (the Files
 picker), or **Paste image** (`UIPasteboard`). Text still pastes through the
 keyboard as text.
@@ -907,7 +933,7 @@ memory and it never becomes a place where a credential is stored.
 | `-leghost-runtime-corrupt` | The run reports the pinned runtime files as corrupt. |
 | `-leghost-unsupported-architecture` | The run reports an architecture the guest cannot run on. |
 | `-leghost-low-storage` | The run reports the container as too small for the import. |
-| `-leghost-slow-start` | Debug builds only. The guest does not start until a test posts the Darwin notification `com.shukelabs.leg.slow-start.release` in the same simulator, so the test can type during the start. Without a release the start goes on after 120 seconds. |
+| `-leghost-slow-start` | Debug builds only. The guest does not start until a test posts the Darwin notification `com.shukelabs.leg.slow-start.release` in the same simulator, so the test can type during the start. Without a release the start goes on after 120 seconds. For `hello there`, the chat fixture waits for `com.shukelabs.leg.chat.resume` after the first part and closes the connection if the signal never arrives. |
 
 The environment variable `LEGHOST_TERMINAL=1` opens a Debug build on the
 terminal instead of the chat. The UI tests of the terminal set it.
@@ -947,7 +973,8 @@ NO_COLOR=1
 The zero retry budget makes the number of provider requests the same on
 every run. The delayed and the chat scenario raise the two timeouts of the
 turn to 120 seconds, so the turn is still running when the host stops the
-session.
+session. The chat fixture gives bash 100 seconds to cover the sequential
+Files picker, Shortcut confirmation and invocation deadlines.
 
 ### The turn
 
@@ -1126,6 +1153,11 @@ from a simulator that was booted for it. Pass the names of the tests to run
 only some of them. The script runs the build of `xcodebuild build-for-testing`
 in `build/dd`; `--class LegHostUITests/BridgeCapabilityUITests <test ...>`
 runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
+
+The Files cases in `ChatUITests` open the native picker. On a fresh simulator,
+place `Example.txt` containing `chat document` in the root of On My iPhone
+before running them. The `ui-chat-actions` shard seeds it before the first
+reboot.
 
 
 ## Host fixtures

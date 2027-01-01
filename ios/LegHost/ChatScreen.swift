@@ -21,6 +21,48 @@ private extension UIColor {
     }
 }
 
+private struct ChatExamples: View {
+    @ObservedObject var registry: ShortcutRegistrationStore
+    let photos: PhotoLibraryAuthorizationState
+    let fill: (String) -> Void
+    let add: () -> Void
+
+    var body: some View {
+        let videos = photos != .denied && photos != .restricted
+        if videos { example(String(localized: "Find recent videos in Photos"), id: "videos") }
+        example(String(localized: "Import a file from Files"), id: "files")
+        if registry.registrations.isEmpty {
+            Button(action: add) { Text("Add Shortcut").frame(minHeight: 44) }
+                .accessibilityIdentifier("example-add")
+        } else {
+            ForEach(registry.registrations.prefix(videos ? 2 : 3)) { shortcut in
+                example(shortcut.example, id: shortcut.name)
+            }
+        }
+    }
+
+    private func example(_ prompt: String, id: String) -> some View {
+        Button { fill(prompt) } label: {
+            Text(prompt).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("example-\(id)")
+    }
+}
+
+extension ShortcutRegistration {
+    var example: String {
+        switch inputKind {
+        case .text: return String(localized: "Run \(name) with the text Hello")
+        case .json: return String(localized: "Run \(name) with JSON {\"message\":\"Hello\"}")
+        case .file: return String(localized: "Import a file from Files and run \(name) with it, replacing the clipboard")
+        }
+    }
+}
+
 /// The main screen: one conversation with leg, and the side list over it.
 struct ChatScreen: View {
     @ObservedObject var chat: ChatModel
@@ -80,6 +122,7 @@ struct ChatScreen: View {
         .background(Color(.systemBackground).ignoresSafeArea())
         .foregroundStyle(Color.primary)
         .tint(ChatColor.accent)
+        .onChange(of: phase) { if $0 == .active { photos = LivePhotoLibrary().authorizationStatus() } }
         .sheet(item: $openedTool) { tool in
             ChatDetailSheet(title: tool.title, sections: [("Input", tool.inputText), ("Output", tool.outputText)])
         }
@@ -133,6 +176,41 @@ struct ChatScreen: View {
         .accessibilityIdentifier(identifier)
     }
 
+    @State private var picking = false
+    @State private var photos = LivePhotoLibrary().authorizationStatus()
+    @Environment(\.scenePhase) private var phase
+
+    private func pick(photo: Bool) {
+        picking = true
+        chat.inputError = nil
+        Task {
+            defer { picking = false }
+            do {
+                chat.preview = try await controller.pickForChat(photo: photo)
+            } catch let error as ImageAttachmentFailure {
+                if error != .cancelled { chat.inputError = error.message }
+            } catch {
+                chat.inputError = String(localized: "Could not open this item.")
+            }
+        }
+    }
+
+    @ViewBuilder private var preview: some View {
+        if let item = chat.preview {
+            HStack {
+                if case .image(_, _, _, let image?) = item {
+                    Image(uiImage: image).resizable().scaledToFit().frame(width: 40, height: 40)
+                }
+                Text(item.label).lineLimit(2).accessibilityIdentifier("chat-preview")
+                Spacer()
+                Button("Remove") { chat.removePreview() }.accessibilityIdentifier("chat-remove")
+            }
+            .padding(.horizontal)
+            if !chat.canSend { Text("Add a message to send this item.").font(.caption) }
+        }
+        if let error = chat.inputError { Text(error).font(.caption).foregroundStyle(.red) }
+    }
+
     @ViewBuilder
     private var composer: some View {
         if chat.isReadOnly, !chat.isBusy {
@@ -142,12 +220,26 @@ struct ChatScreen: View {
                 .padding(16)
                 .accessibilityIdentifier("chat-read-only")
         } else {
+            if !chat.isReadOnly { preview }
             inputRow
         }
     }
 
     private var inputRow: some View {
         HStack(alignment: .bottom, spacing: 9) {
+            Menu {
+                Button("Photo") { pick(photo: true) }
+                    .accessibilityIdentifier("chat-add-Photo")
+                Button("File") { pick(photo: false) }
+                    .accessibilityIdentifier("chat-add-File")
+                Button("Paste") { chat.paste(UIPasteboard.general.string) }
+                    .accessibilityIdentifier("chat-add-Paste")
+            } label: {
+                Image(systemName: "plus.circle").font(.title2).frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel("Add")
+            .accessibilityIdentifier("chat-add")
+            .disabled(!chat.isConnected || chat.isBusy || picking || chat.preview != nil)
             TextField("Ask for something…", text: $chat.draft, axis: .vertical)
                 .lineLimit(1...6)
                 .font(.body)
@@ -171,7 +263,7 @@ struct ChatScreen: View {
                             label: "Send", identifier: "chat-send", action: send) {
                     Image(systemName: "arrow.up").font(.headline)
                 }
-                .disabled(!chat.canSend)
+                .disabled(!chat.canSend || picking)
             }
         }
         .padding(.horizontal, 12)
@@ -209,19 +301,29 @@ struct ChatScreen: View {
 
     @ViewBuilder
     private var conversation: some View {
-        if chat.exchanges.isEmpty {
-            VStack(alignment: .leading, spacing: 13) {
-                Spacer(minLength: 0)
-                Text("What should your phone do for you?")
-                    .font(.title2.bold())
-                    .accessibilityIdentifier("chat-empty")
-                hostStatus
+        if chat.exchanges.isEmpty && !chat.isReadOnly {
+            GeometryReader { space in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 13) {
+                        Text("What should your phone do for you?")
+                            .font(.title2.bold())
+                            .accessibilityIdentifier("chat-empty")
+                        ChatExamples(registry: controller.shortcutRegistry, photos: photos, fill: { request in
+                            if !chat.draft.isEmpty { chat.draft += "\n" }
+                            chat.draft += request
+                            isTyping = true
+                        }, add: { onSheet(.shortcuts) })
+                        hostStatus
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, minHeight: space.size.height, alignment: .topLeading)
+                    // Handle taps inside the scroll view without grouping the example buttons.
+                    .background { Color(.systemBackground).onTapGesture { isTyping = false } }
+                }
+                .accessibilityIdentifier("chat-examples")
+                .scrollDismissesKeyboard(.interactively)
             }
-            .padding(16)
-            .frame(maxWidth: Self.maximumWidth, maxHeight: .infinity, alignment: .leading)
-            // On the background, because a gesture on the stack makes one
-            // accessibility element of it.
-            .background { Color(.systemBackground).onTapGesture { isTyping = false } }
+            .frame(maxWidth: Self.maximumWidth, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {

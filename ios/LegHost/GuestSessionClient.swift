@@ -172,11 +172,39 @@ struct GuestSessionClient: ChatSessions {
     /// request that is sent twice runs once. `retryTurnIndex` names the last
     /// turn when the prompt repeats it after a failure.
     @discardableResult
-    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64? = nil,
+    func submit(_ prompt: String, requestID: UInt64, retryTurnIndex: UInt64? = nil, attachments: [String] = [],
                 to id: String) async throws -> GuestTurnReceipt {
         var body: [String: Any] = ["request_id": requestID, "prompt": prompt]
+        if !attachments.isEmpty { body["attachments"] = attachments }
         body["retry_turn_index"] = retryTurnIndex
+        guard try JSONSerialization.data(withJSONObject: body).count <= 65536 else {
+            throw GuestSessionError.api(status: 413, code: "prompt_too_large")
+        }
         return try await call(GuestTurnReceipt.self, "POST", Self.path(id, "submit"), body)
+    }
+
+    func upload(_ data: Data, mediaType: String, to id: String) async throws -> String {
+        struct Reference: Decodable { let id: String }
+        let boundary = UUID().uuidString
+        let ext = ImageMediaType.fileExtension(mediaType)
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.\(ext)\"\r\n".utf8)
+        body.append(Data("Content-Type: \(mediaType)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        do {
+            var upload = try await request("POST", Self.path(id, "attachments"))
+            upload.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            upload.timeoutInterval = 90
+            upload.httpBody = body
+            let ready = upload
+            let (responseBody, response) = try await Self.limited(timeout: 90) {
+                try await Self.urlSession.data(for: ready)
+            }
+            try Self.check(response, responseBody)
+            return try Self.decoder.decode(Reference.self, from: responseBody).id
+        } catch {
+            throw await typed(error)
+        }
     }
 
     /// Asks the running turn to stop. Returns false when no turn runs.
@@ -261,11 +289,12 @@ struct GuestSessionClient: ChatSessions {
     /// Ends `operation` after the time one request may take. The timeout of
     /// `URLRequest` starts again with every byte.
     private static func limited<Value: Sendable>(
+        timeout: TimeInterval = requestTimeout,
         _ operation: @escaping @Sendable () async throws -> Value) async throws -> Value {
         try await withThrowingTaskGroup(of: Value.self) { group in
             group.addTask(operation: operation)
             group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(requestTimeout * 1_000_000_000))
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 throw URLError(.timedOut)
             }
             defer { group.cancelAll() }

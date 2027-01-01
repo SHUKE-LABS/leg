@@ -762,7 +762,7 @@ final class ShortcutBackgroundHold {
 /// Presents the explicit run confirmation without putting the confirmation
 /// decision into the guest or the model.
 @MainActor
-private enum ShortcutConfirmation {
+enum ShortcutConfirmation {
     private static var pending: (alert: UIAlertController,
                                   continuation: CheckedContinuation<Bool, Never>)?
 
