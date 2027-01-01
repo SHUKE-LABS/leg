@@ -159,7 +159,7 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         guard let registration = registry.registration(named: input.name) else {
             throw BridgeFailure.denied(
                 "shortcut_not_registered",
-                "the Shortcut name is not registered in LegHost")
+                "the Shortcut name is not registered in Leg Agent")
         }
         return registration
     }

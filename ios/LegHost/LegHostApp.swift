@@ -428,7 +428,7 @@ struct GuestHostScreen: View {
                             expands: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             chatButton
-            Text(verbatim: "LegHost")
+            Text(verbatim: "Leg Agent")
                 .font(.largeTitle.bold())
             Text(title)
                 .font(.headline)

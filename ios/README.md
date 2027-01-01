@@ -1,8 +1,9 @@
 # Leg iOS host
 
-`LegHost` is the native iOS host for leg. It is a standalone Xcode project:
-it does not depend on the Rust workspace in the repository root, and no
-proprietary `leg` source is compiled or linked into it.
+`LegHost` is the native iOS host for leg. The phone shows it as **Leg Agent**.
+It is a standalone Xcode project: it does not depend on the Rust workspace in
+the repository root, and no proprietary `leg` source is compiled or linked into
+it.
 
 The host embeds one pinned revision of [iSH](https://github.com/ish-app/ish)
 (`de5ab2c4b1039551203c1106e75f715cd917544b`, vendored under `vendor/ish`), the
@@ -52,7 +53,9 @@ runs goes on when another conversation is opened.
   can be selected and copied.
 - The app speaks English and Simplified Chinese, after the language of the
   phone. The texts are in `LegHost/Localizable.xcstrings`; a new one needs its
-  Chinese there, and `StringCatalogTests` fails without it. Diagnostics such as
+  Chinese there, and `StringCatalogTests` fails without it. The texts call the
+  actor "leg"; the same tests refuse "guest", "bounded" and "LegHost" outside
+  Diagnostics, About and the terminal. Diagnostics such as
   `IOS_PROVIDER_CONFIG_MISSING` stay English.
 - The chat follows dark mode and the text size of the phone. The terminal is
   always dark.
@@ -400,7 +403,7 @@ keyboard as text.
   picked image, so it needs no library access: a denied or limited library
   does not block it. A picked file is read only inside the security scope its
   provider grants; a scope that is no longer granted is `permission_revoked`
-  ("pick it again"). iOS asks before LegHost reads another app's clipboard; a
+  ("pick it again"). iOS asks before Leg Agent reads another app's clipboard; a
   denied paste is `paste_denied` and names the Settings switch.
 - **Formats and limits.** JPEG, PNG, GIF, and WebP, proven by magic bytes; a
   declared type that disagrees is `media_type_mismatch`. The picker converts
@@ -849,7 +852,8 @@ shows a setup form when the item is missing. The form accepts only the
 Anthropic Messages provider, an API key, an absolute HTTP(S) base URL, a model
 and a positive context-window token count. The model field starts with
 `claude-sonnet-5-6`; an emptied field shows that model as its placeholder and
-its guidance names it as the example. The API key is a secure field and
+its guidance names it as the example. The context window starts at 200000 in
+the closed **Advanced** part. The API key is a secure field and
 never appears in diagnostics. Provider settings can replace or clear the item;
 the running guest keeps its already loaded configuration, and the next launch
 reads the newly stored item.

@@ -19,8 +19,7 @@ use super::adapter::{self, HostAdapter, HostOutcome, HostRequest};
 use super::canonical_json;
 use super::protocol::{
     self, BridgeError, BridgeRequest, BridgeResponse, BridgeStatus, DEFAULT_TIMEOUT_MS,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_RESULT_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
-    PROTOCOL_VERSION,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_RESULT_BYTES, PROTOCOL_VERSION,
 };
 use super::schema;
 use super::state::{AuditEntry, AuditLog, BridgeState, LockError, audit_timestamp};
@@ -153,10 +152,8 @@ impl Bridge {
         let digest = request.input_digest();
         let input_fields = bounded_field_names(&request.input);
 
-        let timeout_ms = request
-            .timeout_ms
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+        // The validation refused a deadline outside the range of the request.
+        let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
         // The state scope is exclusive. The lock is taken before the ledger is
