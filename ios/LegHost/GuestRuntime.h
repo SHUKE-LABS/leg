@@ -275,6 +275,19 @@ int guest_runtime_check_blocked_signal_exit(void);
  * Returns the number of rounds that passed; the first one that fails ends the
  * check. A read of memory that is gone can also end the run in a crash. */
 int guest_runtime_check_exit_exe_race(int rounds);
+
+/* The check of the threads of a process that share a table of files.
+ *
+ * In each round the threads open, duplicate and mark files close-on-exec while
+ * the table grows. A round passes when every file keeps its mark.
+ *
+ * Returns the number of rounds that passed; the first one that fails ends the
+ * check. A write to a table that is gone can also end the run in a crash. */
+int guest_runtime_check_files_race(int rounds);
+
+/* Duplicates an open file to the number -1, with dup3 and with F_DUPFD, and
+ * sets the two results. Returns 0, or 1 when the check could not be set up. */
+int guest_runtime_check_negative_dup(int *dup3_result, int *dupfd_result);
 #endif
 
 #endif /* LEGHOST_GUEST_RUNTIME_H */
