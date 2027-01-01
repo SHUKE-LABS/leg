@@ -919,7 +919,7 @@ final class LegHostFixtureUITests: XCTestCase {
         driveOneTurn()
 
         XCTAssertTrue(waitForState("requests=2"), "the fixture did not accept two requests")
-        XCTAssertTrue(waitForTerminalText("catalog: "), "the composer did not come up")
+        XCTAssertTrue(waitForTerminalText("context left"), "the composer did not come up")
         let firstTrail = trailCount(in: app.staticTexts["guest-fixture-state"].label)
         XCTAssertNotNil(firstTrail, "the host does not publish the trail of the turn")
         XCTAssertGreaterThan(firstTrail ?? 0, 0, "the trail of the turn is empty")
@@ -944,9 +944,13 @@ final class LegHostFixtureUITests: XCTestCase {
                        "the relaunch asked for a workspace again")
         focusGuest()
         app.typeText("\n")
-        XCTAssertTrue(waitForTerminalText("catalog: ", timeout: 60),
-                      "the session of the first run did not come back after the relaunch")
-        XCTAssertTrue(waitForTerminalText("workspace: /tmp", timeout: 60),
+        // The TUI of the guest shows the workspace of the session in its
+        // status line, below the composer: `model: … · <n>% context left ·
+        // <workspace>`. The session of the first run comes back with its
+        // workspace of `/tmp` on that line.
+        XCTAssertTrue(waitForTerminalText("context left", timeout: 60),
+                      "the composer of the reopened session did not come up")
+        XCTAssertTrue(waitForTerminalText("context left /tmp", timeout: 60),
                       "the workspace of the first run did not come back after the relaunch")
     }
 
@@ -1511,8 +1515,8 @@ enum GuestScreen {
                 }
             } else if created || asked {
                 // The warning is a modal drawn over the conversation. Its
-                // background still contains the catalog header, so the
-                // header alone cannot prove that the composer is active.
+                // background still shows the status line of the session, so
+                // the screen alone cannot prove that the composer is active.
                 onboardingReady = true
             }
             if !onboardingReady { usleep(3_000_000) }

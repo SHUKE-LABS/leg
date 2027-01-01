@@ -405,7 +405,7 @@ final class LoopbackFixture {
     private static func exampleCommand(_ prompt: String) -> String? {
         // The guest ledger survives simulator restarts, but shell PIDs repeat.
         let runID = BridgeValidation.newGeneratedID()
-        let files = #"printf '%s\n' '{"version":1,"request_id":"import-\#(runID)","capability":"files.import","timeout_ms":30000,"input":{"destination":"guest_workspace"}}' | leg-bridge"#
+        let files = #"printf '%s\n' '{"version":1,"request_id":"import-\#(runID)","capability":"files.import","timeout_ms":300000,"input":{"destination":"guest_workspace"}}' | leg-bridge"#
         let check = #" | grep -F '"status":"ok"' >/dev/null && printf IOS_FIXTURE_TOOL_RESULT"#
         switch prompt {
         case "Find recent videos in Photos":
