@@ -131,6 +131,7 @@ final class BridgeListenerTests: XCTestCase {
 
     private static let exportInput: BridgeJSON = .object(["asset_id": .string("A1"), "destination": .string("guest_workspace")])
     private static let reorderedExportInput: BridgeJSON = .object(["destination": .string("guest_workspace"), "asset_id": .string("A1")])
+    private static let importInput: BridgeJSON = .object(["destination": .string("guest_workspace")])
     private static let searchInput: BridgeJSON = .object([
         "filter": .object(["media_type": .string("video")]), "sort": .string("duration_desc"),
     ])
@@ -610,6 +611,10 @@ final class BridgeListenerTests: XCTestCase {
             frame("photos.search", input, digest: String(repeating: "0", count: 64)),
             // A deadline out of range.
             frame("photos.search", input, timeoutMs: 50),
+            frame("photos.search", input, timeoutMs: 30_001),
+            // Only an export to the Files picker waits for a person.
+            frame("photos.export", Self.exportInput, timeoutMs: 30_001),
+            frame("files.import", Self.importInput, timeoutMs: 300_001),
             // Version 2.
             Data(#"{"version":2,"request_id":"r","nonce":"n","capability":"photos.search","input":\#(encodedInput),"input_sha256":"\#(digest)","timeout_ms":5000}"#.utf8),
             // An unknown field.
@@ -1068,6 +1073,139 @@ final class BridgeListenerTests: XCTestCase {
         host.hold.enteredBackground()
         try await waitUntil("the session was not interrupted") { !host.events.isEmpty }
         XCTAssertEqual(host.events, ["interrupt"])
+    }
+
+    // MARK: A person in the Files picker
+
+    /// A picker that stays open until the test answers it or its request is
+    /// cancelled.
+    private final class OpenPicker: BridgeDocumentPresenter, @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: CheckedContinuation<URL, Error>?
+        private var _closed = false
+
+        var isOpen: Bool { lock.withLock { waiting != nil } }
+        /// Whether the host closed the picker, and not the user.
+        var closedByTheHost: Bool { lock.withLock { _closed } }
+
+        func answer(_ result: Result<URL, Error>) {
+            let continuation = lock.withLock {
+                defer { waiting = nil }
+                return waiting
+            }
+            continuation?.resume(with: result)
+        }
+
+        func pickFileToImport() async throws -> URL {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    lock.withLock { waiting = continuation }
+                }
+            } onCancel: {
+                lock.withLock { _closed = true }
+                answer(.failure(BridgeFailure.cancelled))
+            }
+        }
+
+        func pickExportDirectory() async throws -> URL { try await pickFileToImport() }
+        func startAccessing(_ url: URL) -> Bool { true }
+        func stopAccessing(_ url: URL) {}
+    }
+
+    /// A clock the test moves forward.
+    private final class MovedClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ahead: TimeInterval = 0
+        func advance(_ seconds: TimeInterval) { lock.withLock { ahead += seconds } }
+        func now() -> Date { Date().addingTimeInterval(lock.withLock { ahead }) }
+    }
+
+    /// An import with the longest deadline.
+    private func importFrame() -> Data { frame("files.import", Self.importInput, timeoutMs: 300_000) }
+
+    /// Replaces the listener with one that serves the Files adapter.
+    private func startFilesHost() throws -> (picker: OpenPicker, clock: MovedClock) {
+        let picker = OpenPicker()
+        let clock = MovedClock()
+        listener.beginShutdown()
+        listener.finishShutdown()
+        listener = BridgeListener(generation: 8, adapters: ["files.import": FilesAdapter(presenter: picker)],
+                                  registrar: registrar,
+                                  stagingRoot: root.appendingPathComponent("staging"),
+                                  managedRoot: root.appendingPathComponent("managed"))
+        listener.clock = clock.now
+        try listener.start()
+        return (picker, clock)
+    }
+
+    /// Starts an import and waits until its picker is open.
+    private func openPicker() async throws
+        -> (picker: OpenPicker, clock: MovedClock, answer: Task<BridgeJSON?, Error>) {
+        let (picker, clock) = try startFilesHost()
+        let line = importFrame()
+        let answer = Task { try await self.exchangeInBackground(line) }
+        try await waitUntil("the picker did not open") { picker.isOpen }
+        return (picker, clock, answer)
+    }
+
+    func testAFilePickedAfterTwoMinutesReachesTheGuest() async throws {
+        let file = root.appendingPathComponent("late.txt")
+        try Data("late".utf8).write(to: file)
+        let (picker, clock, answer) = try await openPicker()
+
+        clock.advance(150)
+        // The listener looks at its clock every 0.1 s.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertTrue(picker.isOpen, "the picker closed while the user still looked")
+        picker.answer(.success(file))
+
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "ok", "\(String(describing: reply))")
+        XCTAssertEqual(reply?["result"]?["name"]?.stringValue, "late.txt")
+        XCTAssertFalse(picker.closedByTheHost)
+    }
+
+    func testThePickerClosesAfterFiveMinutes() async throws {
+        let (picker, clock, answer) = try await openPicker()
+
+        clock.advance(300)
+
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "error")
+        XCTAssertEqual(reason(reply), "timeout")
+        try await waitUntil("the picker stayed open") { picker.closedByTheHost && !picker.isOpen }
+    }
+
+    func testAnExportToAPickerMayTakeFiveMinutes() throws {
+        let photo: BridgeJSON = .object(["asset_id": .string("A1"), "destination": .string("files_picker")])
+        let file: BridgeJSON = .object(["copy_id": .string("c0ffee"), "relative_path": .string("c0ffee/a.txt"),
+                                        "destination": .string("files_picker")])
+        for (capability, input) in [("photos.export", photo), ("files.export", file)] {
+            XCTAssertEqual(status(try exchange(frame(capability, input, timeoutMs: 300_000))), "approval_required")
+            XCTAssertEqual(reason(try exchange(frame(capability, input, timeoutMs: 300_001))), "host_protocol_violation")
+        }
+    }
+
+    func testAClosedPickerAnswersAtOnce() async throws {
+        let (picker, _, answer) = try await openPicker()
+
+        picker.answer(.failure(BridgeFailure.cancelled))
+
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "cancelled")
+    }
+
+    /// **Stop** in the chat ends `leg-bridge`, which closes its connection.
+    func testAStoppedGuestClosesThePicker() async throws {
+        let (picker, _) = try startFilesHost()
+        let fd = try connect(to: listener.socketPath)
+        let line = Array(importFrame()) + [0x0A]
+        XCTAssertEqual(write(fd, line, line.count), line.count)
+        try await waitUntil("the picker did not open") { picker.isOpen }
+
+        close(fd)
+
+        try await waitUntil("the picker stayed open") { picker.closedByTheHost && !picker.isOpen }
     }
 
     // MARK: The iSH hook

@@ -47,7 +47,7 @@ use super::adapter::{
     ConnectFailure, ConnectionError, HostAdapter, HostConnection, HostExchange, HostOutcome,
     HostRequest, POLL_INTERVAL, StreamConnection, connect_within, exchange,
 };
-use super::protocol::{self, Sha256, hex, sha256};
+use super::protocol::{self, MAX_TIMEOUT_MS, Sha256, hex, sha256};
 use super::schema::{self, InputSchema, MAX_TRANSFER_BYTES, is_generated_id, is_safe_basename};
 
 /// The largest piece of a file that is read or written at once.
@@ -193,6 +193,9 @@ impl LoopbackHostAdapter {
 
 impl HostAdapter for LoopbackHostAdapter {
     fn dispatch(&mut self, request: &HostRequest, deadline: Instant) -> HostExchange {
+        // The Android host refuses a frame with more than 30 seconds, also
+        // for a picker, so a longer request ends after that time.
+        let deadline = deadline.min(Instant::now() + Duration::from_millis(MAX_TIMEOUT_MS));
         match self.carry(request, deadline) {
             Ok(outcome) => HostExchange {
                 outcome,

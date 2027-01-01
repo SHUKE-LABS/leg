@@ -47,7 +47,7 @@ answer's `status` carries the outcome.
 | `capability` | yes | One of the capability names below. |
 | `input` | yes | A JSON object with the fields the capability accepts. |
 | `approval_token` | no | The token an earlier answer issued, replayed to redeem an approval. |
-| `timeout_ms` | no | The deadline, between 100 and 30000 milliseconds. The default is 5000. |
+| `timeout_ms` | no | The deadline, between 100 and 30000 milliseconds, or up to 300000 for a request that [opens a file picker](#cancellation-and-the-deadline). The default is 5000. |
 
 A request carries **no other field**. A request never carries shell source,
 native code, or a host filesystem path: the input is a JSON object whose
@@ -405,9 +405,9 @@ the last row only names the platforms this slice cannot serve.
 On iOS, `LEG_BRIDGE_HOST_SOCKET` is the reserved guest name
 `/run/leghost-bridge.sock`. The vendored iSH hook maps that fake socket inode
 to a private per-session Unix socket below the app-owned socket root; the
-guest cannot select the host endpoint. The host accepts one bounded request per connection
-and waits at most 30 s. All iOS capabilities use this same listener and its
-approval ledger.
+guest cannot select the host endpoint. The host accepts one bounded request per
+connection and waits at most 30 s, or 5 minutes for a file picker. All iOS
+capabilities use this same listener and its approval ledger.
 
 ### The envelope
 
@@ -446,6 +446,16 @@ looks at the clock and at the interrupt flag, and writes again, so a cancelled
 request ends within that interval rather than at the deadline. In both cases
 it closes the connection, so the host sees the end of the exchange and can stop
 the work it started.
+
+The deadline is there for work that hangs, not for a person who is choosing.
+So `files.import`, `files.export`, and `photos.export` with the destination
+`files_picker` may ask for up to 300000 ms (5 minutes), and every other request
+for up to 30000. The time covers the choice and the copy after it. The default
+is 5000 for these requests too, so give `timeout_ms`, and give the command that
+runs `leg-bridge` more time than that: the `bash` tool stops a command after
+120 seconds by default. Another request that arrives in the meantime waits for
+the state lock, until its own deadline. Only the iOS host uses the longer limit.
+On Android a request ends 30 seconds after it goes out, whatever it asked for.
 
 The deadline starts when the bridge accepts the request, so it also covers the
 wait for the state lock and the write of the ledger. The bridge takes that time
@@ -598,8 +608,8 @@ the staging root at the next start, and its socket directory by the sweep.
 **One exchange per connection.** The listener reads one request line of at
 most 64 KiB within 5 s and writes at most one reply line. The request must be
 a version 1 HostRequest with no unknown field, no duplicate name, only I-JSON
-numbers, a `timeout_ms` of 100–30000, and an `input_sha256` equal to the
-digest the host recomputes; anything else is `error`/`host_protocol_violation`
+numbers, a `timeout_ms` of 100–30000 (100–300000 for a request that opens a
+file picker), and an `input_sha256` equal to the digest the host recomputes; anything else is `error`/`host_protocol_violation`
 when the frame names a printable request id and nonce, and the connection is
 closed without a reply otherwise (the bridge reports `host_crashed`). No
 refusal reaches an adapter. Work stops a small part before the request
@@ -754,7 +764,7 @@ reaches the host.
 | Item count | 100 |
 | Path | 256 bytes |
 | Request id | 128 characters |
-| Deadline | 100 ms … 30 s, 5 s by default |
+| Deadline | 100 ms … 30 s, or 5 minutes for a file picker on iOS; 5 s by default |
 | Approval lifetime | 10 minutes |
 | Ledger | 64 request ids, 32 approval bindings, 128 KiB on disk |
 
