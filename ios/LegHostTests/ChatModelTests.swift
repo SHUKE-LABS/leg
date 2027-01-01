@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import LegHost
 
@@ -8,17 +9,25 @@ final class ChatModelTests: XCTestCase {
     private var defaults: UserDefaults!
     private var chat: ChatModel!
     private var restarts = 0
+    private var photos: SentPhotoStore!
 
     override func setUp() async throws {
         let suite = "ChatModelTests"
         UserDefaults().removePersistentDomain(forName: suite)
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         guest = FakeSessions()
+        photos = SentPhotoStore(root: FileManager.default.temporaryDirectory
+            .appendingPathComponent("ChatModelTests-\(UUID().uuidString)", isDirectory: true))
         chat = makeChat()
     }
 
+    override func tearDown() async throws {
+        allowWrites(true)
+        try? FileManager.default.removeItem(at: photos.root)
+    }
+
     private func makeChat() -> ChatModel {
-        let chat = ChatModel(sessions: guest, defaults: defaults, retryDelay: 0.01)
+        let chat = ChatModel(sessions: guest, defaults: defaults, photos: photos, retryDelay: 0.01)
         chat.restartGuest = { [weak self] in self?.restarts += 1 }
         return chat
     }
@@ -166,6 +175,184 @@ final class ChatModelTests: XCTestCase {
         XCTAssertEqual(guest.attachmentIDs, [["image-1"], [], ["image-2"]])
         XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0, nil])
         XCTAssertEqual(guest.uploads, [png, png])
+    }
+
+    // MARK: - What a sent message shows
+
+    func testASentPhotoShowsInEveryStateAndAfterARestart() async throws {
+        chat.preview = photo("cat.png", width: 10)
+        send("Look")
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png", "the waiting message has no photo")
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.exchanges.last?.state == .running }
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png", "the running message has no photo")
+        try await endTurn([photoTurn(0, "Look")])
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png", "the recorded message has no photo")
+
+        try await relaunch(turns: 1)
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+        XCTAssertEqual(width(chat.exchanges.last), 10)
+        XCTAssertEqual(chat.exchanges.last?.attachment?.spoken, "Photo, cat.png")
+    }
+
+    func testTwoPhotosOfOneLengthAndPromptStayApart() async throws {
+        try await sendPhoto("one.png", width: 10, recorded: [photoTurn(0, "Look")])
+        try await sendPhoto("two.png", width: 20, recorded: [photoTurn(0, "Look"), photoTurn(1, "Look")])
+        try await relaunch(turns: 2)
+        XCTAssertEqual(chat.exchanges.map { name($0) }, ["one.png", "two.png"])
+        XCTAssertEqual(chat.exchanges.map { width($0) }, [10, 20])
+
+        chat.startNewConversation()
+        guest.turns = []
+        try await sendPhoto("three.png", width: 30, recorded: [photoTurn(0, "Look")])
+        try await relaunch(turns: 1)
+        XCTAssertEqual(chat.exchanges.map { name($0) }, ["three.png"])
+        XCTAssertEqual(photos.photo(in: "s-1", after: nil)?.name, "one.png", "another conversation lost its photo")
+    }
+
+    func testThePhotosFollowTheIDOfTheSession() async throws {
+        chat.preview = photo("cat.png", width: 10)
+        try await startTurn("Look")
+        // The app ends before it sees the new id.
+        guest.renamed = ["s-1": "sess-9"]
+        guest.cut()
+        guest.turns = [photoTurn(0, "Look")]
+        try await relaunch(turns: 1)
+        XCTAssertEqual(chat.sessionID, "sess-9")
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+        XCTAssertNil(photos.photo(in: "s-1", after: nil))
+    }
+
+    func testAMoveThatFailsKeepsTheOldID() async throws {
+        try await sendPhoto("cat.png", width: 10, recorded: [photoTurn(0, "Look")])
+        guest.renamed = ["s-1": "sess-9"]
+        allowWrites(false)
+        try await relaunch(turns: 1)
+        XCTAssertEqual(chat.sessionID, "s-1")
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+        allowWrites(true)
+        try await relaunch(turns: 1)
+        XCTAssertEqual(chat.sessionID, "sess-9")
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+    }
+
+    func testAPhotoWithoutItsRecordHasNoName() async throws {
+        guest.turns = [photoTurn(0, "Look")]
+        defaults.set("s-1", forKey: ChatModel.sessionKey)
+        try await relaunch(turns: 1)
+        XCTAssertEqual(chat.exchanges.last?.attachment, .photo(name: nil, thumbnail: nil))
+        XCTAssertEqual(chat.exchanges.last?.attachment?.spoken, "Photo")
+
+        try photos.set(SentPhoto(name: "other.png", mediaType: "image/png", byteLength: 1, thumbnail: nil),
+                       in: "s-1", after: nil)
+        try await relaunch(turns: 1)
+        XCTAssertEqual(chat.exchanges.last?.attachment, .photo(name: nil, thumbnail: nil), "another photo is shown")
+    }
+
+    func testAPhotoIsNotSentWithoutItsRecord() async throws {
+        try Data().write(to: photos.root)
+        chat.hostChanged(isRunning: true)
+        chat.preview = photo("cat.png", width: 10)
+        send("Look")
+        try await waitUntil { self.chat.inputError != nil }
+        XCTAssertTrue(chat.inputError?.contains("photo_record_failed") == true)
+        XCTAssertEqual(chat.draft, "Look")
+        XCTAssertEqual(chat.preview?.label, "cat.png")
+        XCTAssertTrue(guest.uploads.isEmpty)
+        XCTAssertTrue(guest.submits.isEmpty)
+
+        try FileManager.default.removeItem(at: photos.root)
+        chat.send()
+        try await waitUntil { self.chat.exchanges.last?.state == .running }
+        try await endTurn([photoTurn(0, "Look")])
+        try await relaunch(turns: 1)
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+    }
+
+    func testARetryAfterARestartKeepsThePhoto() async throws {
+        let failed = photoTurn(0, "Look", "failed")
+        try await sendPhoto("cat.png", width: 10, recorded: [failed])
+        try await relaunch(turns: 1)
+        chat.retry()
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+        try await waitUntil { self.guest.submits.count == 2 && self.chat.exchanges.last?.state == .running }
+        XCTAssertEqual(guest.submits.last?.retryTurnIndex, 0)
+        XCTAssertEqual(guest.uploads.count, 1, "the guest has the photo")
+        try await endTurn([failed, photoTurn(1, "Look")])
+        try await relaunch(turns: 1)
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+        XCTAssertEqual(width(chat.exchanges.last), 10)
+    }
+
+    func testARetryIsNotSentWithoutItsRecord() async throws {
+        try await sendPhoto("cat.png", width: 10, recorded: [photoTurn(0, "Look", "failed")])
+        allowWrites(false)
+        chat.draft = "new"
+        chat.retry()
+        try await waitUntil { !self.chat.isBusy }
+        XCTAssertEqual(chat.exchanges.last?.state,
+                       .failed(.init(cause: .other, raw: "400 photo_record_failed")))
+        XCTAssertEqual(chat.exchanges.last?.canRetry, true)
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+        XCTAssertEqual(chat.draft, "new")
+        XCTAssertEqual(guest.submits.count, 1)
+    }
+
+    func testARefusedRetryWithoutThePhotoDoesNotSendTheTextAlone() async throws {
+        try await sendPhoto("cat.png", width: 10, recorded: [photoTurn(0, "Look", "failed")])
+        try await relaunch(turns: 1)
+        guest.submitError = .api(status: 409, code: "retry_unavailable")
+        chat.draft = "new"
+        chat.retry()
+        try await waitUntil { self.guest.submits.count == 2 && !self.chat.isBusy }
+        XCTAssertEqual(chat.exchanges.last?.state,
+                       .failed(.init(cause: .photoUnavailable, raw: "photo_unavailable")))
+        XCTAssertEqual(chat.exchanges.last?.canRetry, true)
+        XCTAssertEqual(name(chat.exchanges.last), "cat.png")
+        XCTAssertEqual(chat.draft, "new")
+        XCTAssertEqual(guest.uploads.count, 1)
+        XCTAssertEqual(guest.submits.map(\.retryTurnIndex), [nil, 0], "the text was sent without its photo")
+    }
+
+    func testASentFileShowsItsNameInsteadOfItsPath() async throws {
+        chat.publishFile = { _, _, _ in }
+        chat.preview = .file(Data([42]), "test.txt", "abc")
+        send("Inspect")
+        let prompt = try XCTUnwrap(chat.exchanges.last?.prompt)
+        XCTAssertEqual(chat.exchanges.last?.attachment, .file(name: "test.txt"))
+        XCTAssertEqual(chat.exchanges.last?.text, "Inspect")
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.exchanges.last?.state == .running }
+        XCTAssertEqual(chat.exchanges.last?.attachment, .file(name: "test.txt"))
+        try await endTurn([turn(0, prompt, "succeeded")])
+        try await relaunch(turns: 1)
+        XCTAssertEqual(chat.exchanges.last?.attachment, .file(name: "test.txt"))
+        XCTAssertEqual(chat.exchanges.last?.text, "Inspect")
+    }
+
+    func testOnlyTheLineOfTheAppNamesAFile() {
+        let path = "/root/.local/share/leg/bridge/abc/test.txt"
+        XCTAssertEqual(ChatAttachment.managedFile(in: "读\n文件：\(path)")?.name, "test.txt")
+        for prompt in ["File: \(path)", "Read\nplease cat \(path)", "Read\nFile: \(path)\nnow", "Read\nFile: \(path)/x",
+                       "Read\nFile: /root/test.txt", "hello"] {
+            XCTAssertNil(ChatAttachment.managedFile(in: prompt), prompt)
+        }
+    }
+
+    func testPastedTextIsMarkedAndATextIsNot() async throws {
+        chat.paste("words")
+        try await startTurn("Read")
+        XCTAssertEqual(chat.exchanges.last?.attachment, .pastedText)
+        XCTAssertEqual(chat.exchanges.last?.text, "Read\nwords")
+        try await endTurn([turn(0, "Read\nwords", "succeeded")])
+        XCTAssertEqual(chat.exchanges.last?.attachment, .pastedText)
+
+        send("hello")
+        try await waitUntil { self.guest.submits.count == 2 && self.chat.exchanges.last?.state == .running }
+        XCTAssertNil(chat.exchanges.last?.attachment)
+        XCTAssertEqual(chat.exchanges.last?.text, "hello")
+        try await endTurn([turn(0, "Read\nwords", "succeeded"), turn(1, "hello", "succeeded")])
+        XCTAssertNil(chat.exchanges.last?.attachment)
     }
 
     func testAnEmptyDraftIsNotSent() {
@@ -575,6 +762,68 @@ final class ChatModelTests: XCTestCase {
         chat.send()
     }
 
+    /// A photo of one length, whatever its name and width are.
+    private func photo(_ name: String, width: CGFloat) -> ChatPreview {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: 5), format: format).image {
+            $0.fill(CGRect(x: 0, y: 0, width: width, height: 5))
+        }
+        return .image(Data(repeating: UInt8(width), count: 100), "image/png", name, thumbnail: image)
+    }
+
+    private func photoTurn(_ index: Int, _ prompt: String, _ outcome: String = "succeeded") -> [String: Any] {
+        let source: [String: Any] = ["type": "attachment", "media_type": "image/png", "byte_len": 100]
+        return turn(index, prompt, outcome, extra: [
+            "content": [["type": "text", "text": prompt], ["type": "image", "source": source]]])
+    }
+
+    private func name(_ exchange: ChatExchange?) -> String? {
+        guard case .photo(let name, _)? = exchange?.attachment else { return nil }
+        return name
+    }
+
+    private func width(_ exchange: ChatExchange?) -> CGFloat? {
+        guard case .photo(_, let image)? = exchange?.attachment else { return nil }
+        return image?.size.width
+    }
+
+    private func sendPhoto(_ name: String, width: CGFloat, recorded turns: [[String: Any]]) async throws {
+        chat.hostChanged(isRunning: true)
+        chat.preview = photo(name, width: width)
+        let count = guest.submits.count
+        send("Look")
+        try await waitUntil { self.guest.submits.count == count + 1 && self.chat.exchanges.last?.state == .running }
+        try await endTurn(turns)
+    }
+
+    /// Ends the turn that runs, with what the guest recorded.
+    private func endTurn(_ turns: [[String: Any]]) async throws {
+        let count = guest.submits.count
+        try await waitUntil { self.guest.follows.count == count }
+        guest.turns = turns
+        guest.end("succeeded")
+        try await waitUntil { !self.chat.isBusy }
+    }
+
+    /// Starts the app again with what it and the guest kept.
+    private func relaunch(turns count: Int) async throws {
+        chat.hostChanged(isRunning: false)
+        chat = makeChat()
+        chat.hostChanged(isRunning: true)
+        try await waitUntil { self.chat.isConnected && self.chat.exchanges.count == count }
+    }
+
+    /// Whether the records of the photos can be changed.
+    private func allowWrites(_ allowed: Bool) {
+        let files = FileManager.default
+        let paths = [photos.root.path] + (files.subpaths(atPath: photos.root.path) ?? [])
+            .filter { !$0.hasSuffix(".json") }.map { photos.root.path + "/" + $0 }
+        for path in paths {
+            try? files.setAttributes([.posixPermissions: allowed ? 0o755 : 0o555], ofItemAtPath: path)
+        }
+    }
+
     private func startTurn(_ prompt: String) async throws {
         chat.hostChanged(isRunning: true)
         send(prompt)
@@ -625,6 +874,8 @@ private final class FakeSessions: ChatSessions {
     var active: [String: Any]?
     var runState = "idle"
     var missing: Set<String> = []
+    /// The new ids of sessions, which the guest also finds by the old ones.
+    var renamed: [String: String] = [:]
     /// What the guest lists.
     var listed: [GuestSession] = []
     var listError: GuestSessionError?
@@ -750,7 +1001,7 @@ private final class FakeSessions: ChatSessions {
     }
 
     private func snapshot(_ id: String) throws -> GuestSessionSnapshot {
-        var json: [String: Any] = ["session": session(id), "cursor": cursor, "recovery_required": false,
+        var json: [String: Any] = ["session": session(renamed[id] ?? id), "cursor": cursor, "recovery_required": false,
                                    "next_request_id": submits.count + 1]
         json["active"] = active
         json["last_submission"] = lastSubmission

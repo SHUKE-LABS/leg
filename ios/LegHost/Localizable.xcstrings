@@ -151,6 +151,16 @@
         }
       }
     },
+    "Attach it again to send this message." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请重新附上照片再发送此消息。"
+          }
+        }
+      }
+    },
     "Base URL" : {
       "localizations" : {
         "zh-Hans" : {
@@ -477,6 +487,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "文件"
+          }
+        }
+      }
+    },
+    "File, %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件，%@"
           }
         }
       }
@@ -861,6 +881,16 @@
         }
       }
     },
+    "Pasted text" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粘贴的文本"
+          }
+        }
+      }
+    },
     "Pasted text is too long. The message must fit in 64 KiB." : {
       "localizations" : {
         "zh-Hans" : {
@@ -877,6 +907,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "照片"
+          }
+        }
+      }
+    },
+    "Photo, %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片，%@"
           }
         }
       }
@@ -1507,6 +1547,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无法读取照片。若照片存储在 iCloud 中，请在“照片”中打开并下载，再重新选择。"
+          }
+        }
+      }
+    },
+    "The photo is no longer available." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片已不可用。"
           }
         }
       }
