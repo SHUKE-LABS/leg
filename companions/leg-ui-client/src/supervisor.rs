@@ -1207,11 +1207,22 @@ fn startup_failure(
     Ok(child_code)
 }
 
+/// Reports why the native's identity could not be captured. An exiting macOS
+/// process loses its process information shortly before `waitpid` can reap it,
+/// so a child that looks live gets `STARTUP_GRACE` to finish its exit. Only a
+/// child that outlives that grace is killed as an identity failure.
 fn identity_capture_failure(child: &mut Child) -> (i32, String) {
-    if let Ok(Some(status)) = child.try_wait() {
-        let stderr = child.stderr.take().expect("leg stderr is piped");
-        let stderr = drain_capped(stderr, crate::client::MAX_DIAGNOSTIC_BYTES);
-        return startup_exit_diagnostic(status, &stderr);
+    let deadline = Instant::now() + STARTUP_GRACE;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr = child.stderr.take().expect("leg stderr is piped");
+            let stderr = drain_capped(stderr, crate::client::MAX_DIAGNOSTIC_BYTES);
+            return startup_exit_diagnostic(status, &stderr);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(STARTUP_POLL);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1455,6 +1466,32 @@ mod tests {
         )));
         assert!(message.contains("fixture startup failure"));
         assert!(message.ends_with('…'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exiting_child_identity_failure_reports_its_startup_diagnostic() {
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "printf 'fixture startup failure' >&2; sleep 0.05; exit 1",
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start exiting identity fixture");
+
+        let (code, message) = identity_capture_failure(&mut child);
+
+        let status = child.wait().expect("read the reaped fixture status");
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(code, 1);
+        assert!(
+            message.contains(&format!(
+                "supervisor exited before startup (Some({status:?}))"
+            )),
+            "{message}"
+        );
+        assert!(message.contains("fixture startup failure"), "{message}");
     }
 
     #[cfg(unix)]
