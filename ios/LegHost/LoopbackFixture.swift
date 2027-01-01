@@ -376,6 +376,20 @@ final class LoopbackFixture {
         // The reply ends with the connection, so it has no length.
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
         let start = messageStart() + textDelta(Self.chatParts[0])
+        #if DEBUG
+        // Register before sending the first part. The slow-start test releases
+        // the rest after inspecting the streaming controls, even on a busy Mac.
+        if ProcessInfo.processInfo.arguments.contains("-leghost-slow-start"), prompt == "hello there" {
+            let end = textDelta(Self.chatParts[1]) + messageEnd()
+            Task { @MainActor in
+                let hold = SlowStartHold(name: "com.shukelabs.leg.chat.resume")
+                connection.send(content: Data((head + start).utf8), completion: .contentProcessed { _ in })
+                guard (try? await hold.wait()) == true else { return connection.cancel() }
+                connection.send(content: Data(end.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+            return
+        }
+        #endif
         connection.send(content: Data((head + start).utf8), completion: .contentProcessed { _ in })
         guard !prompt.contains("hold") else { return }
         queue.asyncAfter(deadline: .now() + Self.chatPartDelay) { [weak self] in

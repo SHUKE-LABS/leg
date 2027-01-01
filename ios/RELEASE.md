@@ -25,6 +25,9 @@ output and logs.
 
 ## Build and upload
 
+CI does not run the iOS jobs on a push to `main`. Before a build, run them there
+with `gh workflow run ci.yml --ref main` and wait for the result.
+
 ```
 git clone https://github.com/SHUKE-LABS/leg.git && cd leg
 export LEGHOST_TEAM_ID=<team-id> LEGHOST_PROFILE='<profile name>'

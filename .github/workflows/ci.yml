@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Runs the mobile jobs on the chosen ref too, for a check of main before a
+  # TestFlight build.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
@@ -33,8 +36,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          run_all() {
-            printf 'run_ios=true\nrun_android=true\n' >>"${GITHUB_OUTPUT}"
+          # A push to main starts no iOS job: its pull request ran them, and the
+          # few simulator runners serve the open pull requests.
+          run_unfiltered() {
+            if [[ "${EVENT_NAME}" == "push" ]]; then
+              printf 'run_ios=false\nrun_android=true\n' >>"${GITHUB_OUTPUT}"
+            else
+              printf 'run_ios=true\nrun_android=true\n' >>"${GITHUB_OUTPUT}"
+            fi
           }
 
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
@@ -45,34 +54,41 @@ jobs:
             base="${PUSH_BEFORE_SHA}"
             head="${PUSH_HEAD_SHA}"
             range_operator=".."
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "manual run; running the mobile jobs"
+            run_unfiltered
+            exit 0
           else
             echo "::warning::unexpected event ${EVENT_NAME}; running the mobile jobs"
-            run_all
+            run_unfiltered
             exit 0
           fi
 
           if [[ -z "${base}" || -z "${head}" || "${base}" =~ ^0+$ || "${head}" =~ ^0+$ ]]; then
-            echo "::warning::missing or zero event SHA; running the mobile jobs"
-            run_all
+            echo "::warning::missing or zero event SHA; not filtering the mobile jobs by path"
+            run_unfiltered
             exit 0
           fi
 
           if ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1 \
             || ! git rev-parse --verify "${head}^{commit}" >/dev/null 2>&1; then
-            echo "::warning::event SHA is not available locally; running the mobile jobs"
-            run_all
+            echo "::warning::event SHA is not available locally; not filtering the mobile jobs by path"
+            run_unfiltered
             exit 0
           fi
 
           if ! changed_files="$(git diff --no-renames --name-only "${base}${range_operator}${head}")"; then
-            echo "::warning::cannot resolve the event diff; running the mobile jobs"
-            run_all
+            echo "::warning::cannot resolve the event diff; not filtering the mobile jobs by path"
+            run_unfiltered
             exit 0
           fi
 
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            echo "push; skipping iOS jobs"
+            echo "run_ios=false" >>"${GITHUB_OUTPUT}"
           # No job, test, or app target reads these three guides. They are named
           # because some other .md files under ios/ are bundled into the app.
-          if grep -Pq '^(ios/(?!(README|RELEASE|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
+          elif grep -Pq '^(ios/(?!(README|RELEASE|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
             echo "iOS-affecting paths changed; running iOS jobs"
             echo "run_ios=true" >>"${GITHUB_OUTPUT}"
           else
@@ -642,14 +658,6 @@ jobs:
   ios-shortcut-bridge:
     needs: [change-detection]
     if: ${{ needs.change-detection.outputs.run_ios == 'true' }}
-    # One runner serves every iOS job, so a newer main run replaces this job of
-    # an older one, waiting or running. A red iOS job on main may therefore come
-    # from any commit since the last main run that finished that job. The group
-    # of a pull request job holds only its own run; the workflow-level group
-    # replaces those runs.
-    concurrency:
-      group: ios-shortcut-bridge-${{ github.event_name == 'push' && github.ref || github.run_id }}
-      cancel-in-progress: true
     # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
     # simulator. A pull request from another repository keeps the hosted image:
     # a fork can edit this workflow, so it must not reach the organization's
@@ -777,10 +785,6 @@ jobs:
   ios-bridge-lifecycle:
     needs: [change-detection]
     if: ${{ needs.change-detection.outputs.run_ios == 'true' }}
-    # As for ios-shortcut-bridge, with one group per shard.
-    concurrency:
-      group: ios-bridge-lifecycle-${{ matrix.shard }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
-      cancel-in-progress: true
     # The host tests, and the bridge UI tests in shards of one simulator boot
     # per test (see ios/tests/run-fixture-tests.sh).
     # The simulator runners carry the Xcode 27.3 toolchain and the iOS 27.3
@@ -969,12 +973,25 @@ jobs:
           read -r -a tests <<<"${TESTS}"
           if [[ "${{ matrix.shard }}" == ui-chat-actions ]]; then
             # Seed On My iPhone on this disposable simulator before its first reboot.
-            group="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" com.apple.DocumentsApp \
-              group.com.apple.FileProvider.LocalStorage)"
-            test -d "${group:?Missing Files group container}"
-            storage="$group/File Provider Storage"
-            mkdir -p "$storage"
-            printf 'chat document' >"$storage/Example.txt"
+            # Files does not expose the local provider's group via get_app_container.
+            python3 - "${CREATED_SIMULATOR_UDID:?}" <<'PY'
+          import json, plistlib, subprocess, sys
+          from pathlib import Path
+
+          devices = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
+          device, = [d for runtime in devices.values() for d in runtime if d["udid"] == sys.argv[1]]
+          groups = Path(device["dataPath"]) / "Containers/Shared/AppGroup"
+          identifiers = {
+              path.parent: plistlib.loads(path.read_bytes()).get("MCMMetadataIdentifier")
+              for path in groups.glob("*/.com.apple.mobile_container_manager.metadata.plist")
+          }
+          matches = [p for p, name in identifiers.items() if name == "group.com.apple.FileProvider.LocalStorage"]
+          if len(matches) != 1:
+              sys.exit(f"Expected one local Files provider in {groups}, found groups {list(identifiers.values())}")
+          storage = matches[0] / "File Provider Storage"
+          storage.mkdir(exist_ok=True)
+          (storage / "Example.txt").write_bytes(b"chat document")
+          PY
             export CHAT_ACTION_RESULTS="$PWD/build/chat-actions"
           fi
           ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" \

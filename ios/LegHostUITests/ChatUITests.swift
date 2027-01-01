@@ -37,6 +37,7 @@ final class ChatUITests: XCTestCase {
         XCTAssertFalse(reply("second part").exists, "the reply came in one piece")
         XCTAssertTrue(app.buttons["chat-stop"].exists)
         XCTAssertFalse(app.staticTexts["chat-starting"].exists)
+        XCTAssertEqual(notify_post("com.shukelabs.leg.chat.resume"), 0, "the second part was not released")
         XCTAssertTrue(reply("first part. Here is the second part").waitForExistence(timeout: turnTimeout))
         XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: turnTimeout), "the turn did not end")
 
@@ -478,6 +479,10 @@ final class ChatUITests: XCTestCase {
                 // picture shows both of its lines whole.
                 if issue.auditType == .textClipped,
                    ["chat-title", "chat-error-hint"].contains(element.identifier) { return true }
+                // At XXXL the Chinese examples are reported clipped even
+                // though empty-zh-Hans shows both labels in full.
+                if issue.auditType == .textClipped, name == "empty-zh-Hans",
+                   ["example-files", "example-videos"].contains(element.identifier) { return true }
                 issues.append("\(issue.compactDescription): \(element.debugDescription.prefix(200))")
                 return true
             }
