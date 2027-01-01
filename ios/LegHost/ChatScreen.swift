@@ -460,15 +460,42 @@ private struct ChatExchangeView: View {
         HStack(spacing: 0) {
             // The bubble leaves 18 percent of the row free.
             Spacer(minLength: 56)
-            Text(exchange.prompt)
-                .font(.body)
-                .lineSpacing(3)
-                .foregroundStyle(Color.white)
-                .textSelection(.enabled)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 11)
-                .background(ChatColor.green, in: ChatBubble())
+            if let attachment = exchange.attachment {
+                bubble(VStack(alignment: .leading, spacing: 8) {
+                    attached(attachment)
+                    if !exchange.text.isEmpty { Text(exchange.text) }
+                })
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel([attachment.spoken, exchange.text].filter { !$0.isEmpty }.joined(separator: ", "))
+                .accessibilityAddTraits(.isStaticText)
                 .accessibilityIdentifier("chat-prompt")
+            } else {
+                bubble(Text(exchange.prompt)).accessibilityIdentifier("chat-prompt")
+            }
+        }
+    }
+
+    private func bubble(_ content: some View) -> some View {
+        content
+            .font(.body)
+            .lineSpacing(3)
+            .foregroundStyle(Color.white)
+            .textSelection(.enabled)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 11)
+            .background(ChatColor.green, in: ChatBubble())
+    }
+
+    @ViewBuilder
+    private func attached(_ attachment: ChatAttachment) -> some View {
+        switch attachment {
+        case .photo(_, let image?):
+            Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: 96, maxHeight: 96)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        case .photo(let name?, nil): Label(name, systemImage: "photo")
+        case .photo(nil, nil): Label("Photo", systemImage: "photo")
+        case .file(let name): Label(name, systemImage: "doc")
+        case .pastedText: Label("Pasted text", systemImage: "doc.on.clipboard")
         }
     }
 }

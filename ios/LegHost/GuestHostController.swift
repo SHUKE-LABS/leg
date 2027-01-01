@@ -1412,7 +1412,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// so a retry after that leaves the root and the request alone.
     private func resetGuestRootIfRequested() throws {
         guard state.boots == 0 else { return }
-        try GuestReset.perform(roots: Self.rootsDirectory(), forced: options.resetGuest)
+        try GuestReset.perform(roots: Self.rootsDirectory(), sentPhotos: SentPhotoStore.standard.root,
+                               forced: options.resetGuest)
     }
 
     /// Opens the durable ledger of the requests the fixture accepts.
