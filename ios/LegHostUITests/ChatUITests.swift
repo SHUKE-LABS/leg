@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 import notify
 
@@ -226,20 +227,37 @@ final class ChatUITests: XCTestCase {
         let preview = app.otherElements["QLPreviewControllerView"].firstMatch
         requireSheet(preview)
         let play = app.buttons["Play"].firstMatch
-        let pause = app.buttons["Pause"].firstMatch
-        // Quick Look may autoplay or hide its controls.
-        if pause.waitForExistence(timeout: 3) { return }
-        if !play.exists {
+        if !play.waitForExistence(timeout: 3) {
             preview.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
-            if pause.waitForExistence(timeout: 2) { return }
         }
-        if play.waitForExistence(timeout: 5) {
-            play.tap()
-            if pause.waitForExistence(timeout: 5) { return }
+        requireSheet(play)
+        play.tap()
+
+        // Quick Look can keep reporting Play and 0:00 during playback.
+        // Let the controls fade before comparing the clock in the clip.
+        Thread.sleep(forTimeInterval: 5)
+        if let first = videoClock() {
+            let deadline = Date().addingTimeInterval(10)
+            repeat {
+                Thread.sleep(forTimeInterval: 2)
+                if let current = videoClock(), current != first { return }
+            } while Date() < deadline
         }
-        attachScreenshot("Missing playback controls")
+        attachScreenshot("Video clock did not advance")
         add(XCTAttachment(string: app.debugDescription))
-        XCTFail("Quick Look did not show a playing video.")
+        XCTFail("Quick Look did not show the video clock advancing.")
+    }
+
+    private func videoClock() -> Data? {
+        guard let screen = app.screenshot().image.cgImage else { return nil }
+        // The 160 x 96 fixture is aspect-fitted and centered. Its seconds
+        // and milliseconds occupy x=50...100, y=5...17 in the source.
+        let scale = min(CGFloat(screen.width) / 160, CGFloat(screen.height) / 96)
+        let clock = CGRect(x: CGFloat(screen.width) / 2 - 30 * scale,
+                           y: CGFloat(screen.height) / 2 - 43 * scale,
+                           width: 50 * scale, height: 12 * scale)
+        guard let crop = screen.cropping(to: clock.integral) else { return nil }
+        return UIImage(cgImage: crop).pngData()
     }
 
     func testChatManagedImage() {
