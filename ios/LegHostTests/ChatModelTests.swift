@@ -212,6 +212,37 @@ final class ChatModelTests: XCTestCase {
         XCTAssertEqual(tool.outputText, "notes.txt\nb\n")
     }
 
+    func testTheRowOfABridgeResponseShowsNoJSON() {
+        let responses = [
+            #"{"version":1,"request_id":"r-1","status":"ok","result":{"assets":[]},"error":null}"#,
+            #"{"version":1,"request_id":"r-1","status":"approval_required","result":{"approval_token":"t"},"error":null}"#,
+            #"{"version":1,"request_id":"r-1","status":"error","result":null,"error":{"reason":"timeout"}}"#,
+        ]
+        for response in responses {
+            for tool in commands(printing: response + "\n") {
+                XCTAssertNil(tool.summary, response)
+                XCTAssertEqual(tool.title, "Ran a command")
+                XCTAssertEqual(tool.outputText, response + "\n")
+            }
+        }
+    }
+
+    func testTheRowOfOtherOutputShowsItsFirstLine() {
+        let response = #"{"version":1,"request_id":"r-1","status":"ok","result":{},"error":null}"#
+        let lines = [
+            "notes.txt",
+            #"{"request_id":"r-1","status":"ok"}"#,
+            #"{"version":1,"status":"ok"}"#,
+            #"{"version":1,"request_id":"r-1"}"#,
+            #"["version","request_id","status"]"#,
+        ]
+        for line in lines {
+            for tool in commands(printing: "\n\(line)\n\(response)\n") {
+                XCTAssertEqual(tool.summary, line)
+            }
+        }
+    }
+
     // MARK: - Connection
 
     func testALostConnectionContinuesAfterTheLastEvent() async throws {
@@ -529,6 +560,15 @@ final class ChatModelTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// A command that ended, with its output as the stream sends it and as the guest records it.
+    private func commands(printing stdout: String) -> [ChatTool] {
+        let live = BridgeJSON.object(["stdout": .string(stdout), "stderr": .string("")])
+        let recorded = BridgeJSON.string(String(decoding: BridgeCanonicalJSON.encode(live), as: UTF8.self))
+        return [live, recorded].map {
+            ChatTool(id: "t1", name: "bash", input: .null, status: .completed, output: $0)
+        }
+    }
 
     private func send(_ prompt: String) {
         chat.draft = prompt

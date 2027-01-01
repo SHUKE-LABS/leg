@@ -28,6 +28,9 @@ output and logs.
 CI does not run the iOS jobs on a push to `main`. Before a build, run them there
 with `gh workflow run ci.yml --ref main` and wait for the result.
 
+Before an upload, the build has to pass the
+[trial](#trial-before-the-upload).
+
 ```
 git clone https://github.com/SHUKE-LABS/leg.git && cd leg
 export LEGHOST_TEAM_ID=<team-id> LEGHOST_PROFILE='<profile name>'
@@ -79,6 +82,55 @@ v0.54.0 to v0.66.0 and added `leg-web` to it. Measured on the app in the
 | Files of the app | 12,633,600 bytes | 14,752,219 bytes | +2.1 MB |
 | The same, as a zip | 9,159,248 bytes | 11,253,488 bytes | +2.1 MB |
 
+## Trial before the upload
+
+Earlier builds passed every check and still failed the first person who tried
+them. So each build is first used the way a new user would use it, in the
+simulator. **A build that fails a step is not uploaded.** A step also fails when
+it gives the right result but a new user would not know what to do next. File a
+ticket for it, and start the whole trial again on the build with the fix.
+
+Use a Release build of the commit to upload, and a real provider by host name,
+not a local server. Never open the terminal.
+
+Prepare a simulator with at least two videos of different length and a photo
+(`xcrun simctl addmedia <device> <file>...`), a file in **On My iPhone**, and one
+Shortcut that returns a result, made in its Shortcuts app. On a simulator that
+had Leg before, uninstall it and run `xcrun simctl keychain <device> reset`: an
+uninstall keeps the saved provider, and the setup form then does not open.
+
+| Step | Expected |
+| --- | --- |
+| Install fresh and open | The provider form opens |
+| Add a provider key, the base URL and a model, then save | The chat opens and leg starts |
+| Ask for the longest video and allow Photos | The reply names the longest one |
+| Say "show it to me" | The chat shows that video, and a tap plays it |
+| Ask to import a file, and keep the file picker open for more than 30 seconds before you pick one | The picker stays open, and the reply names the picked file |
+| In the same chat, ask for something else from Photos, such as the newest photo | The reply names it, and no step is refused |
+| Register the Shortcut with **Add Shortcut**, tap its example, send it and allow the run | The app comes back by itself, and the reply has the result of the Shortcut |
+| Turn on airplane mode and send a prompt | The turn fails, and the card says that there is no network |
+| Turn it off and tap **Retry** | The same prompt gets its reply, without typing it again |
+
+The simulator has no airplane mode. Cut the Mac off from the provider instead,
+for each address of its host name, IPv4 and IPv6:
+
+```
+sudo route -n add -inet -host <address> -reject 127.0.0.1
+sudo route -n add -inet6 -host <address> -reject ::1
+sudo route -n delete -inet -host <address>      # and -inet6, to end it
+```
+
+The name still resolves then, so only a phone shows real airplane mode. The cut
+affects the whole Mac, so check that nobody else uses that provider there.
+
+Paste the key. A UI test that types it writes it to its log. Delete the simulator
+and the test results afterwards: its Keychain holds the key. In the pictures of a
+UI test the key field looks empty; `xcrun simctl io <device> screenshot` shows
+the dots.
+
+Record the build number, the commit and the result of each step on the issue of
+the release.
+
 ## Device checklist
 
 Run it on a phone with no earlier install, from the TestFlight build when there
@@ -122,10 +174,6 @@ result of each row, the iOS version and the build with the release.
 
 - iOS stops the guest when the app leaves the foreground.
 - The provider has to speak the Anthropic Messages protocol.
-- [#399](https://github.com/SHUKE-LABS/leg/issues/399): `mkdir -p` with an
-  absolute path fails in the guest.
-- [#419](https://github.com/SHUKE-LABS/leg/issues/419): changing or deleting the
-  Shortcut Skill in the guest erases the guest at the next start.
 
 ## Releases
 

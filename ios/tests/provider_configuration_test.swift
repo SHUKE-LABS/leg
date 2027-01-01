@@ -23,6 +23,7 @@ struct ProviderConfigurationFixtures {
     }
 
     private mutating func run() {
+        aNewFormOffersTheDefaultModel()
         aValidItemIsRead()
         theQueryFindsTheItemOfTheProvider()
         aValidDraftIsSavedAsTheFiveKeyItem()
@@ -43,6 +44,20 @@ struct ProviderConfigurationFixtures {
     }
 
     // MARK: - The fixtures
+
+    /// A new form carries the model of the Anthropic endpoint, and a saved
+    /// configuration keeps the model it holds.
+    private mutating func aNewFormOffersTheDefaultModel() {
+        check(ProviderConfigurationDraft.empty.model == "claude-sonnet-5-6",
+              "the new form offers \(ProviderConfigurationDraft.empty.model)")
+        let saved = ProviderConfiguration(provider: .anthropic,
+                                          apiKey: "sk-ant-test",
+                                          baseURL: "https://api.anthropic.com",
+                                          model: "claude-test",
+                                          contextWindowTokens: 200_000)
+        check(ProviderConfigurationDraft(configuration: saved).model == "claude-test",
+              "the saved configuration lost its model")
+    }
 
     /// A valid item is read and turned into a configuration.
     private mutating func aValidItemIsRead() {

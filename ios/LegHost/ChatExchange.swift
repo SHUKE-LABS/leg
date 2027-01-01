@@ -78,8 +78,9 @@ struct ChatTool: Equatable, Identifiable {
         case .denied: return String(localized: "not allowed")
         case .completed:
             guard name == "bash" else { return nil }
-            return outputText.split(whereSeparator: \.isNewline).lazy
+            let line = outputText.split(whereSeparator: \.isNewline).lazy
                 .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+            return line.flatMap { Self.bridgeResponse($0) == nil ? $0 : nil }
         }
     }
 
@@ -88,7 +89,8 @@ struct ChatTool: Equatable, Identifiable {
         input["command"]?.stringValue ?? Self.text(input)
     }
 
-    static func bridgeResponse(_ line: String) -> BridgeJSON? {
+    /// The answer of `leg-bridge`, whose JSON is for the model and not for the user.
+    private static func bridgeResponse(_ line: String) -> BridgeJSON? {
         guard let value = try? BridgeCanonicalJSON.parse(Data(line.utf8)),
               ["version", "request_id", "status"].allSatisfy({ value[$0] != nil }) else { return nil }
         return value

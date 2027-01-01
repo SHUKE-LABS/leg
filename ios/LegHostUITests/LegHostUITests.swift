@@ -766,12 +766,23 @@ final class LegHostFixtureUITests: XCTestCase {
 
         XCTAssertTrue(app.secureTextFields["provider-api-key"].waitForExistence(timeout: 60),
                       "the provider setup form is missing")
+        // The form carries the default model, so it is emptied to show that an
+        // empty model is refused.
+        let model = app.textFields["provider-model"]
+        XCTAssertTrue(model.waitForExistence(timeout: 30), "the model field is missing")
+        reveal(model)
+        replaceText(model, with: "")
+        XCTAssertEqual(model.placeholderValue, "claude-sonnet-5-6",
+                       "the emptied model field does not show the placeholder")
         app.buttons["provider-save"].tap()
 
         XCTAssertTrue(app.staticTexts["provider-api-key-error"].waitForExistence(timeout: 30),
                       "the empty API key has no field guidance")
-        XCTAssertTrue(app.staticTexts["provider-model-error"].waitForExistence(timeout: 30),
+        let modelError = app.staticTexts["provider-model-error"]
+        XCTAssertTrue(modelError.waitForExistence(timeout: 30),
                       "the empty model has no field guidance")
+        XCTAssertTrue(modelError.label.contains("claude-sonnet-5-6"),
+                      "the empty model does not name an example: \(modelError.label)")
 
         fillProviderForm()
         let baseURL = app.textFields["provider-base-url"]
@@ -779,8 +790,11 @@ final class LegHostFixtureUITests: XCTestCase {
         XCTAssertTrue(baseURL.waitForExistence(timeout: 30), "the base URL field is missing")
         XCTAssertTrue(contextWindow.waitForExistence(timeout: 30),
                       "the context window field is missing")
+        reveal(baseURL)
         replaceText(baseURL, with: "ftp://example.com")
+        reveal(contextWindow)
         replaceText(contextWindow, with: "0")
+        reveal(app.buttons["provider-save"])
         app.buttons["provider-save"].tap()
 
         XCTAssertTrue(app.staticTexts["provider-base-url-error"].waitForExistence(timeout: 30),
@@ -1213,6 +1227,16 @@ final class LegHostFixtureUITests: XCTestCase {
         field.typeText(text)
     }
 
+    /// Scrolls the form until the element can be tapped.
+    ///
+    /// A field guidance line makes the form taller, so a field that was on
+    /// the screen before the guidance can be below it afterwards.
+    private func reveal(_ element: XCUIElement) {
+        for _ in 0..<3 where !element.isHittable {
+            app.swipeUp()
+        }
+    }
+
     /// Ensures the credential is not present in the host's visible diagnostics.
     ///
     /// Keep these reads scoped to the diagnostic elements. A full application
@@ -1230,6 +1254,9 @@ final class LegHostFixtureUITests: XCTestCase {
 
     /// Fills the deterministic fixture configuration without ever asserting
     /// or printing the credential value.
+    ///
+    /// The model field carries the default model, so it is replaced instead of
+    /// added to.
     private func fillProviderForm() {
         let apiKey = app.secureTextFields["provider-api-key"]
         let model = app.textFields["provider-model"]
@@ -1237,8 +1264,8 @@ final class LegHostFixtureUITests: XCTestCase {
         XCTAssertTrue(model.waitForExistence(timeout: 30), "the model field is missing")
         apiKey.tap()
         apiKey.typeText(Self.fixtureCredential)
-        model.tap()
-        model.typeText("claude-ios-fixture")
+        reveal(model)
+        replaceText(model, with: "claude-ios-fixture")
     }
 
     /// Starts the app with the given launch arguments.
