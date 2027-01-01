@@ -1474,14 +1474,29 @@ mod tests {
         let mut child = Command::new("sh")
             .args([
                 "-c",
-                "printf 'fixture startup failure' >&2; sleep 0.05; exit 1",
+                "printf 'fixture startup failure' >&2; echo ready; read -r _; exit 1",
             ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("start exiting identity fixture");
+        // The grace must cover only the exit: a loaded host can take longer
+        // than the whole grace to start `sh`.
+        let mut ready = String::new();
+        io::BufReader::new(child.stdout.take().expect("fixture stdout is piped"))
+            .read_line(&mut ready)
+            .expect("wait for the running fixture");
+        assert_eq!(ready, "ready\n");
+        let stdin = child.stdin.take().expect("fixture stdin is piped");
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(stdin);
+        });
 
         let (code, message) = identity_capture_failure(&mut child);
 
+        release.join().expect("release the fixture");
         let status = child.wait().expect("read the reaped fixture status");
         assert_eq!(status.code(), Some(1));
         assert_eq!(code, 1);
