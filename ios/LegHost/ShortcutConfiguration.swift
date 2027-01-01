@@ -19,9 +19,9 @@ enum ShortcutInputKind: String, CaseIterable, Codable, Identifiable {
 
     var explanation: String {
         switch self {
-        case .text: return String(localized: "A bounded text value supplied by the guest.")
-        case .json: return String(localized: "A bounded JSON object supplied by the guest.")
-        case .file: return String(localized: "A file of the guest workspace, handed over through the clipboard.")
+        case .text: return String(localized: "leg gives the Shortcut a text.")
+        case .json: return String(localized: "leg gives the Shortcut a JSON object.")
+        case .file: return String(localized: "leg gives the Shortcut one of its files through the clipboard, which replaces what you copied.")
         }
     }
 }

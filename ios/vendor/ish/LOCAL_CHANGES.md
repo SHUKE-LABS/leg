@@ -428,3 +428,22 @@ never cleared, so `maps` and `mem` could read freed memory after the exit too.
 - `kernel/ptrace.c`: a tracee that is killed while it is stopped exits and
   still counts as stopped. The peek and the poke of its memory take the lock
   too, and fail with `EFAULT` when the memory is gone.
+
+## `fs/fd.c`, `kernel/fs.c`: the table of files that threads share
+
+The threads of a process share one table of files. A thread that opens a file
+can expand the table, which frees the `files` and `cloexec` arrays it had.
+Upstream used the table without its lock in `dup3`, in `fcntl` (`F_DUPFD`,
+`F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`) and in `ioctl` (`FIOCLEX`,
+`FIONCLEX`), so a thread could write to an array that was gone. That corrupted
+the heap, and a later `malloc` took the host down. musl marks the file with
+`F_SETFD` after each `open` with `O_CLOEXEC`, so threads that open files at the
+same time were enough.
+
+- These calls look the file up and use the table under its lock now.
+  `f_set_cloexec` is the one place that sets the mark of an open file.
+- `dup3` to a negative number gets `EBADF`, and `F_DUPFD` from one gets
+  `EINVAL`. Upstream wrote before the array, or ended the host with an assert.
+- An `F_DUPFD_CLOEXEC` that fails sets no mark.
+
+`GuestRuntimeKernelTests` checks both.

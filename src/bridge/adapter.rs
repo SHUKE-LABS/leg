@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::protocol::{
-    BridgeError, BridgeStatus, MAX_REVIEW_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROTOCOL_VERSION,
+    BridgeError, BridgeStatus, MAX_PICKER_TIMEOUT_MS, MAX_REVIEW_BYTES, MIN_TIMEOUT_MS,
+    PROTOCOL_VERSION,
 };
 
 /// The largest frame the bridge reads from the host.
@@ -79,8 +80,8 @@ struct RequestFrame<'a> {
 fn time_left_ms(deadline: Instant) -> u64 {
     let left = deadline.saturating_duration_since(Instant::now());
     u64::try_from(left.as_millis())
-        .unwrap_or(MAX_TIMEOUT_MS)
-        .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        .unwrap_or(MAX_PICKER_TIMEOUT_MS)
+        .clamp(MIN_TIMEOUT_MS, MAX_PICKER_TIMEOUT_MS)
 }
 
 /// What the host answered.

@@ -1,7 +1,7 @@
 ---
 name: mobile-media-files
-description: Find videos in the iOS photo library, copy a photo or file into the guest workspace, and export a workspace copy to the iOS Files app through leg-bridge. Use when the user asks to work with their phone's videos or files.
-compatibility: Requires the LegHost iOS app, which serves the bridge; elsewhere every request answers unavailable.
+description: Find videos in the iOS photo library, copy a photo or file into leg's files, and export a copy to the iOS Files app through leg-bridge. Use when the user asks to work with their phone's videos or files.
+compatibility: Requires the Leg Agent iOS app, which serves the bridge; elsewhere every request answers unavailable.
 metadata:
   owner: leg-ios-bundled
 ---
@@ -24,6 +24,8 @@ the user asks.
 
 ## Rules
 
+- When you talk to the user, call the workspace "leg's files" and the app
+  "Leg Agent". `guest_workspace` is only a value in a request; do not repeat it.
 - Use a fresh `request_id` for every call: 1–128 characters of `A–Z a–z 0–9 . _ -`,
   for example `r-$(date +%s)-$$`. A reused id is refused.
 - Send only the fields listed below. Unknown fields, at any depth, are refused.

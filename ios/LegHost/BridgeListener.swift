@@ -257,8 +257,24 @@ enum BridgeLimits {
     static let defaultTimeoutMs = 5_000
     static let minTimeoutMs = 100
     static let maxTimeoutMs = 30_000
+    /// The longest deadline of a request that waits for a person in a file
+    /// picker.
+    static let maxPickerTimeoutMs = 300_000
     /// How long an approval stays valid, in seconds.
     static let approvalLifetimeSeconds: Int64 = 600
+
+    /// The longest deadline a request for `capability` with `input` may
+    /// carry, in milliseconds.
+    static func longestTimeoutMs(capability: String, input: BridgeJSON) -> Int {
+        switch capability {
+        case "files.import", "files.export":
+            return maxPickerTimeoutMs
+        case "photos.export" where input["destination"]?.stringValue == BridgePhotoDestination.filesPicker.rawValue:
+            return maxPickerTimeoutMs
+        default:
+            return maxTimeoutMs
+        }
+    }
 }
 
 /// The checks the capability schemas are made of.
@@ -677,6 +693,8 @@ final class BridgeListener: @unchecked Sendable {
     private let guestAdopter: (String) -> Bool
     /// The clock of the ledger, in whole Unix seconds.
     var now: () -> Int64 = { Int64(Date().timeIntervalSince1970.rounded(.down)) }
+    /// The clock of the request deadlines; the tests move it.
+    var clock: () -> Date = { Date() }
     /// Called with the status of every reply the listener wrote.
     var onReply: ((String) -> Void)?
     /// Called with the errno of every reply the listener could not write.
@@ -1122,7 +1140,7 @@ final class BridgeListener: @unchecked Sendable {
         // The clock of the host starts when the frame arrives: the parse and
         // everything after it are the work of the host, and the deadline of
         // the request covers them.
-        let arrived = Date()
+        let arrived = clock()
         guard let reply = process(line, fd: fd, arrived: arrived) else { return }
         defer { if let operationID = reply.settles { onSettled?(operationID) } }
         var bytes = Array(BridgeCanonicalJSON.encode(reply.body))
@@ -1348,12 +1366,12 @@ final class BridgeListener: @unchecked Sendable {
         while true {
             // The wait is bounded by the deadline of the work, so a stop is
             // seen when the deadline passes and not a poll later.
-            let wait = min(0.1, max(0, deadline.timeIntervalSinceNow))
+            let wait = min(0.1, max(0, deadline.timeIntervalSince(clock())))
             if done.wait(timeout: .now() + .nanoseconds(Int(wait * 1_000_000_000))) != .timedOut {
                 break
             }
             var stopReason: StopReason?
-            if Date() >= deadline {
+            if clock() >= deadline {
                 stopReason = .timeout
             } else if Self.peerClosed(fd) || !isAccepting {
                 stopReason = .cancelled
@@ -1366,7 +1384,7 @@ final class BridgeListener: @unchecked Sendable {
                     // ends, so the wait for the adapter ends with it. The
                     // adapter removes what it staged before it returns, and
                     // the teardown joins it when it is late.
-                    let room = min(cancelGrace, max(0, answerDeadline.timeIntervalSinceNow))
+                    let room = min(cancelGrace, max(0, answerDeadline.timeIntervalSince(clock())))
                     _ = done.wait(timeout: .now() + .nanoseconds(Int(room * 1_000_000_000)))
                 case .cancelled:
                     // No answer is racing here: the guest is gone or the
@@ -1461,7 +1479,8 @@ struct HostRequest {
             token = text
         }
         guard let timeout = value["timeout_ms"]?.integerValue,
-              (Int64(BridgeLimits.minTimeoutMs)...Int64(BridgeLimits.maxTimeoutMs)).contains(timeout) else {
+              (Int64(BridgeLimits.minTimeoutMs)...Int64(BridgeLimits.longestTimeoutMs(capability: capability, input: input)))
+                .contains(timeout) else {
             throw BridgeFailure.protocolViolation("the request deadline is out of range")
         }
         self.requestID = requestID

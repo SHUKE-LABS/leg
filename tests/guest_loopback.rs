@@ -454,6 +454,25 @@ fn an_import_result_never_names_a_host_path() {
     assert_eq!(answer["status"], "ok", "{answer}");
 }
 
+/// The Android host refuses a frame with more than 30 seconds.
+#[test]
+fn a_picker_request_sends_no_more_than_the_android_host_takes() {
+    let (sender, sent) = mpsc::channel();
+    let guest = Guest::new(move |connection, envelope| {
+        let frame = &envelope["frame"];
+        sender.send(frame["timeout_ms"].as_u64()).unwrap();
+        connection.fail(frame, "cancelled", "cancelled");
+    });
+    let import = json!({"destination": "guest_workspace"});
+    let child = guest.start("files.import", &import, None, 300_000);
+    assert_failure(&answer(child), "cancelled", "cancelled");
+    let sent = sent.recv().unwrap().expect("the frame carries a deadline");
+    assert!(
+        (20_000..=30_000).contains(&sent),
+        "the frame carries {sent}"
+    );
+}
+
 #[test]
 fn an_existing_copy_is_not_replaced() {
     let guest = Guest::new(approved(|connection, frame| {

@@ -525,11 +525,9 @@ dword_t sys_ioctl(fd_t f, dword_t cmd, dword_t arg) {
         case FIONBIO_:
             return set_nonblock(fd, arg);
         case FIOCLEX_:
-            bit_set(f, current->files->cloexec);
-            return 0;
+            return f_set_cloexec(f, true);
         case FIONCLEX_:
-            bit_clear(f, current->files->cloexec);
-            return 0;
+            return f_set_cloexec(f, false);
     }
     return fd_ioctl(fd, cmd, arg);
 }

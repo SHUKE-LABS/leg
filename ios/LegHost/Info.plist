@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Leg Agent</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -11,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>$(PRODUCT_NAME)</string>
+	<string>Leg</string>
 	<key>CFBundlePackageType</key>
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
@@ -34,9 +36,9 @@
 		</dict>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>The guest connects to a device on your network only when your provider address or a command you run in the guest names one.</string>
+	<string>leg connects to a device on your network only when your provider address, or a command that you or leg runs, names one.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>The guest asks to find videos in your library and to copy one you approve into its workspace or to Files. Nothing in your library is edited, deleted, or shared.</string>
+	<string>leg looks for videos in your library, and copies one only after you approve it. Nothing in your library is changed or deleted. The dates, lengths and dimensions of the videos it finds go to your model provider.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -189,5 +189,7 @@ struct fd *f_get(fd_t f);
 // flags is checked for O_CLOEXEC and O_NONBLOCK
 fd_t f_install(struct fd *fd, int flags);
 int f_close(fd_t f);
+// returns _EBADF when the file is not open
+int f_set_cloexec(fd_t f, bool cloexec);
 
 #endif

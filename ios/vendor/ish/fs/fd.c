@@ -170,6 +170,7 @@ struct fd *f_get(fd_t f) {
     return fd;
 }
 
+// The caller holds the lock of the table.
 static fd_t f_install_start(struct fd *fd, fd_t start) {
     assert(start >= 0);
     struct fdtable *table = current->files;
@@ -267,19 +268,22 @@ dword_t sys_dup(fd_t f) {
 
 dword_t sys_dup3(fd_t f, fd_t new_f, int_t flags) {
     STRACE("dup3(%d, %d, %d)", f, new_f, flags);
-    struct fdtable *table = current->files;
-    struct fd *fd = f_get(f);
-    if (fd == NULL)
+    if (new_f < 0)
         return _EBADF;
-    int err = fdtable_expand(table, new_f);
-    if (err < 0)
-        return err;
-    fd_retain(fd);
-    f_close(new_f);
-    table->files[new_f] = fd;
-    if (flags & O_CLOEXEC_)
-        bit_set(new_f, table->cloexec);
-    return new_f;
+    struct fdtable *table = current->files;
+    lock(&table->lock);
+    struct fd *fd = fdtable_get(table, f);
+    int err = fd == NULL ? _EBADF : fdtable_expand(table, new_f);
+    if (err >= 0) {
+        fd_retain(fd);
+        fdtable_close(table, new_f);
+        table->files[new_f] = fd;
+        if (flags & O_CLOEXEC_)
+            bit_set(new_f, table->cloexec);
+        err = new_f;
+    }
+    unlock(&table->lock);
+    return err;
 }
 
 dword_t sys_dup2(fd_t f, fd_t new_f) {
@@ -300,38 +304,67 @@ int fd_setflags(struct fd *fd, int flags) {
     return 0;
 }
 
-dword_t sys_fcntl(fd_t f, dword_t cmd, dword_t arg) {
+/* A thread that shares the table can expand it, which frees the files and the
+ * cloexec bits it had. Every use of either therefore holds the lock. */
+int f_set_cloexec(fd_t f, bool cloexec) {
     struct fdtable *table = current->files;
+    int err = 0;
+    lock(&table->lock);
+    if (fdtable_get(table, f) == NULL)
+        err = _EBADF;
+    else if (cloexec)
+        bit_set(f, table->cloexec);
+    else
+        bit_clear(f, table->cloexec);
+    unlock(&table->lock);
+    return err;
+}
+
+static int f_get_cloexec(fd_t f) {
+    struct fdtable *table = current->files;
+    lock(&table->lock);
+    int res = fdtable_get(table, f) == NULL ? _EBADF : bit_test(f, table->cloexec);
+    unlock(&table->lock);
+    return res;
+}
+
+static fd_t f_dup_from(fd_t f, fd_t start, bool cloexec) {
+    if (start < 0)
+        return _EINVAL;
+    struct fdtable *table = current->files;
+    fd_t new_f = _EBADF;
+    lock(&table->lock);
+    struct fd *fd = fdtable_get(table, f);
+    if (fd != NULL)
+        new_f = f_install_start(fd_retain(fd), start);
+    if (new_f >= 0 && cloexec)
+        bit_set(new_f, table->cloexec);
+    unlock(&table->lock);
+    return new_f;
+}
+
+dword_t sys_fcntl(fd_t f, dword_t cmd, dword_t arg) {
     struct fd *fd = f_get(f);
     if (fd == NULL)
         return _EBADF;
     struct flock32_ flock32;
     struct flock_ flock;
-    fd_t new_f;
     int err;
     switch (cmd) {
         case F_DUPFD_:
             STRACE("fcntl(%d, F_DUPFD, %d)", f, arg);
-            fd->refcount++;
-            return f_install_start(fd, arg);
+            return f_dup_from(f, arg, false);
 
         case F_DUPFD_CLOEXEC_:
             STRACE("fcntl(%d, F_DUPFD_CLOEXEC, %d)", f, arg);
-            fd->refcount++;
-            new_f = f_install_start(fd, arg);
-            bit_set(new_f, table->cloexec);
-            return new_f;
+            return f_dup_from(f, arg, true);
 
         case F_GETFD_:
             STRACE("fcntl(%d, F_GETFD)", f);
-            return bit_test(f, table->cloexec);
+            return f_get_cloexec(f);
         case F_SETFD_:
             STRACE("fcntl(%d, F_SETFD, 0x%x)", f, arg);
-            if (arg & 1)
-                bit_set(f, table->cloexec);
-            else
-                bit_clear(f, table->cloexec);
-            return 0;
+            return f_set_cloexec(f, arg & 1);
 
         case F_GETFL_:
             STRACE("fcntl(%d, F_GETFL)", f);
