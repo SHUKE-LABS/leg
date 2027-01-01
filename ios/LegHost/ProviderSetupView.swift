@@ -129,6 +129,12 @@ struct ProviderSetupView: View {
             Group {
                 if secure {
                     SecureField("", text: value)
+                        // iOS treats a secure field as a password of the app
+                        // and offers to store it when the form goes away. The
+                        // key is a token of a service, so the field takes the
+                        // content type of a one-time code, which keeps it out
+                        // of the password manager.
+                        .textContentType(.oneTimeCode)
                 } else {
                     TextField("", text: value, prompt: placeholder.map { Text(verbatim: $0) })
                         .textInputAutocapitalization(.never)
