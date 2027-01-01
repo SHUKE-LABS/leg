@@ -48,7 +48,7 @@ struct ImageAttachmentFailure: Error, Equatable {
         reason: "cancelled", message: "No image was attached.")
     static let pasteDenied = ImageAttachmentFailure(
         reason: "paste_denied",
-        message: "LegHost may not read the clipboard. Allow Paste from Other Apps for LegHost in Settings, then paste again.")
+        message: "Leg Agent may not read the clipboard. Allow Paste from Other Apps for Leg Agent in Settings, then paste again.")
     static let noPasteboardImage = ImageAttachmentFailure(
         reason: "no_image",
         message: "The clipboard holds no image. Copy an image first; text pastes through the keyboard.")
@@ -69,13 +69,13 @@ struct ImageAttachmentFailure: Error, Equatable {
         message: String(localized: "The image content does not match its declared type. Export it again as JPEG or PNG."))
     static let stagingUnavailable = ImageAttachmentFailure(
         reason: "staging_unavailable",
-        message: "LegHost could not stage the image. Free some storage, then try again.")
+        message: "Leg Agent could not stage the image. Free some storage, then try again.")
     static let sessionEnded = ImageAttachmentFailure(
         reason: "session_ended",
         message: "The session the image was picked for has ended. Pick it again.")
     static let receiverUnavailable = ImageAttachmentFailure(
         reason: "receiver_unavailable",
-        message: "The guest program cannot receive images. Update LegHost to a build whose guest supports images.")
+        message: "The guest program cannot receive images. Update Leg Agent to a version that supports images.")
     static let handoffFailed = ImageAttachmentFailure(
         reason: "handoff_failed",
         message: "The image could not be handed to the guest. Insert it again.")

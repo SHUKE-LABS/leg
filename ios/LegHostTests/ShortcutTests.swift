@@ -75,7 +75,7 @@ final class ShortcutTests: XCTestCase {
             XCTFail("an unregistered Shortcut was previewed")
         } catch let error as BridgeFailure {
             XCTAssertEqual(error, .denied("shortcut_not_registered",
-                                         "the Shortcut name is not registered in LegHost"))
+                                         "the Shortcut name is not registered in Leg Agent"))
         }
         XCTAssertFalse(confirmationCalled)
         XCTAssertFalse(openerCalled)

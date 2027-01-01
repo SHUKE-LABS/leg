@@ -367,6 +367,12 @@ final class ChatUITests: XCTestCase {
         XCTAssertFalse(app.buttons["chat-list"].exists)
         XCTAssertFalse(app.staticTexts["guest-fixture-state"].exists, "the first screen shows diagnostics")
         attachScreenshot("first-run")
+        let contextWindow = app.textFields["provider-context-window"]
+        XCTAssertFalse(contextWindow.exists, "the first run asks for the context window")
+        app.buttons["Advanced"].tap()
+        XCTAssertTrue(contextWindow.waitForExistence(timeout: 10), "the advanced part did not open")
+        XCTAssertEqual(contextWindow.value as? String, "200000")
+        app.buttons["Advanced"].tap()
         key.tap()
         key.typeText("IOS_FIXTURE_CREDENTIAL_SENTINEL")
         let model = app.textFields["provider-model"]

@@ -7,13 +7,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The guest connects to a device on your network only when your provider address or a command you run in the guest names one."
+            "value" : "leg connects to a device on your network only when your provider address, or a command that you or leg runs, names one."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅当你的模型服务地址或你运行的命令指向本地网络中的设备时，leg 才会连接该设备。"
+            "value" : "仅当你的模型服务地址，或者你或 leg 运行的命令指向本地网络中的设备时，leg 才会连接该设备。"
           }
         }
       }
@@ -24,13 +24,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The guest asks to find videos in your library and to copy one you approve into its workspace or to Files. Nothing in your library is edited, deleted, or shared."
+            "value" : "leg looks for videos in your library, and copies one only after you approve it. Nothing in your library is changed or deleted. The dates, lengths and dimensions of the videos it finds go to your model provider."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "leg 请求在你的图库中查找视频，并将你批准的视频拷贝到其工作区或“文件”App。图库中的内容不会被编辑、删除或共享。"
+            "value" : "leg 在你的图库中查找视频，只有经你批准才会拷贝其中一个。图库中的内容不会被更改或删除。找到的视频的日期、时长和尺寸会发送给你的模型服务。"
           }
         }
       }

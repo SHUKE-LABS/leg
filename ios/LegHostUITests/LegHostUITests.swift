@@ -777,10 +777,14 @@ final class LegHostFixtureUITests: XCTestCase {
         let baseURL = app.textFields["provider-base-url"]
         let contextWindow = app.textFields["provider-context-window"]
         XCTAssertTrue(baseURL.waitForExistence(timeout: 30), "the base URL field is missing")
+        replaceText(baseURL, with: "ftp://example.com")
+        app.buttons["Advanced"].tap()
         XCTAssertTrue(contextWindow.waitForExistence(timeout: 30),
                       "the context window field is missing")
-        replaceText(baseURL, with: "ftp://example.com")
         replaceText(contextWindow, with: "0")
+        // A closed part opens for the error of its field.
+        app.buttons["Advanced"].tap()
+        XCTAssertTrue(contextWindow.waitForNonExistence(timeout: 10), "the advanced part did not close")
         app.buttons["provider-save"].tap()
 
         XCTAssertTrue(app.staticTexts["provider-base-url-error"].waitForExistence(timeout: 30),
@@ -807,6 +811,10 @@ final class LegHostFixtureUITests: XCTestCase {
         let model = app.textFields["provider-model"]
         XCTAssertTrue(model.waitForExistence(timeout: 30), "the provider settings form is missing")
         replaceText(model, with: "claude-ios-fixture-replaced")
+        app.buttons["Advanced"].tap()
+        let contextWindow = app.textFields["provider-context-window"]
+        XCTAssertTrue(contextWindow.waitForExistence(timeout: 30), "the context window field is missing")
+        replaceText(contextWindow, with: "100000")
         app.buttons["provider-save"].tap()
         XCTAssertTrue(app.staticTexts["guest-root-state"].waitForExistence(timeout: 30),
                       "saving the replacement stopped the current guest")
@@ -824,6 +832,10 @@ final class LegHostFixtureUITests: XCTestCase {
                       "the provider settings did not reopen after relaunch")
         XCTAssertEqual(relaunchedModel.value as? String, "claude-ios-fixture-replaced",
                        "the relaunch did not read replacement configuration B")
+        XCTAssertFalse(contextWindow.exists, "the advanced part is open at first")
+        app.buttons["Advanced"].tap()
+        XCTAssertTrue(contextWindow.waitForExistence(timeout: 30), "the context window field is missing")
+        XCTAssertEqual(contextWindow.value as? String, "100000", "the relaunch lost the context window")
         app.buttons["provider-cancel"].tap()
     }
 

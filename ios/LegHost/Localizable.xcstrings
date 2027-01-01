@@ -1,26 +1,6 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "A bounded JSON object supplied by the guest." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "由 leg 提供、长度有限的 JSON 对象。"
-          }
-        }
-      }
-    },
-    "A bounded text value supplied by the guest." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "由 leg 提供、长度有限的文本。"
-          }
-        }
-      }
-    },
     "A development build does not carry the notices of the guest programs. ios/scripts/archive-release.sh generates them for a release." : {
       "localizations" : {
         "zh-Hans" : {
@@ -37,16 +17,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "文件"
-          }
-        }
-      }
-    },
-    "A file of the guest workspace, handed over through the clipboard." : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "leg 工作区中的文件，通过剪贴板传递。"
           }
         }
       }
@@ -97,6 +67,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "添加快捷指令"
+          }
+        }
+      }
+    },
+    "Advanced" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级"
           }
         }
       }
@@ -687,6 +667,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "leg 没有响应。"
+          }
+        }
+      }
+    },
+    "leg gives the Shortcut a JSON object." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "leg 向快捷指令提供一个 JSON 对象。"
+          }
+        }
+      }
+    },
+    "leg gives the Shortcut a text." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "leg 向快捷指令提供一段文本。"
+          }
+        }
+      }
+    },
+    "leg gives the Shortcut one of its files through the clipboard, which replaces what you copied." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "leg 通过剪贴板向快捷指令提供它的一个文件，你之前拷贝的内容会被替换。"
           }
         }
       }

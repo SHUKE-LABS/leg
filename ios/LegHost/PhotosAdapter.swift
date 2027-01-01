@@ -329,7 +329,7 @@ final class PhotosAdapter: BridgeCapabilityAdapter {
         // The summary is made of the input alone: a preview neither asks for
         // the authorization nor looks into the library.
         let place = input.destination == .guestWorkspace
-            ? "into the guest workspace" : "into a folder you pick in Files"
+            ? "into leg's files" : "into a folder you pick in Files"
         var members: [BridgeJSONMember] = [
             BridgeJSONMember(key: "action", value: .string("photos.export")),
             BridgeJSONMember(key: "summary", value: .string("Copy the video \(input.assetID) from Photos \(place)")),

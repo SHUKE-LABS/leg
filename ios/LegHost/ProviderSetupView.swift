@@ -17,6 +17,7 @@ struct ProviderSetupView: View {
     @State private var draft: ProviderConfigurationDraft
     @State private var fieldErrors: [ProviderConfigurationField: String] = [:]
     @State private var storeError = ""
+    @State private var showsAdvanced = false
 
     init(controller: GuestHostController,
          required: Bool,
@@ -65,9 +66,12 @@ struct ProviderSetupView: View {
                           identifier: "provider-base-url", field: .baseURL)
                 textField("Model", value: $draft.model,
                           identifier: "provider-model", field: .model)
-                textField("Context window (tokens)", value: $draft.contextWindowTokens,
-                          identifier: "provider-context-window", field: .contextWindowTokens)
-                    .keyboardType(.numberPad)
+                DisclosureGroup("Advanced", isExpanded: $showsAdvanced) {
+                    textField("Context window (tokens)", value: $draft.contextWindowTokens,
+                              identifier: "provider-context-window", field: .contextWindowTokens)
+                        .keyboardType(.numberPad)
+                        .padding(.top, 8)
+                }
 
                 if !storeError.isEmpty {
                     Text(storeError)
@@ -156,6 +160,8 @@ struct ProviderSetupView: View {
             fieldErrors = Dictionary(uniqueKeysWithValues: validationErrors.map {
                 ($0.field, $0.localizedDescription)
             })
+            // The message of a closed part would not be seen.
+            if fieldErrors[.contextWindowTokens] != nil { showsAdvanced = true }
             return
         }
         do {
