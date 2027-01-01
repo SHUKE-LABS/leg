@@ -196,7 +196,7 @@ final class ChatUITests: XCTestCase {
         XCTAssertEqual(field.value as? String, "Please\nImport a file from Files")
     }
 
-    private func requestPhotos(allow: Bool) {
+    private func requestPhotos(allow: Bool, prompt: String? = nil) {
         app.resetAuthorizationStatus(for: .photos)
         launch()
         let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -206,9 +206,49 @@ final class ChatUITests: XCTestCase {
         let id = allow ? "kTCCServicePhotos-allow-button" : "kTCCServicePhotos-deny-button"
         // SpringBoard exposes both the outer button and a nested button with this ID.
         let choice = buttons.matching(identifier: id).firstMatch
-        example("videos", "Find recent videos in Photos")
+        if let prompt {
+            _ = readyAddButton()
+            send(prompt)
+        } else {
+            example("videos", "Find recent videos in Photos")
+        }
         requireSheet(choice)
         choice.tap()
+    }
+
+    func testChatManagedVideo() {
+        requestPhotos(allow: true, prompt: "Approve and show the two second video")
+        completed()
+        let card = app.buttons["chat-media"]
+        XCTAssertTrue(card.waitForExistence(timeout: 20))
+        XCTAssertEqual(card.label, "Video, Clip.mp4")
+        XCTAssertEqual(card.value as? String, "0:02")
+        card.tap()
+        let play = app.buttons["Play"].firstMatch
+        let pause = app.buttons["Pause"].firstMatch
+        // Quick Look can start playback as soon as it opens.
+        if !pause.waitForExistence(timeout: 2) {
+            requireSheet(play)
+            play.tap()
+            XCTAssertTrue(pause.waitForExistence(timeout: 2))
+        }
+    }
+
+    func testChatManagedImage() {
+        launch()
+        prepareDocument()
+        example("files", "Import a file from Files")
+        pickDocument("Pattern")
+        completed()
+        let card = app.buttons["chat-media"]
+        XCTAssertTrue(card.waitForExistence(timeout: 20))
+        XCTAssertEqual(card.label, "Photo, Pattern.png")
+        app.terminate()
+        launch(reset: false)
+        XCTAssertTrue(card.waitForExistence(timeout: startTimeout))
+        XCTAssertEqual(card.label, "Photo, Pattern.png")
+        card.tap()
+        requireSheet(app.buttons["Done"].firstMatch)
     }
 
     func testChatVideoExample() {
@@ -235,6 +275,10 @@ final class ChatUITests: XCTestCase {
         example("files", "Import a file from Files")
         pickDocument()
         completed()
+        XCTAssertFalse(app.buttons["chat-media"].exists)
+        send("Replay a missing copy")
+        XCTAssertTrue(app.staticTexts["chat-media-missing"].waitForExistence(timeout: turnTimeout))
+        XCTAssertFalse(app.buttons["chat-media"].exists)
     }
 
     func testChatTextShortcut() { shortcut("Text", prompt: "Run Example with the text Hello") }
@@ -305,8 +349,8 @@ final class ChatUITests: XCTestCase {
         remove.tap()
     }
 
-    private func pickDocument() {
-        let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
+    private func pickDocument(_ name: String = "Example") {
+        let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
         let browse = app.buttons["Browse"].firstMatch
         requireSheet(browse)
         if !file.waitForExistence(timeout: 2) {

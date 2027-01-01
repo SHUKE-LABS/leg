@@ -881,6 +881,16 @@
         }
       }
     },
+    "Photo, %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片，%@"
+          }
+        }
+      }
+    },
     "preparing" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1661,6 +1671,16 @@
         }
       }
     },
+    "This copy is no longer available." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此副本已不可用。"
+          }
+        }
+      }
+    },
     "Try again" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1697,6 +1717,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在使用 %@"
+          }
+        }
+      }
+    },
+    "Video, %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "视频，%@"
           }
         }
       }

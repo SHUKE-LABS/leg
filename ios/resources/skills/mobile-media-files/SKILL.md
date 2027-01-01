@@ -48,6 +48,13 @@ Result: `{"authorization":"full"|"limited","assets":[{"asset_id","media_type":"v
 authorization the user shared only some videos; say so when it matters.
 For "my longest video", use `"sort":"duration_desc","limit":1`.
 
+## Show a photo or video in chat
+
+Use `photos.export` (after approval) or `files.import` with
+`"destination":"guest_workspace"`. Print the final successful bridge response
+on its own line. Chat shows the photo or video automatically. No further
+commands are needed.
+
 ## photos.export (approval required)
 
 Input: `{"asset_id":…,"destination":"guest_workspace"|"files_picker","filename"?:…}`.

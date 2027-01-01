@@ -330,6 +330,7 @@ struct ChatScreen: View {
                     VStack(alignment: .leading, spacing: 13) {
                         ForEach(chat.exchanges) { exchange in
                             ChatExchangeView(exchange: exchange,
+                                             managedRoot: controller.chatRoot,
                                              isLast: exchange.id == chat.exchanges.last?.id,
                                              onTool: { openedTool = $0 },
                                              onRawError: { openedError = RawError(text: $0) },
@@ -410,6 +411,7 @@ struct ChatScreen: View {
 /// One prompt with its reply.
 private struct ChatExchangeView: View {
     let exchange: ChatExchange
+    let managedRoot: URL
     let isLast: Bool
     let onTool: (ChatTool) -> Void
     let onRawError: (String) -> Void
@@ -426,6 +428,10 @@ private struct ChatExchangeView: View {
                     .accessibilityIdentifier("chat-reply")
             case .tool(let tool):
                 ChatToolLine(tool: tool) { onTool(tool) }
+                ForEach(Array(tool.media.enumerated()), id: \.offset) { _, media in
+                    ChatMediaCard(media: media, root: managedRoot)
+                        .id(media)
+                }
             }
         }
         switch exchange.state {
