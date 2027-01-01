@@ -40,6 +40,9 @@ The app has no analytics, no advertising and no tracking.
 - **Guest files and sessions:** prompts, answers, tool results, attached images
   and everything else in the guest stay in the app container until you delete
   them, reset the guest or remove the app. Device backups include them.
+- **Photos you sent in the chat:** the app keeps the name and a small
+  thumbnail of each, to show them in the conversation. Device backups include
+  them.
 - **Shortcut names** you registered: in the app settings.
 
 The device log holds counts and error codes, not prompts, keys, file names or
@@ -48,8 +51,8 @@ file contents.
 ## How to delete it
 
 - **Provider → Clear** deletes the API key and the provider settings.
-- **About → Reset guest** deletes every guest file and session at the next
-  start.
+- **About → Reset guest** deletes every guest file and session, and the names
+  and thumbnails of sent photos, at the next start.
 - Removing the app deletes the guest and the settings. iOS can keep a Keychain
   item after that, so clear the provider first.
 

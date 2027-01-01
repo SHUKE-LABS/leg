@@ -21,8 +21,20 @@ struct GuestSession: Decodable, Equatable {
             let result: Result?
         }
 
+        /// A block of a prompt that is more than text.
+        struct Content: Decodable, Equatable {
+            struct Source: Decodable, Equatable {
+                let mediaType: String?
+                let byteLen: UInt64?
+            }
+
+            let type: String
+            let source: Source?
+        }
+
         let turnIndex: UInt64
         let prompt: String
+        let content: [Content]?
         let outcome: Outcome
         let stopReason: String?
         /// The last text of a turn that succeeded.

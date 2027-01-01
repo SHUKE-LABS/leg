@@ -46,6 +46,21 @@ enum ChatPreview {
         }
     }
 
+    /// What the sent message shows.
+    var attachment: ChatAttachment {
+        switch self {
+        case .image(_, _, let name, let thumbnail): return .photo(name: name, thumbnail: thumbnail)
+        case .file(_, let name, _): return .file(name: name)
+        case .text: return .pastedText
+        }
+    }
+
+    /// What the app keeps of a photo, or nil.
+    var record: SentPhoto? {
+        guard case .image(let data, let type, let name, let thumbnail) = self else { return nil }
+        return SentPhoto(name: name, mediaType: type, byteLength: UInt64(data.count), thumbnail: thumbnail?.pngData())
+    }
+
     func prompt(_ draft: String) -> String {
         let extra: String
         switch self {
@@ -129,6 +144,8 @@ final class ChatModel: ObservableObject {
         let prompt: String
         var isRetry: Bool
         var preview: ChatPreview?
+        /// What the message shows. A retry can show a photo without having it.
+        let attachment: ChatAttachment?
         /// Only a fresh Send takes the draft. A retry leaves the composer alone,
         /// even if the guest later requires a new submission.
         let takenDraft: String?
@@ -140,6 +157,7 @@ final class ChatModel: ObservableObject {
 
     private let sessions: ChatSessions
     private let defaults: UserDefaults
+    private let photos: SentPhotoStore
     private var outgoing: Outgoing?
     /// The prompt the guest accepted, until its turn is recorded.
     private var accepted: Outgoing?
@@ -147,6 +165,8 @@ final class ChatModel: ObservableObject {
     private var cursor: UInt64?
     /// The replies of the turns that did not succeed, by exchange id.
     private var partialReplies: [String: [ChatPart]] = [:]
+    /// The turns with pasted text, by exchange id. The guest does not mark it.
+    private var pastedTurns: Set<String> = []
     private var isHostRunning = false
     /// Whether "Try again" has to start the guest again.
     private var serviceEnded = false
@@ -159,9 +179,11 @@ final class ChatModel: ObservableObject {
     private static let connectionAttempts = 5
     private let retryDelay: UInt64
 
-    init(sessions: ChatSessions, defaults: UserDefaults = .standard, retryDelay: TimeInterval = 1) {
+    init(sessions: ChatSessions, defaults: UserDefaults = .standard, photos: SentPhotoStore = .standard,
+         retryDelay: TimeInterval = 1) {
         self.sessions = sessions
         self.defaults = defaults
+        self.photos = photos
         self.retryDelay = UInt64(retryDelay * 1_000_000_000)
     }
 
@@ -320,6 +342,7 @@ final class ChatModel: ObservableObject {
         retryPreview = nil
         recorded = []
         partialReplies = [:]
+        pastedTurns = []
         accepted = nil
         cursor = nil
         outgoing?.requestID = nil
@@ -327,11 +350,12 @@ final class ChatModel: ObservableObject {
     }
 
     private func start(_ prompt: String, isRetry: Bool) {
+        let attachment = isRetry ? exchanges.last?.attachment : preview?.attachment
         sentCount += 1
         accepted = nil
         outgoing = Outgoing(prompt: prompt, isRetry: isRetry, preview: isRetry ? retryPreview : preview,
-                            takenDraft: isRetry ? nil : draft)
-        current = ChatExchange(id: "sent-\(sentCount)", prompt: prompt, state: .waiting)
+                            attachment: attachment, takenDraft: isRetry ? nil : draft)
+        current = ChatExchange(id: "sent-\(sentCount)", prompt: prompt, attachment: attachment, state: .waiting)
         serviceError = nil
         if !isHostRunning || serviceEnded || guestIsStale() {
             restart()
@@ -425,8 +449,16 @@ final class ChatModel: ObservableObject {
         sent.lastTurn = last?.turnIndex
         // A turn the guest did not record is sent again as a new one.
         let repeats = prompt.isRetry && last?.prompt == prompt.prompt && last?.outcome != .succeeded
+        if !repeats, case .photo = prompt.attachment, prompt.preview?.record == nil {
+            // The guest did not take the retry, and the app has no photo to
+            // send as a new one. The text alone is another message.
+            outgoing = nil
+            close(as: .failed(ChatFailure(cause: .photoUnavailable, raw: "photo_unavailable")))
+            return
+        }
         let receipt: GuestTurnReceipt
         do {
+            try keepPhoto(of: prompt, in: sessionID ?? id, after: session.turns, repeats: repeats)
             var ids: [String] = []
             if !repeats {
                 switch prompt.preview {
@@ -463,8 +495,23 @@ final class ChatModel: ObservableObject {
         }
         try Task.checkCancellation()
         accept(sent)
-        begin(ChatExchange(id: receipt.turnId, prompt: sent.prompt, state: .running), at: snapshot.cursor)
+        begin(ChatExchange(id: receipt.turnId, prompt: sent.prompt, attachment: sent.attachment, state: .running),
+              at: snapshot.cursor)
         try await follow(receipt.turnId, of: id, progress: progress)
+    }
+
+    /// Records the photo of the turn that comes after `turns`. A photo is sent
+    /// only when its record is written, so that a restart never loses its name.
+    private func keepPhoto(of prompt: Outgoing, in id: String, after turns: [GuestSession.Turn],
+                           repeats: Bool) throws {
+        let earlier = repeats ? photos.photo(in: id, after: turns.dropLast().last?.turnIndex) : nil
+        let record = earlier ?? prompt.preview?.record
+        do {
+            try photos.set(record, in: id, after: turns.last?.turnIndex)
+        } catch {
+            // What is left of a photo that was not sent does no harm to a text.
+            if record != nil { throw GuestSessionError.api(status: 400, code: "photo_record_failed") }
+        }
     }
 
     /// Adds the events of the turn to `current` until the turn ends.
@@ -508,8 +555,7 @@ final class ChatModel: ObservableObject {
 
     /// Shows the conversation as the guest has it.
     private func show(_ snapshot: GuestSessionSnapshot) {
-        // The id changes at the first turn.
-        sessionID = snapshot.session.id
+        adopt(snapshot.session.id)
         if let sent = outgoing, let requestID = sent.requestID, snapshot.lastSubmission?.requestId == requestID {
             // The answer to the submit was lost.
             accept(sent)
@@ -525,7 +571,14 @@ final class ChatModel: ObservableObject {
             }
             show(snapshot.session, turns: turns)
             if current?.id != active.turnId || cursor == nil {
-                begin(ChatExchange(active), at: snapshot.cursor)
+                var exchange = ChatExchange(active)
+                let all = snapshot.session.turns
+                if turns.count < all.count, let photo = sentPhoto(of: all[turns.count], after: turns.last) {
+                    exchange.attachment = photo
+                } else if let current, current.prompt == active.prompt, let attachment = current.attachment {
+                    exchange.attachment = attachment
+                }
+                begin(exchange, at: snapshot.cursor)
             }
             return
         }
@@ -537,6 +590,7 @@ final class ChatModel: ObservableObject {
                 if last.outcome != .succeeded, let current, !current.parts.isEmpty {
                     partialReplies[id] = current.parts.endingTools()
                 }
+                if accepted.attachment == .pastedText { pastedTurns.insert(id) }
                 if last.outcome == .succeeded { retryPreview = nil }
                 self.accepted = nil
                 current = nil
@@ -551,11 +605,35 @@ final class ChatModel: ObservableObject {
 
     private func show(_ session: GuestSession, turns: [GuestSession.Turn]? = nil) {
         self.session = session
-        recorded = (turns ?? session.turns).map { turn in
+        let turns = turns ?? session.turns
+        recorded = turns.enumerated().map { index, turn in
             var exchange = ChatExchange(turn)
+            if pastedTurns.contains(exchange.id) { exchange.attachment = .pastedText }
+            if let photo = sentPhoto(of: turn, after: index > 0 ? turns[index - 1] : nil) { exchange.attachment = photo }
             if let parts = partialReplies[exchange.id], turn.outcome != .succeeded { exchange.parts = parts }
             return exchange
         }
+    }
+
+    /// Takes the id the guest gives the session, which changes at the first
+    /// turn. The guest still takes the old one, so the app keeps that until
+    /// the records of the photos have moved.
+    private func adopt(_ id: String) {
+        if let old = sessionID, old != id {
+            guard (try? photos.move(from: old, to: id)) != nil else { return }
+        }
+        sessionID = id
+    }
+
+    /// The photo of a recorded turn, or nil when it has none. A record that is
+    /// not of this photo is not used.
+    private func sentPhoto(of turn: GuestSession.Turn, after earlier: GuestSession.Turn?) -> ChatAttachment? {
+        guard let image = turn.content?.first(where: { $0.type == "image" }) else { return nil }
+        guard let sessionID, let record = photos.photo(in: sessionID, after: earlier?.turnIndex),
+              record.mediaType == image.source?.mediaType, record.byteLength == image.source?.byteLen else {
+            return .photo(name: nil, thumbnail: nil)
+        }
+        return .photo(name: record.name, thumbnail: record.thumbnail.flatMap(UIImage.init(data:)))
     }
 
     /// How a turn ended that the guest did not record.
