@@ -78,9 +78,16 @@ struct ChatTool: Equatable, Identifiable {
         case .denied: return String(localized: "not allowed")
         case .completed:
             guard name == "bash" else { return nil }
-            return outputText.split(whereSeparator: \.isNewline).lazy
+            let line = outputText.split(whereSeparator: \.isNewline).lazy
                 .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+            return line.flatMap { Self.isBridgeResponse($0) ? nil : $0 }
         }
+    }
+
+    /// Whether a line is the answer of `leg-bridge`, which is for the model and not for the user.
+    private static func isBridgeResponse(_ line: String) -> Bool {
+        guard let value = try? BridgeCanonicalJSON.parse(Data(line.utf8)) else { return false }
+        return ["version", "request_id", "status"].allSatisfy { value[$0] != nil }
     }
 
     /// The command, or the input as JSON.
