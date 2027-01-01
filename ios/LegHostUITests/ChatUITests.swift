@@ -217,12 +217,11 @@ final class ChatUITests: XCTestCase {
     }
 
     func testChatManagedVideo() {
-        requestPhotos(allow: true, prompt: "Approve and show the two second video")
-        completed()
+        completePhotosRequest(prompt: "Approve and show the ten-second video")
         let card = app.buttons["chat-media"]
         XCTAssertTrue(card.waitForExistence(timeout: 20))
         XCTAssertEqual(card.label, "Video, Clip.mp4")
-        XCTAssertEqual(card.value as? String, "0:02")
+        XCTAssertEqual(card.value as? String, "0:10")
         card.tap()
         let play = app.buttons["Play"].firstMatch
         let pause = app.buttons["Pause"].firstMatch
@@ -248,11 +247,16 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(card.waitForExistence(timeout: startTimeout))
         XCTAssertEqual(card.label, "Photo, Pattern.png")
         card.tap()
-        requireSheet(app.buttons["Done"].firstMatch)
+        // Quick Look hides its toolbar while showing an image full screen.
+        requireSheet(app.otherElements["QLPreviewControllerView"].firstMatch)
     }
 
     func testChatVideoExample() {
-        requestPhotos(allow: true)
+        completePhotosRequest()
+    }
+
+    private func completePhotosRequest(prompt: String? = nil) {
+        requestPhotos(allow: true, prompt: prompt)
         // SpringBoard can take longer than the 30 s bridge deadline to
         // deliver the grant. Retry once through the UI after that turn ends.
         XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: turnTimeout))
@@ -277,7 +281,9 @@ final class ChatUITests: XCTestCase {
         completed()
         XCTAssertFalse(app.buttons["chat-media"].exists)
         send("Replay a missing copy")
-        XCTAssertTrue(app.staticTexts["chat-media-missing"].waitForExistence(timeout: turnTimeout))
+        let missing = app.staticTexts["chat-media-missing"]
+        XCTAssertTrue(missing.waitForExistence(timeout: turnTimeout))
+        XCTAssertEqual(missing.label, "The copy of Old.png is no longer available.")
         XCTAssertFalse(app.buttons["chat-media"].exists)
     }
 

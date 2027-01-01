@@ -1163,7 +1163,7 @@ runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
 The Files cases in `ChatUITests` open the native picker. On a fresh simulator,
 place `Example.txt` containing `chat document` and `ios/tests/Pattern.png` in the root
 of On My iPhone before running them. The `ui-chat-actions` shard seeds both
-before the first reboot. The fixture runner adds `ios/tests/TwoSeconds.mp4`
+before the first reboot. The fixture runner adds `ios/tests/TenSeconds.mp4`
 to Photos for the video card test.
 
 

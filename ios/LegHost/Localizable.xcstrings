@@ -311,6 +311,16 @@
         }
       }
     },
+    "Could not prepare a preview of %@." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法生成 %@ 的预览。"
+          }
+        }
+      }
+    },
     "Counters" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1671,12 +1681,12 @@
         }
       }
     },
-    "This copy is no longer available." : {
+    "The copy of %@ is no longer available." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此副本已不可用。"
+            "value" : "%@ 的副本已不可用。"
           }
         }
       }

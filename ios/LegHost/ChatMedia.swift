@@ -101,14 +101,14 @@ struct ChatMediaCard: View {
     let media: ChatMedia
     let root: URL
     @State private var thumbnail: MediaThumbnail?
-    @State private var missing = false
+    @State private var failure: String?
     @State private var preview: ChatMediaSnapshot?
     @State private var opening = false
 
     var body: some View {
         VStack(alignment: .leading) {
-            if missing {
-                Text("This copy is no longer available.")
+            if let failure {
+                Text(verbatim: failure)
                     .foregroundStyle(ChatColor.muted)
                     .accessibilityIdentifier("chat-media-missing")
             } else if let thumbnail {
@@ -144,17 +144,22 @@ struct ChatMediaCard: View {
 
     @MainActor
     private func load(open: Bool) async {
-        let copy = await Task.detached(priority: .userInitiated) { [media, root] in
-            try? media.snapshot(root: root)
-        }.value
-        guard !Task.isCancelled else { return }
-        guard let copy else {
-            missing = true
+        let copy: ChatMediaSnapshot
+        do {
+            copy = try await Task.detached(priority: .userInitiated) { [media, root] in
+                try media.snapshot(root: root)
+            }.value
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = (error as? BridgeFailure)?.reason == "invalid_selection"
+                ? String(localized: "The copy of \(media.name) is no longer available.")
+                : String(localized: "Could not prepare a preview of \(media.name).")
             return
         }
+        guard !Task.isCancelled else { return }
         let result = try? await MediaThumbnail.read(copy.url, video: media.video)
         guard !Task.isCancelled else { return }
-        missing = false
+        failure = nil
         thumbnail = result
         if open, result != nil { preview = copy }
     }

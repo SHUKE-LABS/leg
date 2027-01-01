@@ -411,10 +411,10 @@ final class LoopbackFixture {
         switch prompt {
         case "Find recent videos in Photos":
             return #"printf '%s\n' '{"version":1,"request_id":"videos-\#(runID)","capability":"photos.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"created_desc"}}' | leg-bridge"# + check
-        case "Approve and show the two second video":
+        case "Approve and show the ten-second video":
             return [
                 #"videos=$(printf '%s\n' '{"version":1,"request_id":"search-\#(runID)","capability":"photos.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"created_desc","limit":100}}' | leg-bridge)"#,
-                #"asset=$(printf '%s' "$videos" | tr '{' '\n' | sed -n '/"duration_ms":2000,/s/.*"asset_id":"\([A-Za-z0-9_/-]*\)".*/\1/p' | head -n 1)"#,
+                #"asset=$(printf '%s' "$videos" | tr '{' '\n' | sed -n '/"duration_ms":10000,/s/.*"asset_id":"\([A-Za-z0-9_/-]*\)".*/\1/p' | head -n 1)"#,
                 #"test -n "$asset" || exit 1"#,
                 #"export_video() { printf '{"version":1,"request_id":"%s","capability":"photos.export","timeout_ms":30000,"input":{"asset_id":"%s","destination":"guest_workspace","filename":"Clip.mp4"}%s}\n' "$1" "$asset" "$2" | leg-bridge; }"#,
                 #"token=$(export_video ask-\#(runID) '' | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p')"#,
