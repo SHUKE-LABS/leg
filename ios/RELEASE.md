@@ -93,17 +93,20 @@ ticket for it, and start the whole trial again on the build with the fix.
 Use a Release build of the commit to upload, and a real provider by host name,
 not a local server. Never open the terminal.
 
-Prepare a simulator with at least two videos of different length
-(`xcrun simctl addmedia <device> <file>...`) and one Shortcut that returns a
-result, made in its Shortcuts app. On a simulator that had Leg before, uninstall
-it and run `xcrun simctl keychain <device> reset`: an uninstall keeps the saved
-provider, and the setup form then does not open.
+Prepare a simulator with at least two videos of different length and a photo
+(`xcrun simctl addmedia <device> <file>...`), a file in **On My iPhone**, and one
+Shortcut that returns a result, made in its Shortcuts app. On a simulator that
+had Leg before, uninstall it and run `xcrun simctl keychain <device> reset`: an
+uninstall keeps the saved provider, and the setup form then does not open.
 
 | Step | Expected |
 | --- | --- |
 | Install fresh and open | The provider form opens |
 | Add a provider key, the base URL and a model, then save | The chat opens and leg starts |
 | Ask for the longest video and allow Photos | The reply names the longest one |
+| Say "show it to me" | The chat shows that video, and a tap plays it |
+| Ask to import a file, and keep the file picker open for more than 30 seconds before you pick one | The picker stays open, and the reply names the picked file |
+| In the same chat, ask for something else from Photos, such as the newest photo | The reply names it, and no step is refused |
 | Register the Shortcut with **Add Shortcut**, tap its example, send it and allow the run | The app comes back by itself, and the reply has the result of the Shortcut |
 | Turn on airplane mode and send a prompt | The turn fails, and the card says that there is no network |
 | Turn it off and tap **Retry** | The same prompt gets its reply, without typing it again |
