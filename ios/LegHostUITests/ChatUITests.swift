@@ -367,11 +367,12 @@ final class ChatUITests: XCTestCase {
         XCTAssertFalse(app.buttons["chat-list"].exists)
         XCTAssertFalse(app.staticTexts["guest-fixture-state"].exists, "the first screen shows diagnostics")
         attachScreenshot("first-run")
+        let model = app.textFields["provider-model"]
+        XCTAssertTrue(model.waitForExistence(timeout: 30), "the model field is missing")
+        XCTAssertEqual(model.value as? String, "claude-sonnet-5-6",
+                       "the form does not offer the default model")
         key.tap()
         key.typeText("IOS_FIXTURE_CREDENTIAL_SENTINEL")
-        let model = app.textFields["provider-model"]
-        model.tap()
-        model.typeText("claude-ios-fixture")
         app.buttons["provider-save"].tap()
 
         XCTAssertTrue(app.staticTexts["chat-empty"].waitForExistence(timeout: 30), "the chat did not open")
