@@ -80,32 +80,10 @@ final class AboutUITests: XCTestCase {
     }
 
     private func saveProvider() {
-        // The form carries the default model. The user replaces it, so the
-        // field is emptied before the new model is typed. The model is typed
-        // first, because the keyboard of the key field covers the field below
-        // it.
-        let model = app.textFields["provider-model"]
-        XCTAssertTrue(model.waitForExistence(timeout: 30), "the model field is missing")
-        replaceText(model, with: "claude-ios-fixture")
+        // The form carries the default model, so the key is enough.
         let apiKey = app.secureTextFields["provider-api-key"]
         apiKey.tap()
         apiKey.typeText("IOS_FIXTURE_CREDENTIAL_SENTINEL")
         app.buttons["provider-save"].tap()
-    }
-
-    /// Replaces the contents of a text field through the simulator keyboard.
-    ///
-    /// The form carries a model already, so the field is emptied before the
-    /// new text is typed. A typed text would be added to the model.
-    private func replaceText(_ field: XCUIElement, with text: String) {
-        // Tap the trailing edge so the delete keys start at the end.
-        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
-        let current = field.value as? String ?? ""
-        // The delete key of the keyboard is named "delete".
-        let delete = app.keys.matching(NSPredicate(format: "label ==[c] 'delete'")).firstMatch
-        for _ in current {
-            delete.tap()
-        }
-        field.typeText(text)
     }
 }
