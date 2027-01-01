@@ -2653,8 +2653,8 @@ pub(crate) mod tests {
             Some(StopReason::ToolUse),
         );
         let transport = BudgetTransport::new(vec![
-            Ok(activation),
-            Ok(read_resource),
+            Ok(activation.clone()),
+            Ok(read_resource.clone()),
             Ok(AssistantReply::new("done")),
         ]);
         let mut registry = ToolRegistry::new();
@@ -2717,16 +2717,30 @@ pub(crate) mod tests {
 
         // A resumed process receives the old activation call and acknowledgement
         // as ordinary history, but its new snapshot starts with no loaded body.
+        // The model copies both calls from that history, old id included.
+        fs::write(
+            package.join("SKILL.md"),
+            "---\nname: writer\ndescription: A writing Skill.\n---\nCURRENT_SKILL_BODY_MARKER",
+        )
+        .unwrap();
         let fresh_catalog = discover_skill_catalog(&cwd, None, None, usize::MAX);
         let fresh_snapshot_id = fresh_catalog.snapshot_id.clone();
         assert_ne!(fresh_snapshot_id, snapshot_id);
         let resumed_state = SkillTurnState::new(None);
         resumed_state.use_catalog_for_next_turn(fresh_catalog);
-        let resumed_transport = BudgetTransport::new(vec![Ok(AssistantReply::new("fresh turn"))]);
+        let resumed_transport = BudgetTransport::new(vec![
+            Ok(activation),
+            Ok(read_resource),
+            Ok(AssistantReply::new("fresh turn")),
+        ]);
         let mut resumed_registry = ToolRegistry::new();
         resumed_registry.register(
             ActivateSkillTool::spec(),
             Box::new(ActivateSkillTool::new(resumed_state.clone())),
+        );
+        resumed_registry.register(
+            ReadSkillResourceTool::spec(),
+            Box::new(ReadSkillResourceTool::new(resumed_state.clone())),
         );
         let resumed_loop = ToolLoop::new(resumed_transport, resumed_registry, None)
             .with_skill_state(resumed_state);
@@ -2738,11 +2752,21 @@ pub(crate) mod tests {
             .run(&resumed_history)
             .expect("resumed turn completes");
         let requests = resumed_loop.transport.requests.borrow();
-        let prompt = requests[0].system_prompt.as_deref().unwrap();
-        assert!(prompt.contains(&fresh_snapshot_id));
-        assert!(!prompt.contains("PRIVATE_SKILL_BODY_MARKER"));
-        let persisted_history = format!("{:?}", requests[0].messages);
-        assert!(!persisted_history.contains("PRIVATE_SKILL_BODY_MARKER"));
+        let prompts: Vec<&str> = requests
+            .iter()
+            .map(|request| request.system_prompt.as_deref().unwrap())
+            .collect();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[0].contains(&fresh_snapshot_id));
+        assert!(!prompts[0].contains("SKILL_BODY_MARKER"));
+        assert!(prompts[1].contains("CURRENT_SKILL_BODY_MARKER"));
+        assert!(!prompts[1].contains("PRIVATE_RESOURCE_MARKER"));
+        assert!(prompts[2].contains("CURRENT_SKILL_BODY_MARKER"));
+        assert!(prompts[2].contains("PRIVATE_RESOURCE_MARKER"));
+        assert!(!prompts[2].contains("PRIVATE_SKILL_BODY_MARKER"));
+        let persisted_history = format!("{:?}", requests[2].messages);
+        assert!(!persisted_history.contains("SKILL_BODY_MARKER"));
+        assert!(!persisted_history.contains("PRIVATE_RESOURCE_MARKER"));
 
         fs::remove_dir_all(tree).unwrap();
     }

@@ -141,15 +141,17 @@ activate_skill(snapshot_id, name)
 ```
 
 The caller must explicitly select an exact catalog name from the current
-snapshot. On success, the host binds that catalog entry to its private package
-identity and loads exactly that package's complete `SKILL.md` body. The
-provider tool spelling is `activate_skill(snapshot_id, name)`: both values
-must match the current catalog, and the selected package must still match its
-discovered identity. The tool result is a short acknowledgement; the body is
-available only in the next composed provider request. It does not load another
-Skill, scan a neighboring package, or run a script. Fuzzy matching,
-prompt-triggered implicit activation, and path-based activation are not v1
-behavior.
+snapshot. The name alone selects the entry: `snapshot_id` is a required
+string, but an id of an earlier turn, which a model may copy from the
+conversation, is accepted and never brings back the package of that turn. On
+success, the host binds that catalog entry to its private package identity and
+loads exactly that package's complete `SKILL.md` body. The provider tool
+spelling is `activate_skill(snapshot_id, name)`: the name must be in the
+current catalog, and the selected package must still match its discovered
+identity. The tool result is a short acknowledgement; the body is available
+only in the next composed provider request. It does not load another Skill,
+scan a neighboring package, or run a script. Fuzzy matching, prompt-triggered
+implicit activation, and path-based activation are not v1 behavior.
 
 The host may then read a selected package resource with:
 
@@ -169,7 +171,7 @@ script remains a file; activation never executes it and frontmatter never
 grants a tool permission.
 
 Activation fails without injecting partial instructions when the name is
-missing, the snapshot is stale, the selected package changed after the
+missing from the current catalog, the selected package changed after the
 snapshot, the resource escapes its root, or the complete content exceeds the
 remaining context budget. These failures are explicit diagnostics, not a
 fallback to a different package.
