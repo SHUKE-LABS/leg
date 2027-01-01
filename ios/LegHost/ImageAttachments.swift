@@ -109,7 +109,7 @@ struct ImageAttachmentCandidate {
     let declaredMediaType: String?
 
     var thumbnail: UIImage? {
-        UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 64, height: 64))
+        UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 192, height: 192))
     }
 }
 

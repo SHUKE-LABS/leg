@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// One prompt of the conversation and what came back.
 struct ChatExchange: Identifiable, Equatable {
@@ -15,9 +16,17 @@ struct ChatExchange: Identifiable, Equatable {
     }
 
     let id: String
+    /// The prompt as the guest has it.
     let prompt: String
+    var attachment: ChatAttachment?
     var parts: [ChatPart] = []
     var state: State
+
+    /// The prompt without the line that names an attached file.
+    var text: String {
+        if case .file = attachment, let file = ChatAttachment.managedFile(in: prompt) { return file.text }
+        return prompt
+    }
 
     /// Whether the turn still has to end.
     var isOpen: Bool { state == .waiting || state == .running }
@@ -28,6 +37,40 @@ struct ChatExchange: Identifiable, Equatable {
         case .interrupted, .failed: return true
         case .waiting, .running, .done, .stopped: return false
         }
+    }
+}
+
+/// What was sent with a prompt.
+enum ChatAttachment: Equatable {
+    /// The name and the thumbnail are nil when the app did not send the photo.
+    case photo(name: String?, thumbnail: UIImage?)
+    case file(name: String)
+    case pastedText
+
+    /// What VoiceOver says before the text.
+    var spoken: String {
+        switch self {
+        case .photo(let name?, _): return String(localized: "Photo, \(name)")
+        case .photo(nil, _): return String(localized: "Photo")
+        case .file(let name): return String(localized: "File, \(name)")
+        case .pastedText: return String(localized: "Pasted text")
+        }
+    }
+
+    /// The file that the last line of `prompt` names, see `ChatPreview.prompt`,
+    /// and the text before that line.
+    static func managedFile(in prompt: String) -> (name: String, text: String)? {
+        guard let end = prompt.lastIndex(of: "\n") else { return nil }
+        let line = prompt[prompt.index(after: end)...]
+        guard let root = line.range(of: BridgeListener.managedGuestPath + "/") else { return nil }
+        // The label before the path is one word in the language of the app at that time.
+        let label = line[..<root.lowerBound].trimmingCharacters(in: .whitespaces)
+        guard label.hasSuffix(":") || label.hasSuffix("："), !label.contains(" ") else { return nil }
+        let path = line[root.upperBound...].split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard path.count == 2, BridgeValidation.isGeneratedID(path[0]), BridgeValidation.isSafeBasename(path[1]) else {
+            return nil
+        }
+        return (path[1], String(prompt[..<end]))
     }
 }
 
@@ -127,7 +170,7 @@ struct ChatTool: Equatable, Identifiable {
 
 /// Why a turn failed, in the words of the user.
 struct ChatFailure: Equatable {
-    enum Cause: Equatable { case unreachable, keyRefused, rateLimited, other }
+    enum Cause: Equatable { case unreachable, keyRefused, rateLimited, photoUnavailable, other }
 
     let cause: Cause
     /// The error as leg reports it.
@@ -158,6 +201,7 @@ struct ChatFailure: Equatable {
             return String(localized: "The provider cannot be reached: no network, or its host was not found.")
         case .keyRefused: return String(localized: "The provider refused the API key.")
         case .rateLimited: return String(localized: "The provider's rate limit is reached.")
+        case .photoUnavailable: return String(localized: "The photo is no longer available.")
         case .other: return String(localized: "leg could not finish this reply.")
         }
     }
@@ -167,6 +211,7 @@ struct ChatFailure: Equatable {
         case .unreachable: return String(localized: "Check the connection and the Base URL. Your message is kept.")
         case .keyRefused: return String(localized: "Check the key under Provider. Your message is kept.")
         case .rateLimited: return String(localized: "Wait a moment, then retry. Your message is kept.")
+        case .photoUnavailable: return String(localized: "Attach it again to send this message.")
         case .other: return String(localized: "Your message is kept.")
         }
     }
@@ -178,6 +223,7 @@ extension ChatExchange {
     init(_ turn: GuestSession.Turn) {
         id = "turn-\(turn.turnIndex)"
         prompt = turn.prompt
+        attachment = ChatAttachment.managedFile(in: prompt).map { .file(name: $0.name) }
         let results = Dictionary(turn.tools.map { ($0.toolUseId, $0) }, uniquingKeysWith: { $1 })
         for case .array(let blocks) in turn.toolRounds {
             for block in blocks {
@@ -206,6 +252,7 @@ extension ChatExchange {
     init(_ turn: GuestSessionSnapshot.ActiveTurn) {
         id = turn.turnId
         prompt = turn.prompt
+        attachment = ChatAttachment.managedFile(in: prompt).map { .file(name: $0.name) }
         state = .running
         parts = turn.tools.map {
             .tool(ChatTool(id: $0.toolUseId, name: $0.toolName, input: $0.input,
