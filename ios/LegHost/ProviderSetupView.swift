@@ -38,7 +38,7 @@ struct ProviderSetupView: View {
                 Text("Provider setup")
                     .font(.largeTitle.bold())
                 Text(required
-                     ? "leg answers through your own Anthropic account. Add its key and a model to start."
+                     ? "leg answers through your own Anthropic account. Add its key to start."
                      : "Replace or clear the provider leg uses.")
                     .font(.headline)
                 if showsHostState && required && !controller.detail.isEmpty {
@@ -65,7 +65,9 @@ struct ProviderSetupView: View {
                 textField("Base URL", value: $draft.baseURL,
                           identifier: "provider-base-url", field: .baseURL)
                 textField("Model", value: $draft.model,
-                          identifier: "provider-model", field: .model)
+                          identifier: "provider-model",
+                          placeholder: ProviderConfigurationDraft.defaultModel,
+                          field: .model)
                 DisclosureGroup("Advanced", isExpanded: $showsAdvanced) {
                     textField("Context window (tokens)", value: $draft.contextWindowTokens,
                               identifier: "provider-context-window", field: .contextWindowTokens)
@@ -114,11 +116,15 @@ struct ProviderSetupView: View {
     }
 
     /// A text or secure field with its field-level validation message.
+    ///
+    /// The placeholder of a field shows while it is empty. A model ID is not
+    /// translated, so it is passed as it is.
     @ViewBuilder
     private func textField(_ title: LocalizedStringKey,
                            value: Binding<String>,
                            identifier: String,
                            secure: Bool = false,
+                           placeholder: String? = nil,
                            field: ProviderConfigurationField) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
@@ -127,8 +133,14 @@ struct ProviderSetupView: View {
             Group {
                 if secure {
                     SecureField("", text: value)
+                        // iOS treats a secure field as a password of the app
+                        // and offers to store it when the form goes away. The
+                        // key is a token of a service, so the field takes the
+                        // content type of a one-time code, which keeps it out
+                        // of the password manager.
+                        .textContentType(.oneTimeCode)
                 } else {
-                    TextField("", text: value)
+                    TextField("", text: value, prompt: placeholder.map { Text(verbatim: $0) })
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }

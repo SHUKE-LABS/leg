@@ -361,12 +361,12 @@
         }
       }
     },
-    "Enter a model name." : {
+    "Enter a model name, for example claude-sonnet-5-6." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请输入模型名称。"
+            "value" : "请输入模型名称，例如 claude-sonnet-5-6。"
           }
         }
       }
@@ -631,12 +631,12 @@
         }
       }
     },
-    "leg answers through your own Anthropic account. Add its key and a model to start." : {
+    "leg answers through your own Anthropic account. Add its key to start." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "leg 通过你自己的 Anthropic 账户回答。请填写密钥和模型以开始使用。"
+            "value" : "leg 通过你自己的 Anthropic 账户回答。请填写密钥以开始使用。"
           }
         }
       }
