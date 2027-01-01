@@ -236,11 +236,11 @@ impl SkillTurnState {
         });
     }
 
-    /// Loads one exact catalog entry after validating its snapshot and package
+    /// Loads one exact entry of the current catalog after validating its package
     /// identity. The tool result is a short acknowledgement; body text is
     /// added only to the next composed provider request.
-    pub(crate) fn activate(&self, snapshot_id: &str, name: &str) -> Result<String, String> {
-        let entry = self.entry_for_snapshot(snapshot_id, name)?;
+    pub(crate) fn activate(&self, name: &str) -> Result<String, String> {
+        let entry = self.current_entry(name)?;
         let body = load_skill_body(&entry)?;
         let acknowledgement = format!("Skill '{name}' activated for this turn.");
 
@@ -270,13 +270,8 @@ impl SkillTurnState {
 
     /// Loads a bounded resource from an already activated package and adds it
     /// to the next provider request without returning its contents.
-    pub(crate) fn read_resource(
-        &self,
-        snapshot_id: &str,
-        name: &str,
-        relative_path: &str,
-    ) -> Result<String, String> {
-        let entry = self.entry_for_snapshot(snapshot_id, name)?;
+    pub(crate) fn read_resource(&self, name: &str, relative_path: &str) -> Result<String, String> {
+        let entry = self.current_entry(name)?;
         {
             let turn = self.0.borrow();
             if !turn.active.contains_key(name) {
@@ -315,18 +310,14 @@ impl SkillTurnState {
         Ok(acknowledgement)
     }
 
-    fn entry_for_snapshot(&self, snapshot_id: &str, name: &str) -> Result<SkillEntry, String> {
+    /// A name is unique in the current catalog, which lists what is installed
+    /// now, so the name alone selects the entry.
+    fn current_entry(&self, name: &str) -> Result<SkillEntry, String> {
         let turn = self.0.borrow();
         let catalog = turn
             .catalog
             .as_ref()
             .ok_or_else(|| "Skill unavailable: no active catalog snapshot.".to_string())?;
-        if catalog.snapshot_id != snapshot_id {
-            return Err(
-                "Skill unavailable: snapshot is stale; select from the current catalog."
-                    .to_string(),
-            );
-        }
         catalog
             .skills
             .iter()
@@ -2105,22 +2096,21 @@ mod tests {
         )
         .unwrap();
         let catalog = discover(&cwd, None, None);
-        let snapshot_id = catalog.snapshot_id.clone();
         let state = SkillTurnState::new(None);
         state.begin_turn_with_catalog(catalog);
 
         let activation = state
-            .activate(&snapshot_id, "writer")
+            .activate("writer")
             .expect("activate exact catalog entry");
         assert!(activation.contains("activated"));
         assert!(!activation.contains("PRIVATE_SKILL_BODY_MARKER"));
         let repeated = state
-            .activate(&snapshot_id, "writer")
+            .activate("writer")
             .expect("duplicate activation remains idempotent");
         assert!(repeated.contains("activated"));
 
         let resource = state
-            .read_resource(&snapshot_id, "writer", "references/guide.md")
+            .read_resource("writer", "references/guide.md")
             .expect("read selected package resource");
         assert!(resource.contains("loaded"));
         assert!(!resource.contains("PRIVATE_RESOURCE_MARKER"));
@@ -2132,7 +2122,7 @@ mod tests {
     }
 
     #[test]
-    fn activation_rejects_unknown_stale_changed_and_oversized_packages() {
+    fn activation_rejects_unknown_changed_and_oversized_packages() {
         let tree = TempTree::new("activation-errors");
         let cwd = tree.path().join("workspace");
         let root = cwd.join(".agents/skills");
@@ -2149,31 +2139,25 @@ mod tests {
             "---\nname: malformed\ndescription: [bad\n---\nbody",
         );
         let catalog = discover(&cwd, None, None);
-        let snapshot_id = catalog.snapshot_id.clone();
         let state = SkillTurnState::new(None);
         state.begin_turn_with_catalog(catalog.clone());
 
         assert!(
             state
-                .activate(&snapshot_id, "missing")
+                .activate("missing")
                 .unwrap_err()
                 .contains("not in the current catalog")
         );
         assert!(
             state
-                .activate(&snapshot_id, "malformed")
+                .activate("malformed")
                 .unwrap_err()
                 .contains("not in the current catalog")
         );
+        assert!(state.activate("oversized").unwrap_err().contains("64 KiB"));
         assert!(
             state
-                .activate(&snapshot_id, "oversized")
-                .unwrap_err()
-                .contains("64 KiB")
-        );
-        assert!(
-            state
-                .activate(&snapshot_id, "bad-body")
+                .activate("bad-body")
                 .unwrap_err()
                 .contains("malformed or unavailable")
         );
@@ -2185,20 +2169,15 @@ mod tests {
         .unwrap();
         assert!(
             state
-                .activate(&snapshot_id, "changed")
+                .activate("changed")
                 .unwrap_err()
                 .contains("changed after catalog discovery")
         );
 
-        let refreshed = discover(&cwd, None, None);
-        state.begin_turn_with_catalog(refreshed.clone());
-        assert!(
-            state
-                .activate(&snapshot_id, "changed")
-                .unwrap_err()
-                .contains("snapshot is stale")
-        );
+        state.begin_turn_with_catalog(discover(&cwd, None, None));
         assert!(!state.compose_prompt(None).unwrap().contains("after"));
+        state.activate("changed").unwrap();
+        assert!(state.compose_prompt(None).unwrap().contains("after"));
     }
 
     #[test]
@@ -2222,56 +2201,55 @@ mod tests {
         symlink_file(&outside, &package.join("references/escape.md"));
 
         let catalog = discover(&cwd, None, None);
-        let snapshot_id = catalog.snapshot_id.clone();
         let state = SkillTurnState::new(None);
         state.begin_turn_with_catalog(catalog);
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "references/large.md")
+                .read_resource("reader", "references/large.md")
                 .unwrap_err()
                 .contains("activate the Skill in this turn first")
         );
-        state.activate(&snapshot_id, "reader").unwrap();
+        state.activate("reader").unwrap();
 
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "missing.md")
+                .read_resource("reader", "missing.md")
                 .unwrap_err()
                 .contains("missing or unreadable")
         );
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "references/large.md")
+                .read_resource("reader", "references/large.md")
                 .unwrap_err()
                 .contains("64 KiB")
         );
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "references/directory")
+                .read_resource("reader", "references/directory")
                 .unwrap_err()
                 .contains("not a regular file")
         );
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "../outside.md")
+                .read_resource("reader", "../outside.md")
                 .unwrap_err()
                 .contains("normalized relative path")
         );
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "/outside.md")
+                .read_resource("reader", "/outside.md")
                 .unwrap_err()
                 .contains("normalized relative path")
         );
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "C:/outside.md")
+                .read_resource("reader", "C:/outside.md")
                 .unwrap_err()
                 .contains("normalized relative path")
         );
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "references/escape.md")
+                .read_resource("reader", "references/escape.md")
                 .unwrap_err()
                 .contains("leaves the selected package")
         );
@@ -2288,7 +2266,7 @@ mod tests {
         .unwrap();
         assert!(
             state
-                .read_resource(&snapshot_id, "reader", "references/large.md")
+                .read_resource("reader", "references/large.md")
                 .unwrap_err()
                 .contains("package changed after catalog discovery")
         );
@@ -2304,7 +2282,6 @@ mod tests {
             &"large content ".repeat(50),
         );
         let catalog = discover(&cwd, None, None);
-        let snapshot_id = catalog.snapshot_id.clone();
         let state = SkillTurnState::new(Some(ContextBudget {
             window_tokens: 100,
             reserve_tokens: 50,
@@ -2314,7 +2291,7 @@ mod tests {
         state.set_remaining_context_tokens(50, 0, 1.0);
 
         let error = state
-            .activate(&snapshot_id, "budgeted")
+            .activate("budgeted")
             .expect_err("body does not fit the remaining input allowance");
         assert!(error.contains("remaining context budget"));
         assert!(
@@ -2341,18 +2318,17 @@ mod tests {
         )
         .unwrap();
         let catalog = discover(&cwd, None, None);
-        let snapshot_id = catalog.snapshot_id.clone();
         let state = SkillTurnState::new(Some(ContextBudget {
             window_tokens: 1000,
             reserve_tokens: 100,
             keep_recent_tokens: 100,
         }));
         state.begin_turn_with_catalog(catalog);
-        state.activate(&snapshot_id, "budgeted").unwrap();
+        state.activate("budgeted").unwrap();
         state.set_remaining_context_tokens(900, 0, 1.0);
 
         let error = state
-            .read_resource(&snapshot_id, "budgeted", "references/guide.md")
+            .read_resource("budgeted", "references/guide.md")
             .expect_err("resource does not fit the remaining input allowance");
         assert!(error.contains("remaining context budget"));
         assert!(
@@ -2387,22 +2363,17 @@ mod tests {
         )
         .unwrap();
         let catalog = discover(&cwd, None, None);
-        let snapshot_id = catalog.snapshot_id.clone();
         let state = SkillTurnState::new(None);
         state.begin_turn_with_catalog(catalog);
-        state.activate(&snapshot_id, "large").unwrap();
+        state.activate("large").unwrap();
         for index in 0..3 {
             state
-                .read_resource(
-                    &snapshot_id,
-                    "large",
-                    &format!("references/resource-{index}.md"),
-                )
+                .read_resource("large", &format!("references/resource-{index}.md"))
                 .expect("combined resources remain below the per-turn cap");
         }
 
         let error = state
-            .read_resource(&snapshot_id, "large", "references/resource-3.md")
+            .read_resource("large", "references/resource-3.md")
             .expect_err("four complete resources exceed the per-turn cap");
         assert!(error.contains("256 KiB per-turn activation limit"));
         assert!(!state.compose_prompt(None).unwrap().contains(fourth_marker));
