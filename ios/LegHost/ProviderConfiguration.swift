@@ -53,11 +53,18 @@ struct ProviderConfigurationDraft: Equatable {
     /// The context window stays a string until validation can report a field error.
     var contextWindowTokens: String
 
+    /// The model a first-run form offers.
+    ///
+    /// It is the model of the Anthropic endpoint, so a user with only a key
+    /// can save the setup. A user with another provider replaces it. The
+    /// guidance of an empty model names it as the example.
+    static let defaultModel = "claude-sonnet-5-6"
+
     /// An empty first-run form with the supported provider selected.
     static let empty = ProviderConfigurationDraft(provider: .anthropic,
                                                   apiKey: "",
                                                   baseURL: "https://api.anthropic.com",
-                                                  model: "",
+                                                  model: defaultModel,
                                                   contextWindowTokens: "200000")
 
     init(provider: HostProvider,
@@ -115,7 +122,7 @@ enum ProviderConfigurationValidationError: LocalizedError, Equatable {
         case .invalidBaseURL:
             return String(localized: "Enter an absolute http:// or https:// URL with a host.")
         case .emptyModel:
-            return String(localized: "Enter a model name.")
+            return String(localized: "Enter a model name, for example claude-sonnet-5-6.")
         case .invalidContextWindow:
             return String(localized: "Enter a positive whole number of tokens.")
         }
