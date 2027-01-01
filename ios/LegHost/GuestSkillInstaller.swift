@@ -49,7 +49,7 @@ struct GuestSkillInstallError: Error, LocalizedError, Equatable {
 /// installer owns it:
 ///
 /// ```json
-/// {"digest":"…","digest_algorithm":"sha256","owner":"leg-ios-bundled","package":"mobile-media-files","schema":"leg.skill-install/v1","version":"1.0.2"}
+/// {"digest":"…","digest_algorithm":"sha256","owner":"leg-ios-bundled","package":"mobile-media-files","schema":"leg.skill-install/v1","version":"1.0.3"}
 /// ```
 ///
 /// A target the installer does not own — no manifest, a manifest that is not
