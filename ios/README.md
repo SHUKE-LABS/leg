@@ -933,7 +933,7 @@ memory and it never becomes a place where a credential is stored.
 | `-leghost-runtime-corrupt` | The run reports the pinned runtime files as corrupt. |
 | `-leghost-unsupported-architecture` | The run reports an architecture the guest cannot run on. |
 | `-leghost-low-storage` | The run reports the container as too small for the import. |
-| `-leghost-slow-start` | The guest starts 20 seconds later, so a test can type during the start. |
+| `-leghost-slow-start` | Debug builds only. The guest does not start until a test posts the Darwin notification `com.shukelabs.leg.slow-start.release` in the same simulator, so the test can type during the start. Without a release the start goes on after 120 seconds. |
 
 The environment variable `LEGHOST_TERMINAL=1` opens a Debug build on the
 terminal instead of the chat. The UI tests of the terminal set it.
@@ -1153,6 +1153,11 @@ from a simulator that was booted for it. Pass the names of the tests to run
 only some of them. The script runs the build of `xcodebuild build-for-testing`
 in `build/dd`; `--class LegHostUITests/BridgeCapabilityUITests <test ...>`
 runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
+
+The Files cases in `ChatUITests` open the native picker. On a fresh simulator,
+place `Example.txt` containing `chat document` in the root of On My iPhone
+before running them. The `ui-chat-actions` shard seeds it before the first
+reboot.
 
 
 ## Host fixtures

@@ -1,4 +1,5 @@
 import XCTest
+import notify
 
 /// The chat, which is the first screen of the app.
 ///
@@ -29,6 +30,8 @@ final class ChatUITests: XCTestCase {
         send("hello there")
         XCTAssertTrue(app.staticTexts["chat-prompt"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["chat-starting"].exists, "the prompt did not wait for the start")
+        // The name is the one of `SlowStartHold.releaseName` in the app.
+        XCTAssertEqual(notify_post("com.shukelabs.leg.slow-start.release"), 0, "the start was not released")
 
         XCTAssertTrue(reply("first part").waitForExistence(timeout: startTimeout), "no reply")
         XCTAssertFalse(reply("second part").exists, "the reply came in one piece")
@@ -226,7 +229,8 @@ final class ChatUITests: XCTestCase {
     }
 
     func testChatFilesExample() {
-        launch(arguments: ["-leghost-chat-document"])
+        launch()
+        prepareDocument()
         example("files", "Import a file from Files")
         pickDocument()
         completed()
@@ -241,7 +245,7 @@ final class ChatUITests: XCTestCase {
     }
 
     private func shortcut(_ kind: String, prompt: String) {
-        launch(arguments: ["-leghost-shortcuts-fixture", "-leghost-chat-document"])
+        launch(arguments: ["-leghost-shortcuts-fixture"])
         let add = app.buttons["example-add"]
         XCTAssertTrue(add.waitForExistence(timeout: 30))
         add.tap()
@@ -256,6 +260,7 @@ final class ChatUITests: XCTestCase {
         name.typeText("Example")
         app.buttons["shortcut-save"].tap()
         app.buttons["shortcut-done"].tap()
+        if kind == "File" { prepareDocument() }
         example("Example", prompt)
         if kind == "File" { pickDocument() }
         let allow = app.alerts["Run Shortcut?"].buttons["Allow"]
@@ -264,10 +269,15 @@ final class ChatUITests: XCTestCase {
         completed()
     }
 
-    private func example(_ id: String, _ prompt: String) {
+    private func readyAddButton() -> XCUIElement {
         let add = app.buttons["chat-add"]
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"), object: add)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: startTimeout), .completed)
+        return add
+    }
+
+    private func example(_ id: String, _ prompt: String) {
+        _ = readyAddButton()
         let button = app.buttons["example-\(id)"]
         XCTAssertTrue(button.waitForExistence(timeout: 30))
         button.tap()
@@ -283,21 +293,29 @@ final class ChatUITests: XCTestCase {
         XCTFail("Expected native control missing: \(item)", line: line)
     }
 
+    // Open Files before starting a timed bridge request so the system
+    // picker has already loaded the local provider and remembers its location.
+    private func prepareDocument() {
+        readyAddButton().tap()
+        app.buttons["chat-add-File"].tap()
+        pickDocument()
+        let remove = app.buttons["chat-remove"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 15), "the selected file did not reach the preview")
+        remove.tap()
+    }
+
     private func pickDocument() {
-        // Files opens either in Documents or one level up at On My iPhone.
-        // Tap the cell itself. Tapping its text can leave the folder unopened.
-        let folder = "LegHost, Container"
-        let entry = app.cells.matching(NSPredicate(format: "identifier == %@ OR label BEGINSWITH 'Example'", folder)).firstMatch
-        requireSheet(entry)
-        if entry.identifier == folder {
-            entry.tap()
-            let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
+        let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
+        let browse = app.buttons["Browse"].firstMatch
+        requireSheet(browse)
+        if !file.waitForExistence(timeout: 2) {
+            if !browse.isSelected { browse.tap() }
+            let local = app.cells.matching(NSPredicate(format: "label BEGINSWITH 'On My iPhone'")).firstMatch
+            if local.waitForExistence(timeout: 5) { local.tap() }
             requireSheet(file)
-            file.tap()
-        } else {
-            entry.tap()
         }
-        let open = app.buttons["Open"]
+        file.tap()
+        let open = app.buttons["Open"].firstMatch
         if open.waitForExistence(timeout: 2) { open.tap() }
     }
 
@@ -307,7 +325,7 @@ final class ChatUITests: XCTestCase {
     }
 
     func testChatFilePreview() {
-        launch(arguments: ["-leghost-chat-document"])
+        launch()
         preview("File", prompt: "Read this")
     }
 
@@ -317,12 +335,8 @@ final class ChatUITests: XCTestCase {
     }
 
     private func preview(_ source: String, prompt: String) {
-        let add = app.buttons["chat-add"]
-        let enabled = NSPredicate(format: "exists == true AND enabled == true")
         for attempt in 1...2 {
-            let ready = XCTNSPredicateExpectation(predicate: enabled, object: add)
-            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: startTimeout), .completed)
-            add.tap()
+            readyAddButton().tap()
             app.buttons["chat-add-\(source)"].tap()
             if source == "File" { pickDocument() }
             let item = app.staticTexts["chat-preview"]

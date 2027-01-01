@@ -61,13 +61,8 @@ final class LiveDocumentPresenter: BridgeDocumentPresenter {
     nonisolated init() {}
 
     func pickFileToImport() async throws -> URL {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
-        #if DEBUG && targetEnvironment(simulator)
-        if ProcessInfo.processInfo.arguments.contains("-leghost-chat-document") {
-            picker.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        }
-        #endif
-        return try await present(picker)
+        // Import accepts regular files. Directory selection belongs to export.
+        try await present(UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: false))
     }
 
     func pickExportDirectory() async throws -> URL {
