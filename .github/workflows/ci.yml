@@ -16,8 +16,13 @@ concurrency:
 jobs:
   change-detection:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       run_ios: ${{ steps.detect.outputs.run_ios }}
+      ios_reused_from: ${{ steps.detect.outputs.ios_reused_from }}
+      ios_checks: ${{ steps.detect.outputs.ios_checks }}
       run_android: ${{ steps.detect.outputs.run_android }}
     steps:
       - uses: actions/checkout@v5
@@ -33,6 +38,10 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           PUSH_HEAD_SHA: ${{ github.sha }}
+          # No job, test, or app target reads these three guides. They are named
+          # because some other .md files under ios/ are bundled into the app.
+          IOS_PATHS: '^(ios/(?!(README|RELEASE|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)'
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -86,11 +95,17 @@ jobs:
           if [[ "${EVENT_NAME}" == "push" ]]; then
             echo "push; skipping iOS jobs"
             echo "run_ios=false" >>"${GITHUB_OUTPUT}"
-          # No job, test, or app target reads these three guides. They are named
-          # because some other .md files under ios/ are bundled into the app.
-          elif grep -Pq '^(ios/(?!(README|RELEASE|physical-device-validation)\.md$)|\.github/workflows/ci\.yml$)' <<<"${changed_files}"; then
-            echo "iOS-affecting paths changed; running iOS jobs"
-            echo "run_ios=true" >>"${GITHUB_OUTPUT}"
+          elif grep -Pq "${IOS_PATHS}" <<<"${changed_files}"; then
+            # The PR's own iOS files match again after each update from main.
+            # The iOS jobs are reused, not run, when the head is a merge commit,
+            # the diff from its first parent has no iOS-affecting path, and
+            # every iOS job passed or was itself reused on that parent. In every
+            # other case, and when a read fails, they run.
+            echo "iOS-affecting paths changed; looking for a result to reuse"
+            if ! decision="$(python3 scripts/reuse-ios-result.py "${head}")"; then
+              decision="run_ios=true"
+            fi
+            printf '%s\n' "${decision}" | tee -a "${GITHUB_OUTPUT}"
           else
             echo "no iOS-affecting paths changed; skipping iOS jobs"
             echo "run_ios=false" >>"${GITHUB_OUTPUT}"
@@ -654,6 +669,25 @@ jobs:
             binary="${binary}.exe"
           fi
           test "$("./${binary}" --version)" = "leg ${version}"
+
+  # Reports each iOS check as passed when change-detection reuses a result. A
+  # skipped check would not do: the merge waits for each name that passed on the
+  # head before the update.
+  ios-reused:
+    needs: [change-detection]
+    if: ${{ needs.change-detection.outputs.ios_reused_from != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    strategy:
+      matrix:
+        check: ${{ fromJSON(needs.change-detection.outputs.ios_checks || '[]') }}
+    name: ${{ matrix.check }}
+    steps:
+      - name: Name the commit of the reused result
+        env:
+          REUSED_FROM: ${{ needs.change-detection.outputs.ios_reused_from }}
+        run: echo "This check passed on ${REUSED_FROM}. The update after it changes no iOS-affecting path."
 
   ios-shortcut-bridge:
     needs: [change-detection]
@@ -1257,6 +1291,9 @@ jobs:
 
       - name: Test development install script
         run: python3 scripts/tests/test_dev_script.py
+
+      - name: Test the reuse of an iOS result
+        run: python3 scripts/tests/test_reuse_ios_result.py
 
       - name: Test Android guest setup script
         run: bash android/tests/setup-guest-test.sh
