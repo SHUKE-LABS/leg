@@ -25,8 +25,10 @@ pinned guest bundle and the pinned Alpine root. On launch it
 ## The screens
 
 The app opens on the chat. On the first run there is no provider yet, so the
-provider form comes first, with a button to About. Once it is saved, the chat
-opens and leg starts; no restart is needed.
+provider form comes first, with a button to About. The form offers the model
+`claude-sonnet-5-6`, so the API key is enough; another model can be typed in
+its place. Once it is saved, the chat opens and leg starts; no restart is
+needed.
 
 ![A reply, a failed turn and the side list on the smallest and the largest iPhone](docs/chat-en-light.png)
 
@@ -833,7 +835,9 @@ anything is provisioned, booted or started.
 The configuration is one Keychain generic password. On first launch the host
 shows a setup form when the item is missing. The form accepts only the
 Anthropic Messages provider, an API key, an absolute HTTP(S) base URL, a model
-and a positive context-window token count. The API key is a secure field and
+and a positive context-window token count. The model field starts with
+`claude-sonnet-5-6`; an emptied field shows that model as its placeholder and
+its guidance names it as the example. The API key is a secure field and
 never appears in diagnostics. Provider settings can replace or clear the item;
 the running guest keeps its already loaded configuration, and the next launch
 reads the newly stored item.
@@ -847,7 +851,7 @@ reads the newly stored item.
 Its data is UTF-8 JSON with exactly these five keys:
 
 ```json
-{"provider":"anthropic","api_key":"sk-ant-...","base_url":"https://api.anthropic.com","model":"claude-sonnet-4-5","context_window_tokens":200000}
+{"provider":"anthropic","api_key":"sk-ant-...","base_url":"https://api.anthropic.com","model":"claude-sonnet-5-6","context_window_tokens":200000}
 ```
 
 `context_window_tokens` has to be a positive number. The host reports two

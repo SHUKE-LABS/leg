@@ -80,12 +80,10 @@ final class AboutUITests: XCTestCase {
     }
 
     private func saveProvider() {
+        // The form carries the default model, so the key is enough.
         let apiKey = app.secureTextFields["provider-api-key"]
         apiKey.tap()
         apiKey.typeText("IOS_FIXTURE_CREDENTIAL_SENTINEL")
-        let model = app.textFields["provider-model"]
-        model.tap()
-        model.typeText("claude-ios-fixture")
         app.buttons["provider-save"].tap()
     }
 }
