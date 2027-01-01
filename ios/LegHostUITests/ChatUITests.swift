@@ -217,20 +217,29 @@ final class ChatUITests: XCTestCase {
     }
 
     func testChatManagedVideo() {
-        completePhotosRequest(prompt: "Approve and show the ten-second video")
+        completePhotosRequest(prompt: "Approve and show the thirty-second video")
         let card = app.buttons["chat-media"]
         XCTAssertTrue(card.waitForExistence(timeout: 20))
         XCTAssertEqual(card.label, "Video, Clip.mp4")
-        XCTAssertEqual(card.value as? String, "0:10")
+        XCTAssertEqual(card.value as? String, "0:30")
         card.tap()
+        let preview = app.otherElements["QLPreviewControllerView"].firstMatch
+        requireSheet(preview)
         let play = app.buttons["Play"].firstMatch
         let pause = app.buttons["Pause"].firstMatch
-        // Quick Look can start playback as soon as it opens.
-        if !pause.waitForExistence(timeout: 2) {
-            requireSheet(play)
-            play.tap()
-            XCTAssertTrue(pause.waitForExistence(timeout: 2))
+        // Quick Look may autoplay or hide its controls.
+        if pause.waitForExistence(timeout: 3) { return }
+        if !play.exists {
+            preview.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+            if pause.waitForExistence(timeout: 2) { return }
         }
+        if play.waitForExistence(timeout: 5) {
+            play.tap()
+            if pause.waitForExistence(timeout: 5) { return }
+        }
+        attachScreenshot("Missing playback controls")
+        add(XCTAttachment(string: app.debugDescription))
+        XCTFail("Quick Look did not show a playing video.")
     }
 
     func testChatManagedImage() {
@@ -341,6 +350,7 @@ final class ChatUITests: XCTestCase {
     private func requireSheet(_ item: XCUIElement, line: UInt = #line) {
         guard !item.waitForExistence(timeout: 45) else { return }
         attachScreenshot("Missing native control")
+        add(XCTAttachment(string: app.debugDescription))
         XCTFail("Expected native control missing: \(item)", line: line)
     }
 

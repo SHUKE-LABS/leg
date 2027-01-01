@@ -90,7 +90,7 @@ for test in "${tests[@]}"; do
     xcrun simctl boot "${udid}" >/dev/null 2>&1
     xcrun simctl bootstatus "${udid}" -b >/dev/null 2>&1
     if [[ "${test}" == testChatManagedVideo ]]; then
-        xcrun simctl addmedia "${udid}" "${ROOT}/ios/tests/TenSeconds.mp4"
+        xcrun simctl addmedia "${udid}" "${ROOT}/ios/tests/ThirtySeconds.mp4"
     fi
     xcrun simctl terminate "${udid}" com.shukelabs.leg >/dev/null 2>&1 || true
     sleep 2
