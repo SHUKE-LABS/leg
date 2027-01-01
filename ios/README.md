@@ -98,6 +98,18 @@ encoded message must fit in 64 KiB, including JSON escaping and metadata.
 **Remove** drops the preview. An unsent preview survives a guest restart
 in memory. Stopping before submission restores it with the draft.
 
+A sent message shows the thumbnail of its photo, the name of its file, or that
+it has pasted text. The session gives out neither the name nor the bytes of a
+photo, so the app keeps the name and a small thumbnail in
+`Library/Application Support/LegHost/sent-photos` (`SentPhotoStore.swift`), and
+sends a photo only when that record is written. A photo from another client
+shows as **Photo**. The mark of pasted text lasts until the app ends or another
+conversation opens.
+
+**Retry** sends no bytes: the guest has the photo in its session. If the guest
+refuses the retry and the app no longer has the photo in memory, nothing is
+sent, and the message asks to attach it again.
+
 ## The guest root
 
 `leg-tui` uses the directory it starts in as the workspace of a new session,

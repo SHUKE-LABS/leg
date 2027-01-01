@@ -322,20 +322,24 @@ final class ChatUITests: XCTestCase {
 
     func testChatPhotoPreview() {
         launch(arguments: ["-leghost-image-fixture", "png"])
-        preview("Photo", prompt: "Inspect photo")
+        preview("Photo", prompt: "Inspect photo", sent: "Photo, fixture-photos.png, Inspect photo")
+        app.terminate()
+        launch(reset: false)
+        XCTAssertTrue(sent("Photo, fixture-photos.png, Inspect photo").waitForExistence(timeout: startTimeout),
+                      "the relaunch lost the photo")
     }
 
     func testChatFilePreview() {
         launch()
-        preview("File", prompt: "Read this")
+        preview("File", prompt: "Read this", sent: "File, Example.txt, Read this")
     }
 
     func testChatPastePreview() {
         launch(arguments: ["-leghost-chat-paste"])
-        preview("Paste", prompt: "Read this")
+        preview("Paste", prompt: "Read this", sent: "Pasted text, Read this\nchat clipboard")
     }
 
-    private func preview(_ source: String, prompt: String) {
+    private func preview(_ source: String, prompt: String, sent label: String) {
         for attempt in 1...2 {
             readyAddButton().tap()
             app.buttons["chat-add-\(source)"].tap()
@@ -349,7 +353,15 @@ final class ChatUITests: XCTestCase {
             }
         }
         send(prompt)
+        // VoiceOver reads the attachment and the text as one element.
+        XCTAssertTrue(sent(label).waitForExistence(timeout: 10), "the message does not show what was sent")
         completed()
+        XCTAssertTrue(sent(label).exists, "the recorded message does not show what was sent")
+        attachScreenshot("sent-\(source)")
+    }
+
+    private func sent(_ label: String) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "identifier == 'chat-prompt' AND label == %@", label)).firstMatch
     }
 
     private func completed() {

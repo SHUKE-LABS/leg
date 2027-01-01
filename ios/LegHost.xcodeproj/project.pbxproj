@@ -76,7 +76,9 @@
 		GG11GG11GG11GG11GG11008B /* BridgeCapabilityUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG11000B /* BridgeCapabilityUITests.swift */; };
 		GG11GG11GG11GG11GG11008C /* SkillRelaunchUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG11000C /* SkillRelaunchUITests.swift */; };
 		HH11HH11HH11HH11HH110081 /* ImageAttachments.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH11HH11HH11HH11HH110001 /* ImageAttachments.swift */; };
+		HH11HH11HH11HH11HH110084 /* SentPhotoStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH11HH11HH11HH11HH110004 /* SentPhotoStore.swift */; };
 		HH11HH11HH11HH11HH110082 /* ImageAttachmentsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH11HH11HH11HH11HH110002 /* ImageAttachmentsTests.swift */; };
+		HH11HH11HH11HH11HH110085 /* SentPhotoStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH11HH11HH11HH11HH110005 /* SentPhotoStoreTests.swift */; };
 		HH11HH11HH11HH11HH110083 /* ImageAttachmentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH11HH11HH11HH11HH110003 /* ImageAttachmentUITests.swift */; };
 		GG11GG11GG11GG11GG11008D /* skills in Resources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG11000D /* skills */; };
 		JJ11JJ11JJ11JJ11JJ110081 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ11JJ11JJ11JJ11JJ110001 /* AboutView.swift */; };
@@ -183,7 +185,9 @@
 		GG11GG11GG11GG11GG11000B /* BridgeCapabilityUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeCapabilityUITests.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG11000C /* SkillRelaunchUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillRelaunchUITests.swift; sourceTree = "<group>"; };
 		HH11HH11HH11HH11HH110001 /* ImageAttachments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAttachments.swift; sourceTree = "<group>"; };
+		HH11HH11HH11HH11HH110004 /* SentPhotoStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SentPhotoStore.swift; sourceTree = "<group>"; };
 		HH11HH11HH11HH11HH110002 /* ImageAttachmentsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAttachmentsTests.swift; sourceTree = "<group>"; };
+		HH11HH11HH11HH11HH110005 /* SentPhotoStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SentPhotoStoreTests.swift; sourceTree = "<group>"; };
 		HH11HH11HH11HH11HH110003 /* ImageAttachmentUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAttachmentUITests.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG11000D /* skills */ = {isa = PBXFileReference; lastKnownFileType = folder; path = skills; sourceTree = "<group>"; };
 		JJ11JJ11JJ11JJ11JJ110001 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
@@ -270,6 +274,7 @@
 				GG11GG11GG11GG11GG110009 /* FilesAdapterTests.swift */,
 				GG11GG11GG11GG11GG11000A /* GuestSkillInstallerTests.swift */,
 				HH11HH11HH11HH11HH110002 /* ImageAttachmentsTests.swift */,
+				HH11HH11HH11HH11HH110005 /* SentPhotoStoreTests.swift */,
 				II11II11II11II11II110004 /* GuestInputLogTests.swift */,
 				LL11LL11LL11LL11LL110006 /* GuestSessionServiceTests.swift */,
 				MM11MM11MM11MM11MM110010 /* ChatModelTests.swift */,
@@ -306,6 +311,7 @@
 				GG11GG11GG11GG11GG110004 /* FilesAdapter.swift */,
 				GG11GG11GG11GG11GG110005 /* GuestSkillInstaller.swift */,
 				HH11HH11HH11HH11HH110001 /* ImageAttachments.swift */,
+				HH11HH11HH11HH11HH110004 /* SentPhotoStore.swift */,
 				II11II11II11II11II110002 /* GuestInputLog.swift */,
 				LL11LL11LL11LL11LL110002 /* GuestSessionService.swift */,
 				MM11MM11MM11MM11MM110002 /* ChatExchange.swift */,
@@ -608,6 +614,7 @@
 				GG11GG11GG11GG11GG110084 /* FilesAdapter.swift in Sources */,
 				GG11GG11GG11GG11GG110085 /* GuestSkillInstaller.swift in Sources */,
 				HH11HH11HH11HH11HH110081 /* ImageAttachments.swift in Sources */,
+				HH11HH11HH11HH11HH110084 /* SentPhotoStore.swift in Sources */,
 				II11II11II11II11II110001 /* GuestInputLog.swift in Sources */,
 				LL11LL11LL11LL11LL110001 /* GuestSessionService.swift in Sources */,
 				MM11MM11MM11MM11MM110001 /* ChatExchange.swift in Sources */,
@@ -652,6 +659,7 @@
 				GG11GG11GG11GG11GG110089 /* FilesAdapterTests.swift in Sources */,
 				GG11GG11GG11GG11GG11008A /* GuestSkillInstallerTests.swift in Sources */,
 				HH11HH11HH11HH11HH110082 /* ImageAttachmentsTests.swift in Sources */,
+				HH11HH11HH11HH11HH110085 /* SentPhotoStoreTests.swift in Sources */,
 				II11II11II11II11II110003 /* GuestInputLogTests.swift in Sources */,
 				LL11LL11LL11LL11LL110005 /* GuestSessionServiceTests.swift in Sources */,
 				MM11MM11MM11MM11MM110009 /* ChatModelTests.swift in Sources */,
