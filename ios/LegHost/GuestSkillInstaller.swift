@@ -8,12 +8,10 @@ import Darwin
 enum GuestSkillInstallOutcome: Equatable {
     /// The target was empty and the bundled package is now there.
     case installed
-    /// An older managed package was replaced by the bundled one.
+    /// A managed package with another digest was replaced by the bundled one.
     case updated
     /// The managed package already is the bundled one.
     case unchanged
-    /// The managed package is newer than the bundled one and was kept.
-    case olderBundled
 }
 
 /// Why the Skill installer stopped.
@@ -49,8 +47,13 @@ struct GuestSkillInstallError: Error, LocalizedError, Equatable {
 /// installer owns it:
 ///
 /// ```json
-/// {"digest":"…","digest_algorithm":"sha256","owner":"leg-ios-bundled","package":"mobile-media-files","schema":"leg.skill-install/v1","version":"1.0.6"}
+/// {"digest":"…","digest_algorithm":"sha256","owner":"leg-ios-bundled","package":"mobile-media-files","schema":"leg.skill-install/v1"}
 /// ```
+///
+/// The digest alone decides: a managed package with another digest is
+/// replaced, also by an app build that is older than the one that installed
+/// it. Earlier builds also wrote a `version` into the manifest and the
+/// journal; it is accepted and has no effect.
 ///
 /// A target the installer does not own — no manifest, a manifest that is not
 /// this one, or files that no longer match the manifest digest — is a
@@ -130,20 +133,13 @@ final class GuestSkillInstaller {
             throw GuestSkillInstallError.conflict("the Skill target is not a directory; it was left as it is")
         }
 
-        if let installed {
-            if installed.digest == bundled.digest { return .unchanged }
-            if bundled.version < installed.version { return .olderBundled }
-            if bundled.version == installed.version {
-                throw GuestSkillInstallError.conflict(
-                    "the installed package has version \(installed.version) with another digest; it was left as it is")
-            }
-        }
+        if installed?.digest == bundled.digest { return .unchanged }
 
         try ensureDirectory(skillsRoot)
         try ensureDirectory(workDirectory)
         try checkSpace(for: bundled)
-        let manifest = Manifest(version: bundled.version, digest: bundled.digest)
-        try writeJournal(Journal(version: bundled.version, digest: bundled.digest, phase: .staging))
+        let manifest = Manifest(digest: bundled.digest)
+        try writeJournal(Journal(digest: bundled.digest, phase: .staging))
         try stage(bundled, manifest: manifest)
 
         let swap = installed != nil
@@ -160,7 +156,7 @@ final class GuestSkillInstaller {
         if faults.contains(.swap) {
             throw GuestSkillInstallError.io("injected failure after the swap")
         }
-        try writeJournal(Journal(version: bundled.version, digest: bundled.digest, phase: .committed))
+        try writeJournal(Journal(digest: bundled.digest, phase: .committed))
         // The staging path now holds the package that was replaced.
         try finishCommitted()
         return swap ? .updated : .installed
@@ -193,7 +189,7 @@ final class GuestSkillInstaller {
         case .staging:
             if verifiedDigest(of: target) == record.digest {
                 // The swap happened; the staging path holds the old package.
-                try writeJournal(Journal(version: record.version, digest: record.digest, phase: .committed))
+                try writeJournal(Journal(digest: record.digest, phase: .committed))
                 try finishCommitted()
                 return
             }
@@ -206,7 +202,7 @@ final class GuestSkillInstaller {
                 if renamex_np(staging.path, target.path, flags) == 0 {
                     try syncDirectory(skillsRoot)
                     try syncDirectory(workDirectory)
-                    try writeJournal(Journal(version: record.version, digest: record.digest, phase: .committed))
+                    try writeJournal(Journal(digest: record.digest, phase: .committed))
                     try finishCommitted()
                     return
                 }
@@ -243,7 +239,6 @@ final class GuestSkillInstaller {
     }
 
     private struct BundledPackage {
-        let version: SemanticVersion
         let digest: String
         let files: [PackageFile]
     }
@@ -261,11 +256,7 @@ final class GuestSkillInstaller {
         guard files.contains(where: { $0.path == "SKILL.md" }) else {
             throw GuestSkillInstallError.invalidPackage("the bundled Skill has no SKILL.md")
         }
-        guard let versionFile = files.first(where: { $0.path == "VERSION" }),
-              let version = SemanticVersion(versionFile: versionFile.contents) else {
-            throw GuestSkillInstallError.invalidPackage("the bundled Skill has no valid VERSION")
-        }
-        return BundledPackage(version: version, digest: Self.digest(of: files), files: files)
+        return BundledPackage(digest: Self.digest(of: files), files: files)
     }
 
     private struct PackageReadError: Error {
@@ -369,7 +360,6 @@ final class GuestSkillInstaller {
     // MARK: - The managed package
 
     private struct Manifest: Equatable {
-        let version: SemanticVersion
         let digest: String
 
         var json: BridgeJSON {
@@ -377,33 +367,30 @@ final class GuestSkillInstaller {
                 "schema": .string(GuestSkillInstaller.manifestSchema),
                 "owner": .string(GuestSkillInstaller.owner),
                 "package": .string(GuestSkillInstaller.packageName),
-                "version": .string(version.description),
                 "digest_algorithm": .string("sha256"),
                 "digest": .string(digest),
             ])
         }
 
         /// Reads a manifest, which must be exactly the canonical bytes of
-        /// the six fields with the installer's values.
+        /// the five fields with the installer's values, and the version an
+        /// earlier build wrote.
         init?(data: Data) {
             guard let value = try? BridgeCanonicalJSON.parse(data),
                   BridgeCanonicalJSON.encode(value) == data,
                   let keys = value.keys,
-                  Set(keys) == ["schema", "owner", "package", "version", "digest_algorithm", "digest"],
+                  Set(keys).subtracting(["version"]) == ["schema", "owner", "package", "digest_algorithm", "digest"],
+                  !keys.contains("version") || value["version"]?.stringValue != nil,
                   value["schema"]?.stringValue == GuestSkillInstaller.manifestSchema,
                   value["owner"]?.stringValue == GuestSkillInstaller.owner,
                   value["package"]?.stringValue == GuestSkillInstaller.packageName,
                   value["digest_algorithm"]?.stringValue == "sha256",
-                  let versionText = value["version"]?.stringValue,
-                  let version = SemanticVersion(versionText),
                   let digest = value["digest"]?.stringValue,
                   BridgeValidation.isChecksum(digest) else { return nil }
-            self.version = version
             self.digest = digest
         }
 
-        init(version: SemanticVersion, digest: String) {
-            self.version = version
+        init(digest: String) {
             self.digest = digest
         }
     }
@@ -499,7 +486,6 @@ final class GuestSkillInstaller {
     }
 
     private struct Journal {
-        let version: SemanticVersion
         let digest: String
         let phase: Phase
     }
@@ -508,7 +494,6 @@ final class GuestSkillInstaller {
         let value = BridgeJSON.object([
             "schema": .string(Self.journalSchema),
             "package": .string(Self.packageName),
-            "version": .string(record.version.description),
             "digest": .string(record.digest),
             "phase": .string(record.phase.rawValue),
         ])
@@ -528,10 +513,9 @@ final class GuestSkillInstaller {
               let value = try? BridgeCanonicalJSON.parse(data),
               value["schema"]?.stringValue == Self.journalSchema,
               value["package"]?.stringValue == Self.packageName,
-              let version = value["version"]?.stringValue.flatMap(SemanticVersion.init),
               let digest = value["digest"]?.stringValue, BridgeValidation.isChecksum(digest),
               let phase = value["phase"]?.stringValue.flatMap(Phase.init) else { return nil }
-        return Journal(version: version, digest: digest, phase: phase)
+        return Journal(digest: digest, phase: phase)
     }
 
     // MARK: - Files
@@ -625,39 +609,5 @@ final class GuestSkillInstaller {
         } catch {
             throw GuestSkillInstallError.io("a staged Skill file could not be removed")
         }
-    }
-}
-
-/// A `major.minor.patch` version without a pre-release or build part.
-struct SemanticVersion: Comparable, CustomStringConvertible {
-    let major: UInt64
-    let minor: UInt64
-    let patch: UInt64
-
-    init?(_ text: String) {
-        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
-        var numbers: [UInt64] = []
-        for part in parts {
-            // SemVer forbids a leading zero, and the bound keeps the text short.
-            guard (1...19).contains(part.count), part.allSatisfy({ $0.isASCII && $0.isNumber }),
-                  part == "0" || !part.hasPrefix("0"), let number = UInt64(part) else { return nil }
-            numbers.append(number)
-        }
-        (major, minor, patch) = (numbers[0], numbers[1], numbers[2])
-    }
-
-    /// Reads a VERSION file: one ASCII line, with or without its newline.
-    init?(versionFile: Data) {
-        guard versionFile.allSatisfy({ $0 < 0x80 }) else { return nil }
-        var text = String(decoding: versionFile, as: UTF8.self)
-        if text.hasSuffix("\n") { text.removeLast() }
-        self.init(text)
-    }
-
-    var description: String { "\(major).\(minor).\(patch)" }
-
-    static func < (left: SemanticVersion, right: SemanticVersion) -> Bool {
-        (left.major, left.minor, left.patch) < (right.major, right.minor, right.patch)
     }
 }

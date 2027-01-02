@@ -18,7 +18,7 @@ final class GuestSkillInstallerTests: XCTestCase {
         activeRoot = scratch.appendingPathComponent("root", isDirectory: true)
         try FileManager.default.createDirectory(at: activeRoot.appendingPathComponent("data/root"),
                                                 withIntermediateDirectories: true)
-        try writeBundle(version: "1.0.0", body: "first")
+        try writeBundle(body: "first")
     }
 
     override func tearDownWithError() throws {
@@ -27,14 +27,45 @@ final class GuestSkillInstallerTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func writeBundle(version: String, body: String) throws {
+    private func writeBundle(body: String) throws {
         try? FileManager.default.removeItem(at: bundle)
         try FileManager.default.createDirectory(at: bundle.appendingPathComponent("references"),
                                                 withIntermediateDirectories: true)
         try Data("---\nname: mobile-media-files\ndescription: test\n---\n\(body)\n".utf8)
             .write(to: bundle.appendingPathComponent("SKILL.md"))
-        try Data("\(version)\n".utf8).write(to: bundle.appendingPathComponent("VERSION"))
         try Data("guide\n".utf8).write(to: bundle.appendingPathComponent("references/guide.md"))
+    }
+
+    /// Writes an installed package as a build before #532 did: with a
+    /// `VERSION` file and the version in the manifest. Returns its digest.
+    @discardableResult
+    private func writeVersionedPackage(at package: URL, version: String, body: String) throws -> String {
+        let files: [(path: String, mode: UInt32, contents: Data)] = [
+            (path: "SKILL.md", mode: 0o644, contents: Data("\(body)\n".utf8)),
+            (path: "VERSION", mode: 0o644, contents: Data("\(version)\n".utf8)),
+        ]
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        for file in files {
+            let url = package.appendingPathComponent(file.path)
+            try file.contents.write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: Int(file.mode)], ofItemAtPath: url.path)
+        }
+        let digest = GuestSkillInstaller.digest(of: files)
+        try Data((#"{"digest":"\#(digest)","digest_algorithm":"sha256","owner":"leg-ios-bundled","#
+            + #""package":"mobile-media-files","schema":"leg.skill-install/v1","version":"\#(version)"}"#).utf8)
+            .write(to: package.appendingPathComponent(".leg-manifest.json"))
+        return digest
+    }
+
+    /// Writes the journal as a build before #532 did.
+    private func writeVersionedJournal(version: String, digest: String, phase: String) throws {
+        try Data((#"{"digest":"\#(digest)","package":"mobile-media-files","phase":"\#(phase)","#
+            + #""schema":"leg.skill-install-journal/v1","version":"\#(version)"}"#).utf8)
+            .write(to: workDirectory.appendingPathComponent("mobile-media-files.journal"))
+    }
+
+    private var staging: URL {
+        workDirectory.appendingPathComponent("mobile-media-files.staging", isDirectory: true)
     }
 
     private func installer(_ faults: Set<GuestSkillInstaller.Fault> = []) -> GuestSkillInstaller {
@@ -67,11 +98,10 @@ final class GuestSkillInstallerTests: XCTestCase {
                        "the installer left its directory", file: file, line: line)
     }
 
-    private func assertInstalled(version: String, body: String,
+    private func assertInstalled(body: String,
                                  file: StaticString = #filePath, line: UInt = #line) throws {
         XCTAssertTrue(try installedText("SKILL.md").contains(body), file: file, line: line)
-        XCTAssertEqual(try installedText("VERSION"), "\(version)\n", file: file, line: line)
-        XCTAssertEqual(try manifest()["version"]?.stringValue, version, file: file, line: line)
+        XCTAssertNil(try manifest()["version"], file: file, line: line)
         assertNoStaging(file: file, line: line)
     }
 
@@ -89,15 +119,15 @@ final class GuestSkillInstallerTests: XCTestCase {
         XCTAssertEqual(digest, "fbd5614b9828fa8557937dc0ecf0668d7c25caef58cdbbb8021ed7a3b692fea1")
     }
 
-    // MARK: - Install, no-op, upgrade, downgrade
+    // MARK: - Install, no-op, update
 
     func testAFreshInstallWritesTheCanonicalManifest() throws {
         XCTAssertEqual(try installer().install(), .installed)
-        try assertInstalled(version: "1.0.0", body: "first")
+        try assertInstalled(body: "first")
         let data = try Data(contentsOf: target.appendingPathComponent(".leg-manifest.json"))
         let value = try BridgeCanonicalJSON.parse(data)
         XCTAssertEqual(BridgeCanonicalJSON.encode(value), data)
-        XCTAssertEqual(Set(value.keys ?? []), ["schema", "owner", "package", "version", "digest_algorithm", "digest"])
+        XCTAssertEqual(Set(value.keys ?? []), ["schema", "owner", "package", "digest_algorithm", "digest"])
         XCTAssertEqual(value["schema"]?.stringValue, "leg.skill-install/v1")
         XCTAssertEqual(value["owner"]?.stringValue, "leg-ios-bundled")
         XCTAssertEqual(value["package"]?.stringValue, "mobile-media-files")
@@ -120,31 +150,22 @@ final class GuestSkillInstallerTests: XCTestCase {
         assertNoStaging()
     }
 
-    func testAHigherBundledVersionReplacesTheManagedPackage() throws {
+    func testAChangedBodyReplacesTheManagedPackage() throws {
         try installer().install()
-        try writeBundle(version: "1.1.0", body: "second")
+        try writeBundle(body: "second")
         XCTAssertEqual(try installer().install(), .updated)
-        try assertInstalled(version: "1.1.0", body: "second")
+        try assertInstalled(body: "second")
     }
 
-    func testALowerBundledVersionIsANoOp() throws {
-        try writeBundle(version: "2.0.0", body: "newer")
-        try installer().install()
-        try writeBundle(version: "1.9.9", body: "older")
-        XCTAssertEqual(try installer().install(), .olderBundled)
-        try assertInstalled(version: "2.0.0", body: "newer")
+    func testAPackageOfABuildWithAVersionIsReplaced() throws {
+        try writeVersionedPackage(at: target, version: "1.0.2", body: "first")
+        try writeBundle(body: "second")
+        XCTAssertEqual(try installer().install(), .updated)
+        try assertInstalled(body: "second")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("VERSION").path))
     }
 
     // MARK: - Conflicts
-
-    func testTheSameVersionWithAnotherDigestIsAConflict() throws {
-        try installer().install()
-        try writeBundle(version: "1.0.0", body: "changed")
-        XCTAssertThrowsError(try installer().install()) { error in
-            XCTAssertEqual((error as? GuestSkillInstallError)?.reason, "install_conflict")
-        }
-        try assertInstalled(version: "1.0.0", body: "first")
-    }
 
     func testAUserPackageAtTheTargetIsPreserved() throws {
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
@@ -159,7 +180,7 @@ final class GuestSkillInstallerTests: XCTestCase {
     func testAManagedPackageTheUserEditedIsPreserved() throws {
         try installer().install()
         try Data("edited\n".utf8).write(to: target.appendingPathComponent("SKILL.md"))
-        try writeBundle(version: "1.1.0", body: "second")
+        try writeBundle(body: "second")
         XCTAssertThrowsError(try installer().install()) { error in
             XCTAssertEqual((error as? GuestSkillInstallError)?.reason, "install_conflict")
         }
@@ -171,7 +192,7 @@ final class GuestSkillInstallerTests: XCTestCase {
         let manifestURL = target.appendingPathComponent(".leg-manifest.json")
         let text = String(decoding: try Data(contentsOf: manifestURL), as: UTF8.self)
         try Data(text.replacingOccurrences(of: "leg-ios-bundled", with: "someone-else").utf8).write(to: manifestURL)
-        try writeBundle(version: "1.1.0", body: "second")
+        try writeBundle(body: "second")
         XCTAssertThrowsError(try installer().install()) { error in
             XCTAssertEqual((error as? GuestSkillInstallError)?.reason, "install_conflict")
         }
@@ -187,13 +208,6 @@ final class GuestSkillInstallerTests: XCTestCase {
             XCTAssertEqual((error as? GuestSkillInstallError)?.reason, "invalid_package")
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
-    }
-
-    func testAVersionThatIsNotSemVerIsRefused() throws {
-        try writeBundle(version: "1.0", body: "first")
-        XCTAssertThrowsError(try installer().install()) { error in
-            XCTAssertEqual((error as? GuestSkillInstallError)?.reason, "invalid_package")
-        }
     }
 
     func testAGuestLinkInPlaceOfTheSkillsRootIsRefused() throws {
@@ -214,7 +228,7 @@ final class GuestSkillInstallerTests: XCTestCase {
                                        expectsOldAfterFailure: Bool,
                                        file: StaticString = #filePath, line: UInt = #line) throws {
         try installer().install()
-        try writeBundle(version: "1.1.0", body: "second")
+        try writeBundle(body: "second")
         XCTAssertThrowsError(try installer([fault]).install(), file: file, line: line)
         if expectsOldAfterFailure {
             XCTAssertTrue(try installedText("SKILL.md").contains("first"), file: file, line: line)
@@ -222,7 +236,7 @@ final class GuestSkillInstallerTests: XCTestCase {
         try installer().recover()
         assertNoStaging(file: file, line: line)
         XCTAssertNoThrow(try installer().install(), file: file, line: line)
-        try assertInstalled(version: "1.1.0", body: "second", file: file, line: line)
+        try assertInstalled(body: "second", file: file, line: line)
     }
 
     func testAFailureWhileCopyingKeepsTheOldPackageAndRecovers() throws {
@@ -231,11 +245,11 @@ final class GuestSkillInstallerTests: XCTestCase {
 
     func testTooLittleSpaceKeepsTheOldPackage() throws {
         try installer().install()
-        try writeBundle(version: "1.1.0", body: "second")
+        try writeBundle(body: "second")
         XCTAssertThrowsError(try installer([.space]).install()) { error in
             XCTAssertEqual((error as? GuestSkillInstallError)?.reason, "insufficient_space")
         }
-        try assertInstalled(version: "1.0.0", body: "first")
+        try assertInstalled(body: "first")
         XCTAssertEqual(try installer().install(), .updated)
     }
 
@@ -245,12 +259,12 @@ final class GuestSkillInstallerTests: XCTestCase {
 
     func testACrashRightAfterTheSwapKeepsTheNewPackage() throws {
         try installer().install()
-        try writeBundle(version: "1.1.0", body: "second")
+        try writeBundle(body: "second")
         XCTAssertThrowsError(try installer([.swap]).install())
         // The swap happened; the journal has not recorded it yet.
         XCTAssertTrue(try installedText("SKILL.md").contains("second"))
         try installer().recover()
-        try assertInstalled(version: "1.1.0", body: "second")
+        try assertInstalled(body: "second")
         XCTAssertEqual(try installer().install(), .unchanged)
     }
 
@@ -262,7 +276,32 @@ final class GuestSkillInstallerTests: XCTestCase {
         XCTAssertThrowsError(try installer([.copy]).install())
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         XCTAssertEqual(try installer().install(), .installed)
-        try assertInstalled(version: "1.0.0", body: "first")
+        try assertInstalled(body: "first")
+    }
+
+    func testAStagingJournalWithAVersionIsRecovered() throws {
+        try writeVersionedPackage(at: target, version: "1.0.1", body: "first")
+        let digest = try writeVersionedPackage(at: staging, version: "1.0.2", body: "second")
+        try writeVersionedJournal(version: "1.0.2", digest: digest, phase: "staging")
+        try installer().recover()
+        XCTAssertEqual(try installedText("SKILL.md"), "second\n")
+        assertNoStaging()
+        try writeBundle(body: "third")
+        XCTAssertEqual(try installer().install(), .updated)
+        try assertInstalled(body: "third")
+    }
+
+    func testACommittedJournalWithAVersionIsRecovered() throws {
+        // The staging path holds the package that was replaced.
+        try writeVersionedPackage(at: staging, version: "1.0.1", body: "first")
+        let digest = try writeVersionedPackage(at: target, version: "1.0.2", body: "second")
+        try writeVersionedJournal(version: "1.0.2", digest: digest, phase: "committed")
+        try installer().recover()
+        XCTAssertEqual(try installedText("SKILL.md"), "second\n")
+        assertNoStaging()
+        try writeBundle(body: "third")
+        XCTAssertEqual(try installer().install(), .updated)
+        try assertInstalled(body: "third")
     }
 
     func testRecoveryNeverTouchesTheUserWorkspace() throws {
@@ -275,7 +314,7 @@ final class GuestSkillInstallerTests: XCTestCase {
         try Data("mine".utf8).write(to: userSkill)
 
         try installer().install()
-        try writeBundle(version: "1.1.0", body: "second")
+        try writeBundle(body: "second")
         XCTAssertThrowsError(try installer([.swap]).install())
         try installer().recover()
         try installer().install()

@@ -251,8 +251,8 @@ LegHost ships one Skill, `mobile-media-files`
 ([`ios/resources/skills/mobile-media-files/`](../ios/resources/skills/mobile-media-files/)),
 and installs it into the guest user root before every session, at
 `~/.agents/skills/mobile-media-files/`. Discovery treats it as any other user
-Skill. Its `VERSION` file (one ASCII `major.minor.patch` line) is the bundled
-version.
+Skill. The package has no version: its digest identifies it, so a change to any
+of its files reaches the phone with the next app build.
 
 The installed package carries `.leg-manifest.json`, the installer's proof of
 ownership. It is the RFC 8785 canonical form of exactly these fields:
@@ -262,9 +262,11 @@ ownership. It is the RFC 8785 canonical form of exactly these fields:
 | `schema` | `leg.skill-install/v1` |
 | `owner` | `leg-ios-bundled` |
 | `package` | `mobile-media-files` |
-| `version` | the bundled SemVer |
 | `digest_algorithm` | `sha256` |
 | `digest` | the package digest, 64 lowercase hex digits |
+
+Earlier builds also wrote a `version` string into the manifest and the recovery
+journal. Both are still read, and the version has no effect.
 
 The package digest is SHA-256 over the ASCII bytes `leg.skill.package/v1`, one
 NUL byte, and then one record per regular file other than the manifest, in the
@@ -280,9 +282,7 @@ Modification times and owners are not part of it.
 | --- | --- |
 | None | Installed. |
 | Same digest | No change. |
-| Valid managed package, lower version | Replaced. |
-| Valid managed package, higher version | No change. |
-| Same version, another digest | `install_conflict`; kept as it is. |
+| Valid managed package, another digest | Replaced, also by an older app build. |
 | No manifest, a foreign or invalid manifest, files that no longer match it, or a non-directory | `install_conflict`; kept as it is. |
 
 An install stages the package and a recovery journal under

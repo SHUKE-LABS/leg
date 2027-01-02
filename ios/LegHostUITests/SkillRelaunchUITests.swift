@@ -28,10 +28,8 @@ final class SkillRelaunchUITests: XCTestCase {
 
         // The quotes split the marker, so the echo of the command is not the
         // output it waits for.
-        app.typeText("cat ~/.agents/skills/mobile-media-files/VERSION; "
-            + "grep -c '^name: mobile-media-files' ~/.agents/skills/mobile-media-files/SKILL.md && echo SKILL''_FOUND\n")
+        app.typeText("grep -c '^name: mobile-media-files' ~/.agents/skills/mobile-media-files/SKILL.md && echo SKILL''_FOUND\n")
         XCTAssertTrue(waitForOutput("SKILL_FOUND"), "the guest does not see the Skill")
-        XCTAssertTrue(waitForOutput("1.0.6"), "the guest sees another version")
 
         app.typeText("mkdir -p ~/.agents/skills/my-note && echo '# mine' > ~/.agents/skills/my-note/SKILL.md "
             + "&& echo NOTE''_MADE\n")
