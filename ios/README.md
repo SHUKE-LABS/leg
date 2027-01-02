@@ -1183,6 +1183,8 @@ from a simulator that was booted for it. Pass the names of the tests to run
 only some of them. The script runs the build of `xcodebuild build-for-testing`
 in `build/dd`; `--class LegHostUITests/BridgeCapabilityUITests <test ...>`
 runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
+When `xcodebuild` stops on its own result bundle before the test starts, the
+script removes that bundle and runs the test once more.
 
 The Files cases in `ChatUITests` open the native picker. On a fresh simulator,
 place `Example.txt` containing `chat document` and `ios/tests/Pattern.png` in the root
