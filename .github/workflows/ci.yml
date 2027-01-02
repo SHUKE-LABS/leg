@@ -891,6 +891,8 @@ jobs:
             tests: >-
               testAnExamplePreservesTypedText
               testChatVideoExample
+              testChatManagedVideo
+              testChatManagedImage
               testDeniedVideosStayHidden
               testChatFilePreview
               testChatFilesExample
@@ -1025,6 +1027,7 @@ jobs:
           storage = matches[0] / "File Provider Storage"
           storage.mkdir(exist_ok=True)
           (storage / "Example.txt").write_bytes(b"chat document")
+          (storage / "Pattern.png").write_bytes(Path("ios/tests/Pattern.png").read_bytes())
           PY
             export CHAT_ACTION_RESULTS="$PWD/build/chat-actions"
           fi

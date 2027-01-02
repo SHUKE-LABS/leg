@@ -349,6 +349,12 @@ approval ledger before an adapter runs, and is torn down with the session. The
 the details: the start and teardown order, the Photos authorization matrix,
 the Files containment checks, the no-replace commit, and the failure reasons.
 
+When a completed command prints the successful response of a Photos export
+or Files import to `guest_workspace`, chat shows a thumbnail below the command
+for an image or video. Videos include their duration. Tap the card to open,
+play or share the copy in Quick Look. Reopening the conversation reads the
+managed copy again. If it is gone, chat marks it unavailable.
+
 Before the guest starts, the host installs the bundled
 `resources/skills/mobile-media-files` Skill into `data/root/.agents/skills`
 of the active root (see [Skills v1](../docs/skills-v1.md)). A user Skill or a
@@ -1175,9 +1181,10 @@ in `build/dd`; `--class LegHostUITests/BridgeCapabilityUITests <test ...>`
 runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
 
 The Files cases in `ChatUITests` open the native picker. On a fresh simulator,
-place `Example.txt` containing `chat document` in the root of On My iPhone
-before running them. The `ui-chat-actions` shard seeds it before the first
-reboot.
+place `Example.txt` containing `chat document` and `ios/tests/Pattern.png` in the root
+of On My iPhone before running them. The `ui-chat-actions` shard seeds both
+before the first reboot. The fixture runner adds `ios/tests/ThirtySeconds.mp4`
+to Photos for the video card test.
 
 
 ## Host fixtures

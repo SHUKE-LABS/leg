@@ -1732,6 +1732,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     }
 
     private func startListener() throws {
+        _ = ChatMediaSnapshot.directory // Sweep previews left behind by a previous process.
         let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
                                                  appropriateFor: nil, create: true)
         let stagingRoot = caches.appendingPathComponent("LegHost/BridgeStaging", isDirectory: true)
@@ -1744,8 +1745,6 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         let socketParent = options.bridgeListenerFailure
             ? BridgeListener.defaultSocketParent.appendingPathComponent(String(repeating: "x", count: 104))
             : BridgeListener.defaultSocketParent
-        let managedRoot = URL(fileURLWithPath: activeRoot, isDirectory: true)
-            .appendingPathComponent("data/root/.local/share/leg/bridge", isDirectory: true)
         let presenter = LiveDocumentPresenter()
         let photos = PhotosAdapter(library: LivePhotoLibrary(), presenter: presenter)
         let files = FilesAdapter(presenter: presenter)
@@ -1757,7 +1756,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             registrar: IshBridgeEndpointRegistrar(),
             socketParent: socketParent,
             stagingRoot: stagingRoot,
-            managedRoot: managedRoot,
+            managedRoot: chatRoot,
             guestAdopter: { path in path.withCString { guest_runtime_adopt_host_tree($0) } == 0 })
         listener.onReply = { [weak self] status in
             DispatchQueue.main.async {
@@ -1870,7 +1869,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         return try ChatPreview.picked(item, photo: photo)
     }
 
-    private var chatRoot: URL {
+    var chatRoot: URL {
         URL(fileURLWithPath: activeRoot).appendingPathComponent("data" + BridgeListener.managedGuestPath)
     }
 
