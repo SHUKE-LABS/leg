@@ -53,67 +53,85 @@ final class ShortcutTests: XCTestCase {
         }
     }
 
-    func testUnregisteredNameIsDeniedBeforeConfirmationOrURLDispatch() async throws {
+    func testAnUnregisteredNameIsDeniedBeforeTheUserIsAsked() async throws {
         let (store, _) = try makeStore()
-        var confirmationCalled = false
         var openerCalled = false
         let adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in
-                confirmationCalled = true
-                return true
-            },
             opener: { _ in
                 openerCalled = true
                 return true
             })
+        let unknown = request(name: "Not registered", input: .object(["text": .string("hello")]))
+        let refusal = BridgeFailure.denied("shortcut_not_registered",
+                                           "the Shortcut name is not registered in Leg Agent")
 
         do {
-            _ = try await adapter.preview(request(name: "Not registered",
-                                                   input: .object(["text": .string("hello")])),
-                                          context: context())
-            XCTFail("an unregistered Shortcut was previewed")
+            _ = try await adapter.review(unknown, context: context())
+            XCTFail("an unregistered Shortcut was put to the user")
         } catch let error as BridgeFailure {
-            XCTAssertEqual(error, .denied("shortcut_not_registered",
-                                         "the Shortcut name is not registered in Leg Agent"))
+            XCTAssertEqual(error, refusal)
         }
-        XCTAssertFalse(confirmationCalled)
-        XCTAssertFalse(openerCalled)
-    }
-
-    func testUserRefusalDoesNotDispatchTheShortcut() async throws {
-        let (store, _) = try makeStore(name: "Refused shortcut", kind: .text)
-        var openerCalled = false
-        let adapter = ShortcutsAdapter(
-            registry: store,
-            confirmation: { _, _ in false },
-            opener: { _ in
-                openerCalled = true
-                return true
-            })
-
         do {
-            _ = try await adapter.preview(
-                request(name: "Refused shortcut", input: .object(["text": .string("hello")])),
-                context: context())
-            XCTFail("a refused Shortcut was previewed")
+            _ = try await adapter.perform(unknown, context: context())
+            XCTFail("an unregistered Shortcut ran")
         } catch let error as BridgeFailure {
-            XCTAssertEqual(error, .denied(
-                "user_refused", "the user did not approve running the registered Shortcut"))
+            XCTAssertEqual(error, refusal)
         }
         XCTAssertFalse(openerCalled)
     }
 
-    func testPreviewIsTheOnlyConfirmationAndPerformUsesTheSameListenerContract() async throws {
+    func testTheReviewNamesTheShortcutAndItsInputInBothLanguages() async throws {
+        let cases: [(kind: ShortcutInputKind, input: BridgeJSON, english: String, chinese: String)] = [
+            (.text, .object(["text": .string("hello")]),
+             "Text input (5 characters)", "文本输入（5 个字符）"),
+            (.json, .object(["value": .string("deterministic"), "format": .string("json")]),
+             "JSON object with fields: format, value", "JSON 对象，字段：format, value"),
+            (.file, .object(["copy_id": .string(Self.copyID),
+                             "relative_path": .string("\(Self.copyID)/report.pdf")]),
+             "The file report.pdf passes through the clipboard and replaces what is there now.",
+             "文件 report.pdf 将经过剪贴板，并替换剪贴板的现有内容。"),
+        ]
+        let (context, root) = try fileContext()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (kind, input, english, chinese) in cases {
+            let (store, _) = try makeStore(name: "Morning report", kind: kind)
+            let clipboard = FakeClipboard()
+            for (language, title, text) in [("en", "Run Shortcut?", english), ("zh-Hans", "运行快捷指令？", chinese)] {
+                let adapter = ShortcutsAdapter(
+                    registry: store,
+                    opener: { _ in XCTFail("the review opened the Shortcuts app"); return false },
+                    clipboard: clipboard, texts: try bridgeTexts(language))
+
+                let review = try await adapter.review(request(name: "Morning report", input: input), context: context)
+
+                XCTAssertEqual(review, BridgeReview(title: title, message: "Morning report\n\(text)"))
+            }
+            XCTAssertTrue(clipboard.writtenProviders.isEmpty, "the review touched the clipboard")
+        }
+    }
+
+    func testTheReviewEscapesAndBoundsTheFieldNames() async throws {
+        let (store, _) = try makeStore(name: "JSON shortcut", kind: .json)
+        let adapter = ShortcutsAdapter(registry: store, texts: try bridgeTexts("en"))
+
+        let escaped = try await adapter.review(
+            request(name: "JSON shortcut", input: .object(["a\nb": .bool(true)])), context: context())
+        XCTAssertEqual(escaped.message, "JSON shortcut\nJSON object with fields: a\\nb")
+
+        let long = BridgeJSON.object((0..<400).map {
+            BridgeJSONMember(key: "field-\($0)-xxxxxxxx", value: .bool(true))
+        })
+        let bounded = try await adapter.review(request(name: "JSON shortcut", input: long), context: context())
+        XCTAssertTrue(bounded.message.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(bounded.message.utf8.count, ShortcutsAdapter.maximumReviewSummaryBytes + 64)
+    }
+
+    func testAnAllowedRunReturnsTheResultOfTheShortcut() async throws {
         let (store, _) = try makeStore(name: "JSON result", kind: .json)
-        var confirmationCount = 0
         var adapter: ShortcutsAdapter!
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in
-                confirmationCount += 1
-                return true
-            },
             opener: { url in
                 guard let state = Self.callbackState(in: url, callbackName: "x-success") else {
                     return false
@@ -125,31 +143,17 @@ final class ShortcutTests: XCTestCase {
                 return true
             })
 
-        let typed = request(name: "JSON result",
-                            input: .object(["format": .string("json"),
-                                            "value": .string("deterministic")]))
-        let review = try await adapter.preview(typed, context: context())
-        XCTAssertEqual(review["shortcut"]?.stringValue, "JSON result")
-        XCTAssertEqual(review["input"]?.stringValue, "JSON object with fields: format, value")
-        XCTAssertEqual(confirmationCount, 1)
-
-        let result = try await adapter.perform(typed, context: context())
+        let result = try await adapter.perform(
+            request(name: "JSON result", input: .object(["format": .string("json")])), context: context())
         XCTAssertEqual(result, .object(["ok": .bool(true)]))
-        XCTAssertEqual(confirmationCount, 1, "the listener's preview is the only confirmation")
-        let _: BridgeCapabilityAdapter = adapter
     }
 
-    func testTextAndJSONInputKindsAreCheckedByTheNativeAdapter() async throws {
+    func testATextShortcutTakesNoOtherInput() async throws {
         let (store, _) = try makeStore(name: "Text shortcut", kind: .text)
-        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true })
-
-        let textReview = try await adapter.preview(
-            request(name: "Text shortcut", input: .object(["text": .string("hello")])),
-            context: context())
-        XCTAssertEqual(textReview["input"]?.stringValue, "text input (5 characters)")
+        let adapter = ShortcutsAdapter(registry: store)
 
         do {
-            _ = try await adapter.preview(
+            _ = try await adapter.review(
                 request(name: "Text shortcut", input: .object(["format": .string("json")])),
                 context: context())
             XCTFail("JSON-shaped input was accepted by a text Shortcut")
@@ -163,7 +167,6 @@ final class ShortcutTests: XCTestCase {
         var adapter: ShortcutsAdapter!
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 guard let state = Self.callbackState(in: url, callbackName: "x-cancel"),
                       let callback = URL(string: "legshortcuts://cancel?state=\(state)") else {
@@ -189,7 +192,6 @@ final class ShortcutTests: XCTestCase {
         let (store, _) = try makeStore(name: "Timed out shortcut", kind: .text)
         let adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { _ in true })
 
         do {
@@ -218,7 +220,6 @@ final class ShortcutTests: XCTestCase {
             var adapter: ShortcutsAdapter!
             adapter = ShortcutsAdapter(
                 registry: store,
-                confirmation: { _, _ in true },
                 opener: { url in
                     guard let state = Self.callbackState(in: url, callbackName: "x-error"),
                           var components = URLComponents(string: "legshortcuts://error") else {
@@ -297,7 +298,6 @@ final class ShortcutTests: XCTestCase {
         let (store, _) = try makeStore(name: "Unavailable shortcut", kind: .text)
         let adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { _ in false })
 
         do {
@@ -317,7 +317,6 @@ final class ShortcutTests: XCTestCase {
         var openedURLs: [URL] = []
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 openedURLs.append(url)
                 return true
@@ -347,7 +346,6 @@ final class ShortcutTests: XCTestCase {
         var secondCompleted = false
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 openedURLs.append(url)
                 if openedURLs.count == 1 {
@@ -404,7 +402,6 @@ final class ShortcutTests: XCTestCase {
         var secondCompleted = false
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 openedURLs.append(url)
                 if openedURLs.count == 1 {
@@ -478,7 +475,6 @@ final class ShortcutTests: XCTestCase {
         var adapter: ShortcutsAdapter!
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 guard let state = Self.callbackState(in: url, callbackName: "x-success") else {
                     return false
@@ -501,26 +497,9 @@ final class ShortcutTests: XCTestCase {
 
     // MARK: The file handoff
 
-    func testTheFileInputKindNamesTheFileAndWarnsAboutTheClipboard() async throws {
-        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
-        let clipboard = FakeClipboard()
-        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true },
-                                       clipboard: clipboard)
-        let (context, root) = try fileContext()
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let review = try await adapter.preview(fileRequest(), context: context)
-
-        XCTAssertEqual(review["shortcut"]?.stringValue, "File shortcut")
-        XCTAssertEqual(review["input"]?.stringValue,
-                       "file report.pdf passes through the clipboard and overwrites "
-                           + "the current clipboard contents")
-        XCTAssertTrue(clipboard.providers.isEmpty, "the preview touched the clipboard")
-    }
-
     func testTheFileInputKindTakesOnlyAManagedCopy() async throws {
         let (store, _) = try makeStore(name: "File shortcut", kind: .file)
-        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true })
+        let adapter = ShortcutsAdapter(registry: store)
         let (context, root) = try fileContext()
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -535,8 +514,8 @@ final class ShortcutTests: XCTestCase {
         ]
         for input in cases {
             do {
-                _ = try await adapter.preview(request(name: "File shortcut", input: input),
-                                               context: context)
+                _ = try await adapter.review(request(name: "File shortcut", input: input),
+                                             context: context)
                 XCTFail("a file Shortcut accepted \(input)")
             } catch let error as BridgeFailure {
                 XCTAssertEqual(error.reason, "invalid_input")
@@ -544,24 +523,18 @@ final class ShortcutTests: XCTestCase {
         }
     }
 
-    func testAMissingManagedCopyIsRefusedBeforeTheConfirmation() async throws {
+    func testAMissingManagedCopyIsRefusedBeforeTheUserIsAsked() async throws {
         let (store, _) = try makeStore(name: "File shortcut", kind: .file)
-        var confirmationCalled = false
-        let adapter = ShortcutsAdapter(registry: store,
-                                       confirmation: { _, _ in
-                                           confirmationCalled = true
-                                           return true
-                                       })
+        let adapter = ShortcutsAdapter(registry: store)
         let (context, root) = try fileContext(copy: false)
         defer { try? FileManager.default.removeItem(at: root) }
 
         do {
-            _ = try await adapter.preview(fileRequest(), context: context)
-            XCTFail("a missing managed copy was previewed")
+            _ = try await adapter.review(fileRequest(), context: context)
+            XCTFail("a missing managed copy was put to the user")
         } catch let error as BridgeFailure {
             XCTAssertEqual(error.reason, "invalid_selection")
         }
-        XCTAssertFalse(confirmationCalled)
     }
 
     func testTheClipboardShortcutURLCarriesTheClipboardAndNoPath() throws {
@@ -713,8 +686,7 @@ final class ShortcutTests: XCTestCase {
     func testTheClipboardItemGoesWhenTheShortcutsAppIsNotAvailable() async throws {
         let clipboard = FakeClipboard()
         let (store, _) = try makeStore(name: "File shortcut", kind: .file)
-        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true },
-                                       opener: { _ in false }, clipboard: clipboard)
+        let adapter = ShortcutsAdapter(registry: store, opener: { _ in false }, clipboard: clipboard)
         let (context, root) = try fileContext()
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -735,7 +707,6 @@ final class ShortcutTests: XCTestCase {
         var adapter: ShortcutsAdapter!
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 guard let state = Self.callbackState(in: url, callbackName: "x-success"),
                       let callback = URL(string: "legshortcuts://success?state=\(state)&result=done") else {
@@ -751,24 +722,6 @@ final class ShortcutTests: XCTestCase {
         _ = try await adapter.perform(fileRequest(), context: context)
 
         XCTAssertEqual(clipboard.clearCount, 0, "the clipboard of another app was cleared")
-    }
-
-    func testTheRefusalLeavesTheClipboardAlone() async throws {
-        let clipboard = FakeClipboard()
-        let (store, _) = try makeStore(name: "File shortcut", kind: .file)
-        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in false },
-                                       clipboard: clipboard)
-        let (context, root) = try fileContext()
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        do {
-            _ = try await adapter.preview(fileRequest(), context: context)
-            XCTFail("the refused Shortcut was previewed")
-        } catch let error as BridgeFailure {
-            XCTAssertEqual(error.reason, "user_refused")
-        }
-        XCTAssertTrue(clipboard.providers.isEmpty)
-        XCTAssertEqual(clipboard.clearCount, 0)
     }
 
     func testAClipboardThatDoesNotTakeTheItemIsAPasteboardFailure() async throws {
@@ -818,8 +771,7 @@ final class ShortcutTests: XCTestCase {
     func testACopyThatFailsLeavesNoStagingDirectory() async throws {
         let clipboard = FakeClipboard()
         let (store, _) = try makeStore(name: "File shortcut", kind: .file)
-        let adapter = ShortcutsAdapter(registry: store, confirmation: { _, _ in true },
-                                       clipboard: clipboard)
+        let adapter = ShortcutsAdapter(registry: store, clipboard: clipboard)
         let (context, root) = try fileContext()
         defer { try? FileManager.default.removeItem(at: root) }
         // The deadline of the operation has passed: the copy stops before it
@@ -867,7 +819,6 @@ final class ShortcutTests: XCTestCase {
         var adapter: ShortcutsAdapter!
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 guard let state = Self.callbackState(in: url, callbackName: "x-error"),
                       var components = URLComponents(string: "legshortcuts://error") else {
@@ -946,7 +897,6 @@ final class ShortcutTests: XCTestCase {
         var adapter: ShortcutsAdapter!
         adapter = ShortcutsAdapter(
             registry: store,
-            confirmation: { _, _ in true },
             opener: { url in
                 await onOpen?()
                 // A run that does not read the clipboard is answered at

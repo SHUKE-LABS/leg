@@ -101,11 +101,11 @@ enum BridgeCanonicalJSONError: Error, Equatable {
     case tooDeep
 }
 
-/// The RFC 8785 JSON Canonicalization Scheme the approval digest is made of.
+/// The RFC 8785 JSON Canonicalization Scheme the input digest is made of.
 ///
 /// The guest bridge and the host compute `input_sha256` over the canonical
-/// bytes of the request input, so a reordered input continues an approval
-/// and a changed value does not. Both sides read the raw token stream:
+/// bytes of the request input, so a reordered input has the same digest and
+/// a changed value does not. Both sides read the raw token stream:
 ///
 /// - a member name that occurs twice in one object, also after escapes are
 ///   undone, is refused;

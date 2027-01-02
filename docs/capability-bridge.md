@@ -101,12 +101,13 @@ kind, never Shortcut source or an arbitrary URL.
 The mobile `shortcuts` Skill is staged at
 `/root/.agents/skills/shortcuts/SKILL.md` during iOS guest provisioning, and a
 launch that finds it missing or changed writes it again. It
-calls only `shortcuts.invoke`, asks for missing names or input, follows the
-approval token flow, and reports the final status. The host opens Apple's
+calls only `shortcuts.invoke`, asks for missing names or input, and reports the
+final status; the host asks the user. The host opens Apple's
 public `shortcuts://x-callback-url/run-shortcut` endpoint with `x-success`,
 `x-cancel`, and `x-error` callbacks. Text and JSON use `input=text` and the
-`text` parameter. A run is never dispatched without an alert showing the
-registered name and an input summary. The host maps a missing result to
+`text` parameter. A run is never dispatched before the user tapped **Allow** in
+an alert that shows the registered name and an input summary (see
+[the iOS host](#the-ios-host)). The host maps a missing result to
 `error/missing_result`, a cancelled
 callback to `cancelled/cancelled`, a missing Shortcut to
 `unavailable/shortcut_not_found`, and an unavailable Shortcuts app to
@@ -114,13 +115,12 @@ callback to `cancelled/cancelled`, a missing Shortcut to
 Each callback URL carries a host-generated one-time state value, not the
 guest's predictable request id; unknown or stale callback states are ignored.
 
-A Shortcut run needs more than the default deadline. The request that asks
-for the approval carries `"timeout_ms":30000`, because the user answers a
-confirmation, and the approved request carries `"timeout_ms":25000`, because
-the run opens Apple's Shortcuts app: iOS grants about thirty seconds in the
+A Shortcut run needs more than the default deadline: the request carries
+`"timeout_ms":300000`, because the user answers a question first. After the
+**Allow** the host gives the run at most 25 seconds of what is left, because the
+run opens Apple's Shortcuts app: iOS grants about thirty seconds in the
 background, and the answer has to be inside that grant. The default of 5000
-milliseconds can be shorter than the app switch, so a run with it may end at
-its deadline instead of at the Shortcut.
+milliseconds leaves the user less than three seconds.
 
 A file input names a managed copy of the guest, by the `copy_id` and the
 `relative_path` the host issued, and uses `input=clipboard`: Apple's public
@@ -128,7 +128,7 @@ URL scheme defines no file parameter, so the file travels through the
 clipboard. The host copies the file into its own staging area and puts one
 item on the clipboard that carries the content of the file under the type of
 the file and the name of the file. The item holds no path of the host, it is
-local only, and it expires at the deadline of the request. The confirmation
+local only, and it expires at the deadline of the run. The question
 names the file and says that the clipboard is overwritten. The host removes
 the item when the run ends, on every path out of it, unless another app has
 written to the clipboard since. The file is bounded by the 256 MiB transfer
@@ -141,22 +141,24 @@ the pasteboard itself, so an action that asks for the name of a file answers
 `Clipboard <date>`.
 
 The host limits text and JSON input to 32 KiB, callback results to 32 KiB, and
-callback waits to 30 s.
+a run to 25 s after the **Allow**.
 A run brings Apple's Shortcuts app to the front, so LegHost goes to the
-background. The host keeps the guest session up there while an approved run
-waits for its callback, for at most the callback wait and the background time
+background. The host keeps the guest session up there while an allowed run
+waits for its callback, for at most those 25 s and the background time
 iOS grants. A callback brings LegHost forward and the session goes on. When the
 last pending run times out or is cancelled by the guest in the background, the
 host answers the guest and then interrupts the session. When iOS ends the
 background time first, the host interrupts the session at once and the run gets
-no answer. A pending confirmation does not hold the session.
+no answer. A question that is open when the app goes to the background closes:
+the guest gets `unavailable/picker_unavailable`, and then the session is
+interrupted.
 
 There is no private Shortcuts database entitlement and no automatic permission
-grant. The host confirmation is required for every run, and individual
+grant. The answer of the user is required for every run, and individual
 Shortcut actions may show Apple's own permission prompts. The guest/model can
 see the registered name and the bounded text/JSON shape it requested, or the
-`copy_id` and `relative_path` of the managed copy it named for a file, the
-approval review, and the structured result or error returned by the Shortcut.
+`copy_id` and `relative_path` of the managed copy it named for a file, and the
+structured result or error returned by the Shortcut.
 It cannot see Shortcut source or unregistered automations.
 
 A **path** is relative and normalized: no leading `/`, no `..` or `.` segment,
@@ -417,8 +419,8 @@ On iOS, `LEG_BRIDGE_HOST_SOCKET` is the reserved guest name
 `/run/leghost-bridge.sock`. The vendored iSH hook maps that fake socket inode
 to a private per-session Unix socket below the app-owned socket root; the
 guest cannot select the host endpoint. The host accepts one bounded request per
-connection and waits at most 30 s, or 5 minutes for a file picker. All iOS
-capabilities use this same listener and its approval ledger.
+connection and waits at most 30 s, or 5 minutes for a request that waits for the
+user. All iOS capabilities use this same listener.
 
 ### The envelope
 
@@ -465,9 +467,7 @@ The time covers the answer of the user and the work after it. The default
 is 5000 for these requests too, so give `timeout_ms`, and give the command that
 runs `leg-bridge` more time than that: the `bash` tool stops a command after
 120 seconds by default. Another request that arrives in the meantime waits for
-the state lock, until its own deadline. Only the iOS host uses the longer limit,
-and so far only for a request that opens a file picker: it refuses a frame with
-more than 30000 ms for any other one.
+the state lock, until its own deadline. Only the iOS host uses the longer limit.
 On Android a request ends 30 seconds after it goes out, whatever it asked for.
 
 The deadline starts when the bridge accepts the request, so it also covers the
@@ -570,7 +570,7 @@ token. The exception is an app that Android kills during a `files.export`: a
 The LegHost app serves `shortcuts.invoke`, `photos.search`, `photos.export`,
 `files.import`, and `files.export` (`ios/LegHost/BridgeListener.swift`,
 `ShortcutsAdapter.swift`, `PhotosAdapter.swift`, `FilesAdapter.swift`). All
-five capabilities use the same listener and approval ledger.
+five capabilities use the same listener.
 
 **The socket.** For every guest generation the host binds an `AF_UNIX`
 listener at a private path, `<socket root>/lb-<12 hex>/s` (directory `0700`,
@@ -621,25 +621,34 @@ the staging root at the next start, and its socket directory by the sweep.
 **One exchange per connection.** The listener reads one request line of at
 most 64 KiB within 5 s and writes at most one reply line. The request must be
 a version 1 HostRequest with no unknown field, no duplicate name, only I-JSON
-numbers, a `timeout_ms` of 100–30000 (100–300000 for a request that opens a
-file picker), and an `input_sha256` equal to the digest the host recomputes; anything else is `error`/`host_protocol_violation`
-when the frame names a printable request id and nonce, and the connection is
+numbers, a `timeout_ms` of 100–30000 (100–300000 for every capability but
+`photos.search`), and an `input_sha256` equal to the digest the host recomputes;
+anything else is `error`/`host_protocol_violation` when the frame names a printable request id and nonce, and the connection is
 closed without a reply otherwise (the bridge reports `host_crashed`). No
 refusal reaches an adapter. Work stops a small part before the request
 deadline (`error`/`timeout`), so the answer still lands inside the patience of
 the guest, when the guest closes the connection, and at teardown
 (`cancelled`).
 
-**The host ledger.** The listener keeps its own approvals, in memory, per
-generation: the SHA-256 of the token, the capability, the input digest, the
-issue and expiry seconds, and the state. A preview inserts an unused record;
-a continuation marks it in flight; `ok` or `denied` redeems it; a cancel,
-timeout, or failure removes it. The token is valid while
-`now <= issued_at + 600`, expired records are pruned before every lookup,
-insert, and transition, the ledger holds at most 32 records, and teardown
-discards it. An unknown, expired, used, or mismatched token is `denied` with
-`approval_unknown`, `approval_expired`, `approval_used`, or
-`approval_mismatch`, before the adapter runs.
+**The question to the user.** The host never answers `approval_required`. For
+`photos.export`, `files.export`, and `shortcuts.invoke` the adapter first checks
+that the request can run, and then the host shows an alert
+(`BridgeConfirmation.swift`) that says what will happen, in the language of the
+app, with **Don't allow** and **Allow**. The work starts in the same exchange
+after an **Allow**, on the request the alert described. Every other end runs
+nothing:
+
+| What happened | Status | Reason |
+| --- | --- | --- |
+| **Don't allow** | `denied` | `user_refused` |
+| No answer in time | `error` | `timeout` |
+| The app went to the background, or has no window for the alert | `unavailable` | `picker_unavailable` |
+| The guest closed the connection, or the session ended | `cancelled` | `cancelled` |
+
+The question closes 25 s before the work has to end, or halfway when the
+deadline is shorter than 50 s, so a late **Allow** still leaves time for the
+work. A Shortcut run gets at most 25 s after the **Allow**. The host issues no
+token: a request that carries one is `denied/approval_unknown`.
 
 **Photos.** Both operations authorize first and carry the authorization in a
 successful result:

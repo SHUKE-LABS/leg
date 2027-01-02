@@ -101,8 +101,9 @@ registry are unchanged.
 - The iOS host (`ios/LegHost/BridgeListener.swift`) listens on a private
   per-generation socket that the vendored iSH maps to the guest endpoint
   `/run/leghost-bridge.sock`, checks every request again — including the
-  RFC 8785 digest of the input and its own approval ledger — and serves
-  Photos and Files through `PhotosAdapter` and `FilesAdapter`. It installs
+  RFC 8785 digest of the input — asks the user itself before an export or a
+  Shortcut run, and serves Photos, Files, and Shortcuts through an adapter
+  each. It installs
   the bundled `mobile-media-files` Skill into the guest's `~/.agents/skills`
   before the guest starts.
 - The Android host (`android/host/`) is an app of its own beside Termux. It

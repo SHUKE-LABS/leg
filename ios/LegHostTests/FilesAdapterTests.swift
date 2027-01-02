@@ -159,6 +159,12 @@ private final class CoordinationRecorder {
     }
 }
 
+/// The texts of the app in one language, for an adapter that asks the user.
+func bridgeTexts(_ language: String) throws -> Bundle {
+    let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+    return try XCTUnwrap(Bundle(path: path))
+}
+
 /// The Files adapter: picker-only import into the managed layout, export of
 /// a managed copy, descriptor-relative containment, and the no-replace
 /// commit.
@@ -393,16 +399,45 @@ final class FilesAdapterTests: XCTestCase {
 
     // MARK: - Export
 
-    func testAnExportPreviewOpensNoPickerAndReadsNothing() async throws {
-        let input = FilesExportInput(copyID: "abc", name: "a.txt", filename: nil)
+    func testTheReviewNamesTheFileAndItsCopyInBothLanguagesAndOpensNoPicker() async throws {
+        try scratch.write("body", to: scratch.managedRoot.appendingPathComponent("abc/a.txt"))
+        let english = FilesAdapter(presenter: presenter, texts: try bridgeTexts("en"))
+        let chinese = FilesAdapter(presenter: presenter, texts: try bridgeTexts("zh-Hans"))
+        for (filename, name) in [(nil, "a.txt"), ("b.txt", "b.txt")] as [(String?, String)] {
+            let request = BridgeCapabilityRequest.filesExport(
+                FilesExportInput(copyID: "abc", name: "a.txt", filename: filename))
 
-        let review = try await adapter.preview(.filesExport(input), context: scratch.context)
-
-        XCTAssertEqual(review["action"]?.stringValue, "files.export")
-        XCTAssertEqual(review["relative_path"]?.stringValue, "abc/a.txt")
+            let inEnglish = try await english.review(request, context: scratch.context)
+            XCTAssertEqual(inEnglish, BridgeReview(
+                title: "Save a copy?",
+                message: "Save a copy of leg's file abc/a.txt as \(name) in a folder you pick in Files."))
+            let inChinese = try await chinese.review(request, context: scratch.context)
+            XCTAssertEqual(inChinese, BridgeReview(
+                title: "存储副本？",
+                message: "将 leg 的文件 abc/a.txt 的副本以 \(name) 为名，存储到你在“文件”中选择的文件夹。"))
+        }
         XCTAssertEqual(presenter.picks, 0)
-        XCTAssertEqual(adapter.sourceReads, 0)
+        XCTAssertEqual(english.sourceReads + chinese.sourceReads, 0)
         XCTAssertFalse(scratch.exists(scratch.staging))
+    }
+
+    func testAFileThatCannotBeExportedIsNotPutToTheUser() async throws {
+        let missing = BridgeCapabilityRequest.filesExport(FilesExportInput(copyID: "abc", name: "a.txt", filename: nil))
+        do {
+            _ = try await adapter.review(missing, context: scratch.context)
+            XCTFail("a missing copy was put to the user")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "invalid_selection")
+        }
+
+        try scratch.write("0123456789", to: scratch.managedRoot.appendingPathComponent("abc/a.txt"))
+        adapter.transferLimit = 4
+        do {
+            _ = try await adapter.review(missing, context: scratch.context)
+            XCTFail("an oversized copy was put to the user")
+        } catch let error as BridgeFailure {
+            XCTAssertEqual(error.reason, "size_limit")
+        }
     }
 
     func testAnExportOfAMissingCopyAsksNothing() async throws {

@@ -309,6 +309,8 @@ final class FixturePhotoLibrary: PhotoLibraryProviding {
 final class PhotosAdapter: BridgeCapabilityAdapter {
     private let library: PhotoLibraryProviding
     private let presenter: BridgeDocumentPresenter
+    /// The bundle the text of the review comes from.
+    private let texts: Bundle
     /// The transfer bound; the tests lower it.
     var transferLimit = BridgeLimits.maxTransferBytes
     /// Runs between the preflight of a destination and its commit.
@@ -317,29 +319,33 @@ final class PhotosAdapter: BridgeCapabilityAdapter {
     /// revocation rather than a refusal.
     private var grantedBefore = false
 
-    init(library: PhotoLibraryProviding, presenter: BridgeDocumentPresenter) {
+    init(library: PhotoLibraryProviding, presenter: BridgeDocumentPresenter, texts: Bundle = .main) {
         self.library = library
         self.presenter = presenter
+        self.texts = texts
     }
 
-    func preview(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {
+    func review(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeReview {
         guard case .photosExport(let input) = request else {
             throw BridgeFailure.protocolViolation("\(request.capability) runs without an approval")
         }
-        // The summary is made of the input alone: a preview neither asks for
-        // the authorization nor looks into the library.
-        let place = input.destination == .guestWorkspace
-            ? "into leg's files" : "into a folder you pick in Files"
-        var members: [BridgeJSONMember] = [
-            BridgeJSONMember(key: "action", value: .string("photos.export")),
-            BridgeJSONMember(key: "summary", value: .string("Copy the video \(input.assetID) from Photos \(place)")),
-            BridgeJSONMember(key: "asset_id", value: .string(input.assetID)),
-            BridgeJSONMember(key: "destination", value: .string(input.destination.rawValue)),
-        ]
-        if let filename = input.filename {
-            members.append(BridgeJSONMember(key: "filename", value: .string(filename)))
+        // The text is made of the input alone: a review neither asks for the
+        // authorization nor looks into the library.
+        let id = input.assetID
+        let message: String
+        switch (input.destination, input.filename) {
+        case (.guestWorkspace, nil):
+            message = String(localized: "Copy the video \(id) from Photos into leg's files.", bundle: texts)
+        case (.guestWorkspace, let name?):
+            message = String(localized: "Copy the video \(id) from Photos into leg's files as \(name).", bundle: texts)
+        case (.filesPicker, nil):
+            message = String(localized: "Copy the video \(id) from Photos into a folder you pick in Files.",
+                             bundle: texts)
+        case (.filesPicker, let name?):
+            message = String(localized: "Copy the video \(id) from Photos into a folder you pick in Files as \(name).",
+                             bundle: texts)
         }
-        return .object(members)
+        return BridgeReview(title: String(localized: "Copy video?", bundle: texts), message: message)
     }
 
     func perform(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {

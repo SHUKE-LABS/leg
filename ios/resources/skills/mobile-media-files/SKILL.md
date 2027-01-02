@@ -36,17 +36,20 @@ the user asks.
   control character, no leading or trailing space or dot, not `.` or `..`.
   A name that breaks these rules is refused, not corrected.
 - Files are at most 256 MiB; a larger file fails with `size_limit`.
-- A call ends at its deadline (`timeout_ms`, 5000 ms by default). Every call
-  asks for at most 30000 ms, except the three that open a picker —
-  `files.import`, `files.export`, and `photos.export` to `files_picker` —
-  which may ask for up to 300000 ms. The person may still be choosing a file
-  or a folder when it ends.
+- A call ends at its deadline (`timeout_ms`, 5000 ms by default).
+  `photos.search` may ask for at most 30000 ms. `photos.export`,
+  `files.import`, and `files.export` wait for the user: set
+  `"timeout_ms":300000`, the most they may ask for.
 - The `bash` call that carries such a request needs a `timeout` of 330
   seconds. The `bash` tool stops a command after 120 seconds by default, and
-  a command that ends first ends the request without an answer. Every other
-  call keeps the default timeout.
+  a command that ends first ends the request without an answer.
+  `photos.search` keeps the default timeout.
+- Leg Agent asks the user itself before `photos.export` and `files.export`, so
+  send one request and do not ask for a confirmation in the chat. `denied` with
+  reason `user_refused` means that the user did not allow it and nothing was
+  copied.
 
-## photos.search (no approval)
+## photos.search
 
 Input: `{"filter":{"media_type":"video","created_after"?:RFC3339,"created_before"?:RFC3339},"sort":"duration_desc"|"created_desc","limit"?:1..100}`
 (`limit` defaults to 20; `created_after` must not be later than `created_before`).
@@ -56,56 +59,21 @@ Result: `{"authorization":"full"|"limited","assets":[{"asset_id","media_type":"v
 authorization the user shared only some videos; say so when it matters.
 For "my longest video", use `"sort":"duration_desc","limit":1`.
 
-## photos.export (approval required)
+## photos.export (Leg Agent asks the user)
 
 Input: `{"asset_id":…,"destination":"guest_workspace"|"files_picker","filename"?:…}`.
 Result: `{"authorization","copy_id","relative_path","name","media_type":"video","size_bytes","sha256"}`;
-`relative_path` is `null` for `files_picker`. Set `"timeout_ms":300000` for
-`files_picker`, which opens a picker, and `"timeout_ms":30000` for
-`guest_workspace`, which does not.
+`relative_path` is `null` for `files_picker`, where the user also picks a
+folder. Set `"timeout_ms":300000`.
 
-## files.import (no approval)
+## files.import
 
 Input: `{"destination":"guest_workspace"}`. The user picks a file in the iOS
 picker. Set `"timeout_ms":300000`: the picker is open until the user is done
 with it. Result: `{"copy_id","relative_path","name","content_type","size_bytes","sha256"}`.
 
-## files.export (approval required)
+## files.export (Leg Agent asks the user)
 
 Input: `{"copy_id":…,"relative_path":"<copy_id>/<name>","destination":"files_picker","filename"?:…}`.
 The user picks a folder; an existing file there is never replaced
-(`duplicate_destination`). Set `"timeout_ms":300000`: the picker is open until
-the user is done with it. Result: `{"export_id","name","content_type","size_bytes","sha256"}`.
-
-## Approval
-
-`photos.export` and `files.export` first answer `approval_required` with
-`result.review` and `result.approval_token`. Nothing was done yet.
-
-1. Keep the answer out of the transcript; show only the review:
-
-   ```sh
-   answer=$(mktemp)
-   printf '%s\n' "$request" | leg-bridge > "$answer"
-   sed 's/"approval_token":"[^"]*"/"approval_token":"<hidden>"/' "$answer"
-   ```
-
-2. Show the user what the review says will happen and ask for explicit
-   confirmation. Without a clear yes, stop.
-3. On yes, send the **same capability and the same input** with a **fresh
-   `request_id`** and the token in the top-level `approval_token` field, read
-   from the saved answer without printing it:
-
-   ```sh
-   token=$(sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p' "$answer")
-   # The deadline follows the destination: 300000 for files_picker, 30000 for
-   # guest_workspace.
-   timeout_ms=300000
-   printf '{"version":1,"request_id":"%s","capability":"photos.export","input":%s,"approval_token":"%s","timeout_ms":%s}\n' \
-     "r-$(date +%s)-$$" "$input" "$token" "$timeout_ms" | leg-bridge
-   rm -f "$answer"
-   ```
-
-Never print, log, or repeat an approval token. A token is good for one call
-within ten minutes; an expired, used, or mismatched token is refused, so start
-again from step 1.
+(`duplicate_destination`). Set `"timeout_ms":300000`. Result: `{"export_id","name","content_type","size_bytes","sha256"}`.

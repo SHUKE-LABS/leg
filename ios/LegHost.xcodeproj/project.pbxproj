@@ -67,6 +67,7 @@
 		GG11GG11GG11GG11GG110082 /* BridgeListener.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110002 /* BridgeListener.swift */; };
 		GG11GG11GG11GG11GG110083 /* PhotosAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110003 /* PhotosAdapter.swift */; };
 		GG11GG11GG11GG11GG110084 /* FilesAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110004 /* FilesAdapter.swift */; };
+		GG11GG11GG11GG11GG110090 /* BridgeConfirmation.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110010 /* BridgeConfirmation.swift */; };
 		GG11GG11GG11GG11GG110085 /* GuestSkillInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110005 /* GuestSkillInstaller.swift */; };
 		GG11GG11GG11GG11GG110086 /* BridgeCanonicalJSONTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110006 /* BridgeCanonicalJSONTests.swift */; };
 		GG11GG11GG11GG11GG110087 /* BridgeListenerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = GG11GG11GG11GG11GG110007 /* BridgeListenerTests.swift */; };
@@ -176,6 +177,7 @@
 		GG11GG11GG11GG11GG110002 /* BridgeListener.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeListener.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG110003 /* PhotosAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotosAdapter.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG110004 /* FilesAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesAdapter.swift; sourceTree = "<group>"; };
+		GG11GG11GG11GG11GG110010 /* BridgeConfirmation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeConfirmation.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG110005 /* GuestSkillInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestSkillInstaller.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG110006 /* BridgeCanonicalJSONTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeCanonicalJSONTests.swift; sourceTree = "<group>"; };
 		GG11GG11GG11GG11GG110007 /* BridgeListenerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeListenerTests.swift; sourceTree = "<group>"; };
@@ -309,6 +311,7 @@
 				GG11GG11GG11GG11GG110002 /* BridgeListener.swift */,
 				GG11GG11GG11GG11GG110003 /* PhotosAdapter.swift */,
 				GG11GG11GG11GG11GG110004 /* FilesAdapter.swift */,
+				GG11GG11GG11GG11GG110010 /* BridgeConfirmation.swift */,
 				GG11GG11GG11GG11GG110005 /* GuestSkillInstaller.swift */,
 				HH11HH11HH11HH11HH110001 /* ImageAttachments.swift */,
 				HH11HH11HH11HH11HH110004 /* SentPhotoStore.swift */,
@@ -563,7 +566,7 @@
 			);
 			name = "Fetch pinned inputs";
 			outputPaths = (
-				"$(SRCROOT)/resources/PinnedInputs/leg-0.71.6-i686-unknown-linux-musl-mobile.tar.gz",
+				"$(SRCROOT)/resources/PinnedInputs/leg-0.72.0-i686-unknown-linux-musl-mobile.tar.gz",
 				"$(SRCROOT)/resources/PinnedInputs/alpine-minirootfs-3.20.3-x86.tar.gz",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -612,6 +615,7 @@
 				GG11GG11GG11GG11GG110082 /* BridgeListener.swift in Sources */,
 				GG11GG11GG11GG11GG110083 /* PhotosAdapter.swift in Sources */,
 				GG11GG11GG11GG11GG110084 /* FilesAdapter.swift in Sources */,
+				GG11GG11GG11GG11GG110090 /* BridgeConfirmation.swift in Sources */,
 				GG11GG11GG11GG11GG110085 /* GuestSkillInstaller.swift in Sources */,
 				HH11HH11HH11HH11HH110081 /* ImageAttachments.swift in Sources */,
 				HH11HH11HH11HH11HH110084 /* SentPhotoStore.swift in Sources */,

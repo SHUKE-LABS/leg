@@ -895,6 +895,7 @@ jobs:
               testChatFilePreview
               testChatFilesExample
               testChatTextShortcut
+              testChatRefusedShortcut
               testChatJSONShortcut
               testChatFileShortcut
               testChatPhotoPreview

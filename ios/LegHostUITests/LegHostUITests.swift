@@ -22,23 +22,20 @@ final class LegHostUITests: XCTestCase {
     /// without the fixture.
     private static let launchArguments = ["-leghost-provider", "anthropic"]
 
-    /// The shell script that drives two real bridge processes in the guest.
+    /// The shell script that drives a real bridge process in the guest.
     ///
-    /// The first request obtains the host approval token. The second redeems
-    /// it with the same input and checks the complete deterministic result the
-    /// real iOS host returned. The shell exits with success only after that
+    /// One request runs the Shortcut and checks the complete deterministic
+    /// result the real iOS host returned: the host asks the user itself, so
+    /// the guest asks once. The shell exits with success only after that
     /// assertion; the test observes the exit status instead of repeatedly
     /// snapshotting the live terminal, whose large accessibility tree can
     /// wedge the simulator while the guest is running.
     private static let shortcutBridgeScript = [
-        #"request='{"version":1,"request_id":"shortcut-e2e-approval","capability":"shortcuts.invoke","timeout_ms":30000,"input":{"name":"LegHost bridge fixture","input":{"format":"json","value":"deterministic"}}}';"#,
-        #"first=$(printf '%s\n' "$request" | /usr/local/bin/leg-bridge);"#,
-        #"token=$(printf '%s\n' "$first" | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p');"#,
-        #"approved='{"version":1,"request_id":"shortcut-e2e-result","capability":"shortcuts.invoke","timeout_ms":25000,"input":{"name":"LegHost bridge fixture","input":{"format":"json","value":"deterministic"}},"approval_token":"'"$token"'"}';"#,
-        #"second=$(printf '%s\n' "$approved" | /usr/local/bin/leg-bridge);"#,
-        #"if printf '%s\n' "$second" | grep -F '"status":"ok"' >/dev/null && printf '%s\n' "$second" | grep -F '"result":{"count":2,"ok":true,"source":"ios-shortcuts-fixture"}' >/dev/null; then"#,
+        #"request='{"version":1,"request_id":"shortcut-e2e-result","capability":"shortcuts.invoke","timeout_ms":300000,"input":{"name":"LegHost bridge fixture","input":{"format":"json","value":"deterministic"}}}';"#,
+        #"answer=$(printf '%s\n' "$request" | /usr/local/bin/leg-bridge);"#,
+        #"if printf '%s\n' "$answer" | grep -F '"status":"ok"' >/dev/null && printf '%s\n' "$answer" | grep -F '"result":{"count":2,"ok":true,"source":"ios-shortcuts-fixture"}' >/dev/null; then"#,
         #"printf '%s\n' 'SHORTCUT_E2E_RESULT status=ok count=2 ok=true source=ios-shortcuts-fixture'; exit 0; else"#,
-        #"printf '%s\n' "SHORTCUT_E2E_MISMATCH $second"; exit 1; fi"#,
+        #"printf '%s\n' "SHORTCUT_E2E_MISMATCH $answer"; exit 1; fi"#,
     ].joined(separator: " ")
 
     /// XCUITest forwards launch arguments through a shell-like boundary. The
@@ -60,22 +57,18 @@ final class LegHostUITests: XCTestCase {
     /// when an exchange ends without an answer, and it must not read as one
     /// the host sent.
     ///
-    /// The preview asks for the whole deadline of the bridge, because the
-    /// user answers a confirmation and may take a moment. The approved run
-    /// asks for less, because it opens the Shortcuts app and iOS grants
-    /// about thirty seconds in the background: the answer has to be inside
-    /// that grant.
+    /// The request asks for the whole deadline of the bridge, because the
+    /// user answers a question first and may take a moment. The host bounds
+    /// the run after the Allow itself: it opens the Shortcuts app, and iOS
+    /// grants about thirty seconds in the background.
     private static let realShortcutScript = [
-        #"request='{"version":1,"request_id":"shortcut-real-approval","capability":"shortcuts.invoke","timeout_ms":30000,"input":{"name":"LegHost bridge fixture","input":{"format":"json"}}}';"#,
-        #"first=$(printf '%s\n' "$request" | /usr/local/bin/leg-bridge);"#,
-        #"token=$(printf '%s\n' "$first" | sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p');"#,
-        #"approved='{"version":1,"request_id":"shortcut-real-result","capability":"shortcuts.invoke","timeout_ms":25000,"input":{"name":"LegHost bridge fixture","input":{"format":"json"}},"approval_token":"'"$token"'"}';"#,
-        #"second=$(printf '%s\n' "$approved" | /usr/local/bin/leg-bridge);"#,
-        #"status=$(printf '%s\n' "$second" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p');"#,
-        #"reason=$(printf '%s\n' "$second" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p');"#,
-        #"message=$(printf '%s\n' "$second" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p');"#,
+        #"request='{"version":1,"request_id":"shortcut-real-result","capability":"shortcuts.invoke","timeout_ms":300000,"input":{"name":"LegHost bridge fixture","input":{"format":"json"}}}';"#,
+        #"answer=$(printf '%s\n' "$request" | /usr/local/bin/leg-bridge);"#,
+        #"status=$(printf '%s\n' "$answer" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p');"#,
+        #"reason=$(printf '%s\n' "$answer" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p');"#,
+        #"message=$(printf '%s\n' "$answer" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p');"#,
         #"case "$status/$reason/$message" in ok/*) code=0 ;;"#,
-        #"error/timeout/*"did not answer in time"*) code=1 ;;"#,
+        #"error/timeout/*"host did not answer in time"*) code=1 ;;"#,
         #"error/timeout/*) code=2 ;;"#,
         #"error/host_crashed/*) code=3 ;;"#,
         #"error/transport_error/*) code=4 ;;"#,
@@ -398,9 +391,8 @@ final class LegHostUITests: XCTestCase {
     /// A deterministic JSON callback crosses the complete mobile boundary.
     ///
     /// The host starts its real BridgeListener and ShortcutsAdapter in a
-    /// DEBUG-only fixture mode. The guest runs the shipped leg-bridge twice:
-    /// once to obtain approval and once to redeem it. The shell assertion is
-    /// made against the final bridge response, so the object must survive the
+    /// DEBUG-only fixture mode, which allows the run without a tap. The guest
+    /// runs the shipped leg-bridge once. The shell assertion is made against the final bridge response, so the object must survive the
     /// real host adapter, unified Unix listener, iSH socket shim, and guest
     /// binary. The shell's exit status reports whether that assertion passed.
     func testARealShortcutJSONResultCrossesTheHostAndGuestBoundary() {
@@ -421,9 +413,8 @@ final class LegHostUITests: XCTestCase {
         let state = fixtureStateLabel()
         XCTAssertEqual(detail.label, "The guest program exited.",
                        "the guest Shortcut assertion failed; host state: \(state)")
-        XCTAssertTrue(state.contains("replies=2")
-                        && state.contains("reply_statuses=approval_required,ok"),
-                      "the host did not complete both Shortcut bridge exchanges; host state: \(state)")
+        XCTAssertTrue(state.contains("replies=1") && state.contains("reply_statuses=ok"),
+                      "the host did not complete the Shortcut bridge exchange; host state: \(state)")
     }
 
     /// An approved run keeps its session while Apple's Shortcuts app is in
@@ -476,7 +467,7 @@ final class LegHostUITests: XCTestCase {
         XCTAssertNotNil(code, "the guest program did not report the answer it got; host state: \(state)")
         let answer = code.flatMap { Self.shortcutAnswers[$0] } ?? "an answer the script does not name"
         XCTAssertNotEqual(code, 10, "the guest could not read the answer it got; host state: \(state)")
-        XCTAssertTrue(state.contains("replies=2") && state.contains("reply_statuses=approval_required,"),
+        XCTAssertTrue(state.contains("replies=1"),
                       "the host did not answer the approved request; the guest got \(answer); host state: \(state)")
     }
 
