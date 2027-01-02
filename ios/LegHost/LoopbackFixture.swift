@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 
@@ -16,8 +17,8 @@ final class LoopbackFixture {
         case success
         /// The provider answers the first request with a server error.
         case providerError = "provider-error"
-        /// The listener is closed before the turn, so the guest cannot reach
-        /// the fixture at all.
+        /// The port is held and nothing listens on it, so the guest cannot
+        /// reach the fixture at all.
         case unreachable
         /// The fixture holds the answer back, so a turn stays running long
         /// enough for the host to be interrupted in the middle of it.
@@ -80,6 +81,11 @@ final class LoopbackFixture {
     private let queue = DispatchQueue(label: "com.shukelabs.leg.fixture")
     private let lock = NSLock()
     private var listener: NWListener?
+    /// The socket that holds the port of the unreachable scenario.
+    ///
+    /// The socket is bound but never listens, so the port stays taken until
+    /// `stop()` closes it.
+    private var heldPort: Int32 = -1
     private var connections: [NWConnection] = []
     private var received = Data()
     private var observation = Observation()
@@ -160,6 +166,10 @@ final class LoopbackFixture {
 
     /// Starts the listener and waits for the port.
     func start() throws {
+        if scenario == .unreachable {
+            try holdPort()
+            return
+        }
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -195,12 +205,46 @@ final class LoopbackFixture {
             listener.cancel()
             throw GuestHostError(message: "The loopback fixture did not get a port.")
         }
-        if scenario == .unreachable {
-            // The scenario is a closed port: the guest connects to an address
-            // nothing listens on.
-            listener.cancel()
-            self.listener = nil
+    }
+
+    /// Holds a port of the loopback interface without listening on it.
+    ///
+    /// The socket takes the port until `stop()` closes it, so no other
+    /// process can take it and the guest cannot connect: macOS drops the
+    /// connection of a port that is bound and not listened on, and the
+    /// guest ends it with the timeout of its turn.
+    private func holdPort() throws {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else {
+            throw GuestHostError(message: "The loopback fixture did not get a socket.")
         }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else {
+            Darwin.close(descriptor)
+            throw GuestHostError(message: "The loopback fixture did not bind its port.")
+        }
+        var assigned = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &assigned) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(descriptor, $0, &length)
+            }
+        }
+        guard named == 0, assigned.sin_port != 0 else {
+            Darwin.close(descriptor)
+            throw GuestHostError(message: "The loopback fixture did not get a port.")
+        }
+        port = UInt16(bigEndian: assigned.sin_port)
+        heldPort = descriptor
     }
 
     /// Stops the listener and the connections it holds.
@@ -214,6 +258,10 @@ final class LoopbackFixture {
         }
         listener?.cancel()
         listener = nil
+        if heldPort >= 0 {
+            Darwin.close(heldPort)
+            heldPort = -1
+        }
     }
 
     // MARK: - Requests

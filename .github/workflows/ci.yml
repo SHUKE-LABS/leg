@@ -1008,6 +1008,9 @@ jobs:
           TEST_CLASS: ${{ matrix.class || 'BridgeCapabilityUITests' }}
         run: |
           set -euo pipefail
+          # Xcode keeps only the last five bundles in build/dd/Logs/Test, so
+          # every test keeps its own bundle.
+          export FIXTURE_RESULTS="$PWD/build/fixture-results"
           read -r -a tests <<<"${TESTS}"
           if [[ "${{ matrix.shard }}" == ui-chat-actions ]]; then
             # Seed On My iPhone on this disposable simulator before its first reboot.
@@ -1031,7 +1034,6 @@ jobs:
           (storage / "Example.txt").write_bytes(b"chat document")
           (storage / "Pattern.png").write_bytes(Path("ios/tests/Pattern.png").read_bytes())
           PY
-            export CHAT_ACTION_RESULTS="$PWD/build/chat-actions"
           fi
           ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" \
             --class "LegHostUITests/${TEST_CLASS}" "${tests[@]}"
@@ -1042,7 +1044,7 @@ jobs:
         with:
           name: ios-bridge-lifecycle-${{ matrix.shard }}-xcresult-${{ github.sha }}
           path: |
-            build/chat-actions/*.xcresult
+            build/fixture-results/*.xcresult
             build/dd/Logs/Test/*.xcresult
             ~/Library/Logs/DiagnosticReports/LegHost*
           if-no-files-found: warn

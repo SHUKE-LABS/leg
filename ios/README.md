@@ -947,7 +947,7 @@ memory and it never becomes a place where a credential is stored.
 | --- | --- |
 | `-leghost-fixture success` | The fixture answers the first request with a text and a `bash` tool call, and the second one with the final text. |
 | `-leghost-fixture provider-error` | The fixture answers the first request with HTTP 500. |
-| `-leghost-fixture unreachable` | The fixture closes its port before the turn, so the guest cannot reach it. |
+| `-leghost-fixture unreachable` | The fixture holds its port and never listens on it, so the guest cannot reach it. |
 | `-leghost-fixture delayed` | The fixture holds its answer back, so a turn stays running long enough for the host to be interrupted in the middle of it. |
 | `-leghost-fixture chat` | The fixture answers any number of turns by the words of the prompt, see `LoopbackFixture.answerChat`. |
 | `-leghost-provider anthropic` | The run is configured for the Anthropic Messages protocol. |
