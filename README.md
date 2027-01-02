@@ -352,14 +352,13 @@ platform adapter has to keep.
 The native iOS host implements the `shortcuts.invoke` row. A user registers an
 exact existing Shortcut name and its text, file, or JSON input kind in the
 host's Shortcuts settings. The mobile Skill is shipped inside the iOS guest at
-`/root/.agents/skills/shortcuts/SKILL.md`; it asks for missing input, follows
-the host confirmation, and reports `ok`, `denied`, `cancelled`, `unavailable`,
-or `error`. It cannot create, edit, enable, or silently run automations.
+`/root/.agents/skills/shortcuts/SKILL.md`; it asks for missing input and
+reports `ok`, `denied`, `cancelled`, `unavailable`, or `error`. It cannot create, edit, enable, or silently run automations.
 
 The iOS host serves `photos.search`, `photos.export`, `files.import`, and
-`files.export`. An approval binds the SHA-256 of the RFC 8785 form of the
-input, so a reordered input continues the same approval; the host checks the
-digest and its own token ledger again before it acts. The app installs the
+`files.export`. Before an export or a Shortcut run the app asks the user with an
+alert and runs the request after an **Allow**, in the same exchange: the agent
+gets no approval token. The app installs the
 bundled `mobile-media-files` Skill into the guest's `~/.agents/skills`, so the
 agent finds it like any user Skill.
 
@@ -391,7 +390,7 @@ The host pins its two inputs by URL and SHA-256:
 
 | Input | URL | SHA-256 |
 | --- | --- | --- |
-| leg ios-mobile bundle `v0.71.6` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.71.6/leg-0.71.6-i686-unknown-linux-musl-mobile.tar.gz` | `66ff8482a78daaaea222b9690d5b5d977bc9e3316f7270a97c90c25ca56aaa78` |
+| leg ios-mobile bundle `v0.72.0` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.72.0/leg-0.72.0-i686-unknown-linux-musl-mobile.tar.gz` | `4b1e340c2ac16b62e9bdfecd766a22a9d9a2d33fb44b052926b9e09c4ee9c76d` |
 | Alpine i386 root `3.20.3` | `https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-minirootfs-3.20.3-x86.tar.gz` | `4c7ba1c9e6642692dd5cb302e5e58943221901f2e15991af7d5cb4ded80dc7b9` |
 
 Build, install, run and reset it with:

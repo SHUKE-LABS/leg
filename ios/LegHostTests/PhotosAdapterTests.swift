@@ -265,13 +265,30 @@ final class PhotosAdapterTests: XCTestCase {
 
     // MARK: - Export
 
-    func testAnExportPreviewReadsNothing() async throws {
+    func testTheReviewNamesTheVideoAndItsPlaceInBothLanguagesAndReadsNothing() async throws {
         let library = FixturePhotoLibrary(status: .notDetermined, assets: [Self.asset("a1")])
-        let adapter = PhotosAdapter(library: library, presenter: presenter)
-
-        let review = try await adapter.preview(Self.export("a1"), context: scratch.context)
-
-        XCTAssertEqual(review["asset_id"]?.stringValue, "a1")
+        let english = PhotosAdapter(library: library, presenter: presenter, texts: try bridgeTexts("en"))
+        let chinese = PhotosAdapter(library: library, presenter: presenter, texts: try bridgeTexts("zh-Hans"))
+        let cases: [(request: BridgeCapabilityRequest, english: String, chinese: String)] = [
+            (Self.export("a1"),
+             "Copy the video a1 from Photos into leg's files.",
+             "将“照片”中的视频 a1 拷贝到 leg 的文件。"),
+            (Self.export("a1", filename: "trip.mov"),
+             "Copy the video a1 from Photos into leg's files as trip.mov.",
+             "将“照片”中的视频 a1 拷贝到 leg 的文件，命名为 trip.mov。"),
+            (Self.export("a1", to: .filesPicker),
+             "Copy the video a1 from Photos into a folder you pick in Files.",
+             "将“照片”中的视频 a1 拷贝到你在“文件”中选择的文件夹。"),
+            (Self.export("a1", to: .filesPicker, filename: "trip.mov"),
+             "Copy the video a1 from Photos into a folder you pick in Files as trip.mov.",
+             "将“照片”中的视频 a1 拷贝到你在“文件”中选择的文件夹，命名为 trip.mov。"),
+        ]
+        for (request, englishText, chineseText) in cases {
+            let inEnglish = try await english.review(request, context: scratch.context)
+            XCTAssertEqual(inEnglish, BridgeReview(title: "Copy video?", message: englishText))
+            let inChinese = try await chinese.review(request, context: scratch.context)
+            XCTAssertEqual(inChinese, BridgeReview(title: "拷贝视频？", message: chineseText))
+        }
         XCTAssertEqual(library.authorizationRequests, 0)
         XCTAssertEqual(library.metadataFetches, 0)
         XCTAssertEqual(library.reads, [])

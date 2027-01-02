@@ -15,12 +15,10 @@ talk to the user, call the workspace "leg's files".
    capability is exactly `shortcuts.invoke` and whose input contains only the
    exact `name` and the `input` object. Never send a shell command,
    URL, host path, Shortcut source, or automation definition as input.
-   Set `"timeout_ms":30000` on the request that asks for the approval: the
-   user answers a confirmation, and the call ends at its deadline
-   (`timeout_ms`, 5000 ms by default, at most 30000 ms). Set
-   `"timeout_ms":25000` on the approved request: the run opens Apple's
-   Shortcuts app, iOS grants about thirty seconds in the background, and the
-   answer has to be inside that grant.
+   Set `"timeout_ms":300000` on the request and a `timeout` of 330 seconds on
+   the `bash` call: Leg Agent asks the user for the permission itself, and the
+   user may take a moment. Once the user allowed it, the run has about 25
+   seconds.
 3. A Shortcut whose input kind is **File** takes a copy of a file in the
    workspace, never a path. Send the `copy_id` and the `relative_path` of a
    copy the workspace already holds, as
@@ -31,15 +29,16 @@ talk to the user, call the workspace "leg's files".
    `invalid_selection`.
 4. The file passes through the clipboard: Leg Agent puts it there for the
    Shortcut and removes it when the run ends, and the clipboard of the user
-   is overwritten while it is there. Say so before you ask to run it.
+   is overwritten while it is there. The question of Leg Agent says so too.
    The Shortcut receives the content of the file, not its name: iOS names the
    item of the pasteboard itself, so an action that asks for the name of a
    file answers `Clipboard <date>`.
-5. Follow the bridge approval flow. A response with status
-   `approval_required` means that no Shortcut ran; continue only with the
-   fresh request id, the same name and input, and the approval token returned
-   by the bridge. Report the final `ok`, `denied`, `cancelled`, `unavailable`,
-   or `error` status plainly and do not claim success without an `ok` result.
+5. Send one request per run and do not ask the user for a confirmation in the
+   chat: Leg Agent shows the name and the input and asks. `denied` with reason
+   `user_refused` means that the user did not allow it and no Shortcut ran; do
+   not send it again unless the user asks. Report the final `ok`, `denied`,
+   `cancelled`, `unavailable`, or `error` status plainly and do not claim
+   success without an `ok` result.
 6. If the bridge returns `denied` with reason
    `shortcut_not_registered`, tell the user to open Leg's Shortcuts settings,
    enter the exact existing Shortcut name, choose text, JSON, or file as its accepted input kind,

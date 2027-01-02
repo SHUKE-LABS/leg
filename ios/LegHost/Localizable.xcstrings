@@ -291,6 +291,56 @@
         }
       }
     },
+    "Copy the video %@ from Photos into a folder you pick in Files as %@." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将“照片”中的视频 %@ 拷贝到你在“文件”中选择的文件夹，命名为 %@。"
+          }
+        }
+      }
+    },
+    "Copy the video %@ from Photos into a folder you pick in Files." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将“照片”中的视频 %@ 拷贝到你在“文件”中选择的文件夹。"
+          }
+        }
+      }
+    },
+    "Copy the video %@ from Photos into leg's files as %@." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将“照片”中的视频 %@ 拷贝到 leg 的文件，命名为 %@。"
+          }
+        }
+      }
+    },
+    "Copy the video %@ from Photos into leg's files." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将“照片”中的视频 %@ 拷贝到 leg 的文件。"
+          }
+        }
+      }
+    },
+    "Copy video?" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拷贝视频？"
+          }
+        }
+      }
+    },
     "Could not open this item." : {
       "localizations" : {
         "zh-Hans" : {
@@ -331,16 +381,6 @@
         }
       }
     },
-    "Deny" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "拒绝"
-          }
-        }
-      }
-    },
     "Detail" : {
       "localizations" : {
         "zh-Hans" : {
@@ -357,6 +397,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "诊断"
+          }
+        }
+      }
+    },
+    "Don't allow" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不允许"
           }
         }
       }
@@ -657,6 +707,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "JSON"
+          }
+        }
+      }
+    },
+    "JSON object with fields: %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON 对象，字段：%@"
           }
         }
       }
@@ -1301,6 +1361,26 @@
         }
       }
     },
+    "Save a copy of leg's file %@ as %@ in a folder you pick in Files." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将 leg 的文件 %@ 的副本以 %@ 为名，存储到你在“文件”中选择的文件夹。"
+          }
+        }
+      }
+    },
+    "Save a copy?" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "存储副本？"
+          }
+        }
+      }
+    },
     "Send" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1431,6 +1511,16 @@
         }
       }
     },
+    "Text input (%@ characters)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文本输入（%@ 个字符）"
+          }
+        }
+      }
+    },
     "That Shortcut name is already registered." : {
       "localizations" : {
         "zh-Hans" : {
@@ -1477,6 +1567,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "详情见诊断信息。"
+          }
+        }
+      }
+    },
+    "The file %@ passes through the clipboard and replaces what is there now." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件 %@ 将经过剪贴板，并替换剪贴板的现有内容。"
           }
         }
       }

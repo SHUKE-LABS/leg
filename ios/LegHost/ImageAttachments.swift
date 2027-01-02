@@ -600,7 +600,7 @@ private final class PhotoPickerSession: NSObject, PHPickerViewControllerDelegate
 
     private func start(_ picker: PHPickerViewController,
                        _ continuation: CheckedContinuation<NSItemProvider, Error>) {
-        guard let presenter = Self.topViewController() else {
+        guard let presenter = BridgeConfirmation.topViewController() else {
             continuation.resume(throwing: ImageAttachmentFailure.photoUnreadable)
             return
         }
@@ -622,18 +622,6 @@ private final class PhotoPickerSession: NSObject, PHPickerViewControllerDelegate
         } else {
             continuation.resume(throwing: ImageAttachmentFailure.cancelled)
         }
-    }
-
-    private static func topViewController() -> UIViewController? {
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first { $0.isKeyWindow }
-        var top = window?.rootViewController
-        while let presented = top?.presentedViewController, !presented.isBeingDismissed {
-            top = presented
-        }
-        return top
     }
 }
 

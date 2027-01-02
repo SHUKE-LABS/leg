@@ -29,29 +29,32 @@ final class BridgeListenerTests: XCTestCase {
     /// An adapter that counts its work and answers what the test says.
     private final class FixtureAdapter: BridgeCapabilityAdapter, @unchecked Sendable {
         private let lock = NSLock()
-        private var _previews = 0
-        private var _performs = 0
+        private var _reviewed: [BridgeCapabilityRequest] = []
+        private var _performed: [BridgeCapabilityRequest] = []
         private var _cancelled = 0
         private var _deadline: Date?
-        var previewResult: () async throws -> BridgeJSON = { .object(["summary": .string("export one video")]) }
+        var reviewResult: () async throws -> BridgeReview = { BridgeReview(title: "Copy?", message: "one video") }
         var performResult: () async throws -> BridgeJSON = { .object(["done": .bool(true)]) }
         /// The managed copy a perform commits and gives the guest.
         var publishedCopy: String?
 
-        var previews: Int { lock.withLock { _previews } }
-        var performs: Int { lock.withLock { _performs } }
+        /// The requests the adapter was given, in order.
+        var reviewed: [BridgeCapabilityRequest] { lock.withLock { _reviewed } }
+        var performed: [BridgeCapabilityRequest] { lock.withLock { _performed } }
+        var reviews: Int { reviewed.count }
+        var performs: Int { performed.count }
         var cancelled: Int { lock.withLock { _cancelled } }
         /// The deadline of the last operation the adapter was given.
         var deadline: Date? { lock.withLock { _deadline } }
 
-        func preview(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {
-            lock.withLock { _previews += 1 }
-            return try await previewResult()
+        func review(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeReview {
+            lock.withLock { _reviewed.append(request) }
+            return try await reviewResult()
         }
 
         func perform(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {
             lock.withLock {
-                _performs += 1
+                _performed.append(request)
                 _deadline = context.deadline
             }
             do {
@@ -60,6 +63,28 @@ final class BridgeListenerTests: XCTestCase {
             } catch is CancellationError {
                 lock.withLock { _cancelled += 1 }
                 throw CancellationError()
+            }
+        }
+    }
+
+    /// The user of the test, who answers what the listener asks.
+    private final class FixtureUser: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _questions: [BridgeQuestion] = []
+        private var _closed = 0
+        var answer: () async throws -> Bool = { true }
+
+        var questions: [BridgeQuestion] { lock.withLock { _questions } }
+        /// How many questions the listener closed before the answer.
+        var closed: Int { lock.withLock { _closed } }
+
+        func ask(_ question: BridgeQuestion) async throws -> Bool {
+            lock.withLock { _questions.append(question) }
+            do {
+                return try await answer()
+            } catch is CancellationError {
+                lock.withLock { _closed += 1 }
+                throw BridgeFailure.cancelled
             }
         }
     }
@@ -73,7 +98,7 @@ final class BridgeListenerTests: XCTestCase {
     }
 
     /// Work that runs until it is cancelled.
-    private static func forever() async throws -> BridgeJSON {
+    private static func forever<Value>() async throws -> Value {
         while true {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
@@ -82,6 +107,7 @@ final class BridgeListenerTests: XCTestCase {
     private var root: URL!
     private var registrar: FakeRegistrar!
     private var adapter: FixtureAdapter!
+    private var user: FixtureUser!
     private var listener: BridgeListener!
     /// The guest paths the listener gave the guest, and whether it can.
     private let adoptions = Adoptions()
@@ -105,6 +131,7 @@ final class BridgeListenerTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         registrar = FakeRegistrar()
         adapter = FixtureAdapter()
+        user = FixtureUser()
         listener = makeListener(generation: 7)
         try listener.start()
     }
@@ -124,13 +151,17 @@ final class BridgeListenerTests: XCTestCase {
                               socketParent: socketParent,
                               stagingRoot: root.appendingPathComponent("staging"),
                               managedRoot: root.appendingPathComponent("managed"),
-                              guestAdopter: adoptions.adopt)
+                              guestAdopter: adoptions.adopt,
+                              ask: user.ask)
     }
 
     // MARK: The guest side
 
     private static let exportInput: BridgeJSON = .object(["asset_id": .string("A1"), "destination": .string("guest_workspace")])
-    private static let reorderedExportInput: BridgeJSON = .object(["destination": .string("guest_workspace"), "asset_id": .string("A1")])
+    private static let runInput: BridgeJSON = .object(["name": .string("Example"), "input": .object(["text": .string("Hello")])])
+    private static let fileExportInput: BridgeJSON = .object([
+        "copy_id": .string("c0ffee"), "relative_path": .string("c0ffee/a.txt"), "destination": .string("files_picker"),
+    ])
     private static let importInput: BridgeJSON = .object(["destination": .string("guest_workspace")])
     private static let searchInput: BridgeJSON = .object([
         "filter": .object(["media_type": .string("video")]), "sort": .string("duration_desc"),
@@ -278,12 +309,6 @@ final class BridgeListenerTests: XCTestCase {
     private func status(_ reply: BridgeJSON?) -> String? { reply?["status"]?.stringValue }
     private func reason(_ reply: BridgeJSON?) -> String? { reply?["error"]?["reason"]?.stringValue }
 
-    private func preview(_ input: BridgeJSON = BridgeListenerTests.exportInput) throws -> String {
-        let reply = try exchange(frame("photos.export", input))
-        XCTAssertEqual(status(reply), "approval_required")
-        return try XCTUnwrap(reply?["result"]?["approval_token"]?.stringValue)
-    }
-
     // MARK: Start and stop
 
     func testStartMapsTheGenerationAndStopRemovesEverything() throws {
@@ -295,13 +320,12 @@ final class BridgeListenerTests: XCTestCase {
         XCTAssertEqual(info.st_mode & 0o777, 0o600)
         XCTAssertEqual(registrar.events, ["register 7"])
 
-        _ = try preview()
+        XCTAssertEqual(status(try exchange(frame("photos.search", Self.searchInput))), "ok")
         listener.beginShutdown()
         listener.finishShutdown()
         XCTAssertEqual(registrar.events, ["register 7", "unregister 7"])
         XCTAssertNotEqual(lstat(path, &info), 0)
         XCTAssertNotEqual(lstat((path as NSString).deletingLastPathComponent, &info), 0)
-        XCTAssertTrue(listener.approvals.records.isEmpty)
         XCTAssertThrowsError(try connect(to: path))
     }
 
@@ -483,7 +507,6 @@ final class BridgeListenerTests: XCTestCase {
     }
 
     func testTeardownWaitsForAnAdapterThatDoesNotStop() throws {
-        let token = try preview()
         let gate = Gate()
         adapter.performResult = {
             // Ignores the cancellation.
@@ -495,7 +518,7 @@ final class BridgeListenerTests: XCTestCase {
         let path = listener.socketPath
         let replied = expectation(description: "reply")
         DispatchQueue.global().async {
-            _ = try? self.exchange(self.frame("photos.export", Self.exportInput, token: token))
+            _ = try? self.exchange(self.frame("photos.search", Self.searchInput))
             replied.fulfill()
         }
         let deadline = Date().addingTimeInterval(5)
@@ -543,32 +566,6 @@ final class BridgeListenerTests: XCTestCase {
         XCTAssertEqual(replies, ["ok"])
     }
 
-    func testShortcutAndMediaShareOneEndpointAndApprovalLedger() throws {
-        let shortcutInput: BridgeJSON = .object([
-            "name": .string("LegHost bridge fixture"),
-            "input": .object(["format": .string("json")]),
-        ])
-        let approval = try exchange(frame("shortcuts.invoke", shortcutInput,
-                                          requestID: "shortcut-preview"))
-        XCTAssertEqual(status(approval), "approval_required")
-        let token = try XCTUnwrap(approval?["result"]?["approval_token"]?.stringValue)
-        XCTAssertEqual(adapter.previews, 1)
-        XCTAssertEqual(adapter.performs, 0)
-
-        // A media request and the Shortcut continuation use the same listener
-        // socket. The listener's one ledger must keep the Shortcut token while
-        // routing the non-approval media capability immediately.
-        let media = try exchange(frame("photos.search", Self.searchInput,
-                                       requestID: "media-search"))
-        XCTAssertEqual(status(media), "ok")
-        let result = try exchange(frame("shortcuts.invoke", shortcutInput, token: token,
-                                        requestID: "shortcut-result"))
-        XCTAssertEqual(status(result), "ok")
-        XCTAssertEqual(adapter.performs, 2)
-        XCTAssertEqual(listener.approvals.records[BridgeApprovalLedger.key(token)]?.state,
-                       .redeemed)
-    }
-
     func testAManagedCopyIsGivenToTheGuestByItsGuestPath() throws {
         adapter.publishedCopy = "c1"
         let reply = try exchange(frame("photos.search", Self.searchInput, requestID: "r1"))
@@ -585,7 +582,7 @@ final class BridgeListenerTests: XCTestCase {
         let reply = try exchange(frame("contacts.read", .object([:])))
         XCTAssertEqual(status(reply), "unavailable")
         XCTAssertEqual(reason(reply), "capability_unsupported")
-        XCTAssertEqual(adapter.performs + adapter.previews, 0)
+        XCTAssertEqual(adapter.performs + adapter.reviews, 0)
     }
 
     func testABadInputIsRefusedBeforeTheAdapter() throws {
@@ -599,7 +596,7 @@ final class BridgeListenerTests: XCTestCase {
             "asset_id": .string("A1"), "destination": .string("guest_workspace"), "filename": .string("../x"),
         ])))
         XCTAssertEqual(reason(path), "invalid_path")
-        XCTAssertEqual(adapter.performs + adapter.previews, 0)
+        XCTAssertEqual(adapter.performs + adapter.reviews, 0)
     }
 
     func testProtocolViolationsAreRefusedWithoutNativeWork() throws {
@@ -612,8 +609,6 @@ final class BridgeListenerTests: XCTestCase {
             // A deadline out of range.
             frame("photos.search", input, timeoutMs: 50),
             frame("photos.search", input, timeoutMs: 30_001),
-            // Only an export to the Files picker waits for a person.
-            frame("photos.export", Self.exportInput, timeoutMs: 30_001),
             frame("files.import", Self.importInput, timeoutMs: 300_001),
             // Version 2.
             Data(#"{"version":2,"request_id":"r","nonce":"n","capability":"photos.search","input":\#(encodedInput),"input_sha256":"\#(digest)","timeout_ms":5000}"#.utf8),
@@ -629,7 +624,7 @@ final class BridgeListenerTests: XCTestCase {
             XCTAssertEqual(status(reply), "error", String(decoding: line, as: UTF8.self))
             XCTAssertEqual(reason(reply), "host_protocol_violation", String(decoding: line, as: UTF8.self))
         }
-        XCTAssertEqual(adapter.performs + adapter.previews, 0)
+        XCTAssertEqual(adapter.performs + adapter.reviews, 0)
     }
 
     func testAFrameWithoutIdentityIsClosedWithoutAReply() throws {
@@ -640,109 +635,205 @@ final class BridgeListenerTests: XCTestCase {
         oversized.append(Data(repeating: 0x61, count: BridgeLimits.maxFrameBytes))
         oversized.append(Data(#""}"#.utf8))
         XCTAssertNil(try exchange(oversized))
-        XCTAssertEqual(adapter.performs + adapter.previews, 0)
+        XCTAssertEqual(adapter.performs + adapter.reviews, 0)
     }
 
     // MARK: Approvals
 
-    func testAPreviewIssuesATokenAndDoesNoWork() throws {
-        let token = try preview()
-        XCTAssertEqual(adapter.previews, 1)
+    /// The requests that run only after the user allowed them.
+    private static let approvalRequests: [(String, BridgeJSON)] = [
+        ("photos.export", exportInput), ("files.export", fileExportInput), ("shortcuts.invoke", runInput),
+    ]
+
+    private func waitInPlace(_ message: String, _ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(10)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail(message) }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
+    /// Sends a request without waiting for its answer.
+    private func send(_ line: Data) -> Task<BridgeJSON?, Error> {
+        Task { try await self.exchangeInBackground(line) }
+    }
+
+    func testAnAllowedRequestRunsInTheSameExchange() throws {
+        for (capability, input) in Self.approvalRequests {
+            let asked = user.questions.count
+            let reply = try exchange(frame(capability, input, requestID: "r-\(capability)"))
+            XCTAssertEqual(status(reply), "ok", capability)
+            XCTAssertEqual(reply?["request_id"]?.stringValue, "r-\(capability)")
+            XCTAssertEqual(reply?["result"]?["done"]?.boolValue, true, capability)
+            // The user is asked once, with the text of the adapter.
+            XCTAssertEqual(user.questions.count, asked + 1, capability)
+            XCTAssertEqual(user.questions.last?.capability, capability)
+            XCTAssertEqual(user.questions.last?.review, BridgeReview(title: "Copy?", message: "one video"))
+            // What runs is what the user was asked about.
+            let typed = try BridgeCapabilityRequest.parse(capability: capability, input: input)
+            XCTAssertEqual(adapter.reviewed.last, typed)
+            XCTAssertEqual(adapter.performed.last, typed)
+        }
+        XCTAssertEqual(adapter.performs, Self.approvalRequests.count)
+        XCTAssertEqual(Set(user.questions.map(\.operationID)).count, Self.approvalRequests.count)
+    }
+
+    func testARefusedRequestRunsNothing() throws {
+        user.answer = { false }
+        for (capability, input) in Self.approvalRequests {
+            let settled = expectation(description: "settled")
+            var operation: String?
+            listener.onSettled = { operation = $0; settled.fulfill() }
+            let reply = try exchange(frame(capability, input))
+            XCTAssertEqual(status(reply), "denied", capability)
+            XCTAssertEqual(reason(reply), "user_refused", capability)
+            XCTAssertEqual(reply?["error"]?["message"]?.stringValue, "the user did not allow it, and nothing ran")
+            wait(for: [settled], timeout: 5)
+            XCTAssertEqual(operation, user.questions.last?.operationID)
+        }
         XCTAssertEqual(adapter.performs, 0)
-        let record = try XCTUnwrap(listener.approvals.records[BridgeApprovalLedger.key(token)])
-        XCTAssertEqual(record.capability, "photos.export")
-        XCTAssertEqual(record.state, .unused)
-        XCTAssertEqual(record.expiresAt, record.issuedAt + 600)
-        XCTAssertFalse(listener.approvals.records.keys.contains(token), "the ledger keeps the hash of a token only")
     }
 
-    func testAContinuationRunsOnceWithReorderedInput() throws {
-        let token = try preview()
-        let reply = try exchange(frame("photos.export", Self.reorderedExportInput, token: token))
-        XCTAssertEqual(status(reply), "ok")
-        XCTAssertEqual(adapter.performs, 1)
-        XCTAssertEqual(listener.approvals.records[BridgeApprovalLedger.key(token)]?.state, .redeemed)
-
-        let reuse = try exchange(frame("photos.export", Self.exportInput, token: token))
-        XCTAssertEqual(status(reuse), "denied")
-        XCTAssertEqual(reason(reuse), "approval_used")
-        XCTAssertEqual(adapter.performs, 1)
-    }
-
-    func testForgedAndMismatchedTokensDoNoWork() throws {
-        let forged = try exchange(frame("photos.export", Self.exportInput, token: String(repeating: "a", count: 64)))
-        XCTAssertEqual(reason(forged), "approval_unknown")
-
-        let token = try preview()
-        let changed = try exchange(frame("photos.export", .object([
-            "asset_id": .string("A2"), "destination": .string("guest_workspace"),
-        ]), token: token))
-        XCTAssertEqual(status(changed), "denied")
-        XCTAssertEqual(reason(changed), "approval_mismatch")
-        let otherCapability = try exchange(frame("files.export", .object([
-            "copy_id": .string(String(repeating: "b", count: 32)),
-            "relative_path": .string(String(repeating: "b", count: 32) + "/a.txt"),
-            "destination": .string("files_picker"),
-        ]), token: token))
-        XCTAssertEqual(reason(otherCapability), "approval_mismatch")
+    func testARequestThatCannotRunIsNotPutToTheUser() throws {
+        adapter.reviewResult = { throw BridgeFailure.denied("invalid_selection", "no such copy") }
+        let reply = try exchange(frame("files.export", Self.fileExportInput))
+        XCTAssertEqual(status(reply), "denied")
+        XCTAssertEqual(reason(reply), "invalid_selection")
+        XCTAssertTrue(user.questions.isEmpty)
         XCTAssertEqual(adapter.performs, 0)
     }
 
-    func testATokenExpiresOneSecondAfterItsBoundary() throws {
-        var clock: Int64 = 1_000_000
-        listener.now = { clock }
-        let atBoundary = try preview()
-        let late = try preview(.object(["asset_id": .string("A9"), "destination": .string("guest_workspace")]))
-
-        clock += 600
-        XCTAssertEqual(status(try exchange(frame("photos.export", Self.exportInput, token: atBoundary))), "ok")
-        clock += 1
-        let expired = try exchange(frame("photos.export", .object([
-            "asset_id": .string("A9"), "destination": .string("guest_workspace"),
-        ]), token: late))
-        XCTAssertEqual(reason(expired), "approval_expired")
-        XCTAssertEqual(adapter.performs, 1)
-        XCTAssertTrue(listener.approvals.records.isEmpty, "expired records are pruned")
+    func testAQuestionTheHostCannotAskAnswersWhy() throws {
+        user.answer = { throw BridgeFailure.unavailable("picker_unavailable", "the app is in the background") }
+        let reply = try exchange(frame("photos.export", Self.exportInput))
+        XCTAssertEqual(status(reply), "unavailable")
+        XCTAssertEqual(reason(reply), "picker_unavailable")
+        XCTAssertEqual(adapter.performs, 0)
     }
 
-    func testADenialRedeemsTheTokenAndAFailureInvalidatesIt() throws {
-        adapter.performResult = { throw BridgeFailure.denied("duplicate_destination", "taken") }
-        let denied = try preview()
-        XCTAssertEqual(reason(try exchange(frame("photos.export", Self.exportInput, token: denied))), "duplicate_destination")
-        XCTAssertEqual(listener.approvals.records[BridgeApprovalLedger.key(denied)]?.state, .redeemed)
+    func testAnUnansweredQuestionClosesAndRunsNothing() async throws {
+        let clock = MovedClock()
+        listener.clock = clock.now
+        user.answer = Self.forever
+        let answer = send(frame("photos.export", Self.exportInput, timeoutMs: 300_000))
+        try await waitUntil("the user was not asked") { self.user.questions.count == 1 }
 
-        adapter.performResult = { throw BridgeFailure.error("io_failure", "disk") }
-        let failed = try preview()
-        XCTAssertEqual(reason(try exchange(frame("photos.export", Self.exportInput, token: failed))), "io_failure")
-        XCTAssertNil(listener.approvals.records[BridgeApprovalLedger.key(failed)])
-        XCTAssertEqual(reason(try exchange(frame("photos.export", Self.exportInput, token: failed))), "approval_unknown")
+        clock.advance(265)
+        // The listener looks at its clock every 0.1 s.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(user.closed, 0, "the question closed while the user still had time")
+        // 25 s of the deadline belong to the work.
+        clock.advance(15)
+
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "error")
+        XCTAssertEqual(reason(reply), "timeout")
+        XCTAssertEqual(reply?["error"]?["message"]?.stringValue,
+                       "the user did not answer in time, and nothing ran")
+        XCTAssertEqual(user.closed, 1)
+        XCTAssertEqual(adapter.performs, 0)
     }
 
-    func testTheDeadlineCancelsTheWorkAndInvalidatesTheToken() throws {
-        let token = try preview()
+    /// A short deadline is split in half between the user and the work.
+    func testAShortDeadlineLeavesHalfOfItToTheUser() throws {
+        user.answer = Self.forever
+        let started = Date()
+        let reply = try exchange(frame("photos.export", Self.exportInput, timeoutMs: 2_000))
+        XCTAssertEqual(reason(reply), "timeout")
+        XCTAssertGreaterThan(Date().timeIntervalSince(started), 0.8)
+        XCTAssertEqual(adapter.performs, 0)
+    }
+
+    /// The answer came after 200 s: a copy keeps the rest of the deadline,
+    /// and a Shortcut run gets 25 s, which fit the time iOS grants in the
+    /// background.
+    func testALateAnswerStillLeavesTimeForTheWork() async throws {
+        let clock = MovedClock()
+        listener.clock = clock.now
+        for (capability, input) in Self.approvalRequests {
+            let gate = Gate()
+            user.answer = {
+                while !gate.isOpen { try await Task.sleep(nanoseconds: 20_000_000) }
+                return true
+            }
+            adapter.performResult = Self.forever
+            let asked = user.questions.count
+            let performed = adapter.performs
+            let answer = send(frame(capability, input, timeoutMs: 300_000))
+            try await waitUntil("the user was not asked") { self.user.questions.count == asked + 1 }
+            clock.advance(200)
+            gate.open()
+            try await waitUntil("\(capability) did not run") { self.adapter.performs == performed + 1 }
+
+            let left = try XCTUnwrap(adapter.deadline).timeIntervalSince(clock.now())
+            if capability == "shortcuts.invoke" {
+                XCTAssertLessThanOrEqual(left, 25, capability)
+                XCTAssertGreaterThan(left, 15, capability)
+            } else {
+                XCTAssertGreaterThan(left, 80, capability)
+            }
+            clock.advance(left)
+            let reply = try await answer.value
+            XCTAssertEqual(reason(reply), "timeout", capability)
+        }
+    }
+
+    func testAGuestThatHangsUpClosesTheQuestion() throws {
+        user.answer = Self.forever
+        XCTAssertNil(try exchange(frame("photos.export", Self.exportInput), closeAfter: 0.3))
+        waitInPlace("the question stayed open") { user.closed == 1 }
+        XCTAssertEqual(adapter.performs, 0)
+    }
+
+    func testTheTeardownClosesTheQuestion() async throws {
+        user.answer = Self.forever
+        let answer = send(frame("photos.export", Self.exportInput))
+        try await waitUntil("the user was not asked") { self.user.questions.count == 1 }
+        listener.beginShutdown()
+        if let reply = try await answer.value { XCTAssertEqual(status(reply), "cancelled") }
+        try await waitUntil("the question stayed open") { self.user.closed == 1 }
+        XCTAssertEqual(adapter.performs, 0)
+    }
+
+    /// The host issues no token, so a token stands for no approval.
+    func testARequestWithATokenIsRefusedWithoutAQuestion() throws {
+        for (capability, input) in Self.approvalRequests + [("photos.search", Self.searchInput)] {
+            let reply = try exchange(frame(capability, input, token: String(repeating: "a", count: 64)))
+            XCTAssertEqual(status(reply), "denied", capability)
+            XCTAssertEqual(reason(reply), "approval_unknown", capability)
+        }
+        XCTAssertTrue(user.questions.isEmpty)
+        XCTAssertEqual(adapter.performs + adapter.reviews, 0)
+    }
+
+    func testARequestThatWaitsForAPersonMayTakeFiveMinutes() throws {
+        for (capability, input) in Self.approvalRequests + [("files.import", Self.importInput)] {
+            XCTAssertEqual(status(try exchange(frame(capability, input, timeoutMs: 300_000))), "ok", capability)
+            XCTAssertEqual(reason(try exchange(frame(capability, input, timeoutMs: 300_001))),
+                           "host_protocol_violation", capability)
+        }
+    }
+
+    // MARK: Deadlines
+
+    func testTheDeadlineCancelsTheWork() throws {
         adapter.performResult = Self.forever
         let started = Date()
-        let reply = try exchange(frame("photos.export", Self.exportInput, token: token, timeoutMs: 300))
+        let reply = try exchange(frame("photos.search", Self.searchInput, timeoutMs: 300))
         XCTAssertEqual(status(reply), "error")
         XCTAssertEqual(reason(reply), "timeout")
         XCTAssertLessThan(Date().timeIntervalSince(started), 5)
         XCTAssertEqual(adapter.cancelled, 1)
-        XCTAssertNil(listener.approvals.records[BridgeApprovalLedger.key(token)])
     }
 
     func testAGuestThatHangsUpCancelsTheWork() throws {
-        let token = try preview()
         adapter.performResult = Self.forever
-        XCTAssertNil(try exchange(frame("photos.export", Self.exportInput, token: token), closeAfter: 0.3))
+        XCTAssertNil(try exchange(frame("photos.search", Self.searchInput), closeAfter: 0.3))
         let deadline = Date().addingTimeInterval(5)
         while adapter.cancelled == 0 && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
         XCTAssertEqual(adapter.cancelled, 1)
-        while listener.approvals.records[BridgeApprovalLedger.key(token)] != nil && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        XCTAssertNil(listener.approvals.records[BridgeApprovalLedger.key(token)])
     }
 
     /// The answer of the host reaches the guest before the guest gives up.
@@ -756,7 +847,6 @@ final class BridgeListenerTests: XCTestCase {
     /// The adapter of this test ignores the cancellation, so the wait for it
     /// ends with the answer and not with the adapter.
     func testTheAnswerReachesTheGuestBeforeItsPatienceEnds() throws {
-        let token = try preview()
         let gate = Gate()
         adapter.performResult = {
             // Ignores the cancellation.
@@ -765,7 +855,7 @@ final class BridgeListenerTests: XCTestCase {
         }
         defer { gate.open() }
         let outcome = try exchangeWithinPatience(
-            frame("photos.export", Self.exportInput, token: token, timeoutMs: 300), patience: 0.3)
+            frame("photos.search", Self.searchInput, timeoutMs: 300), patience: 0.3)
         XCTAssertFalse(outcome.gaveUp, "the guest gave up before the host answered")
         XCTAssertEqual(status(outcome.reply), "error")
         XCTAssertEqual(reason(outcome.reply), "timeout")
@@ -774,10 +864,9 @@ final class BridgeListenerTests: XCTestCase {
     /// The answer of the host reaches a guest whose adapter stops at the
     /// deadline of the work.
     func testTheAnswerReachesTheGuestWhenTheAdapterStopsAtTheDeadline() throws {
-        let token = try preview()
         adapter.performResult = Self.forever
         let outcome = try exchangeWithinPatience(
-            frame("photos.export", Self.exportInput, token: token, timeoutMs: 300), patience: 0.3)
+            frame("photos.search", Self.searchInput, timeoutMs: 300), patience: 0.3)
         XCTAssertFalse(outcome.gaveUp, "the guest gave up before the host answered")
         XCTAssertEqual(status(outcome.reply), "error")
         XCTAssertEqual(reason(outcome.reply), "timeout")
@@ -786,10 +875,9 @@ final class BridgeListenerTests: XCTestCase {
     /// A request with the shortest deadline the bridge allows still gets its
     /// answer, and the work stops before the answer goes out.
     func testTheShortestDeadlineStillAnswersTheGuest() throws {
-        let token = try preview()
         adapter.performResult = Self.forever
         let outcome = try exchangeWithinPatience(
-            frame("photos.export", Self.exportInput, token: token, timeoutMs: 100), patience: 0.1)
+            frame("photos.search", Self.searchInput, timeoutMs: 100), patience: 0.1)
         XCTAssertFalse(outcome.gaveUp, "the guest gave up before the host answered")
         XCTAssertEqual(reason(outcome.reply), "timeout")
         let work = try XCTUnwrap(adapter.deadline)
@@ -800,11 +888,10 @@ final class BridgeListenerTests: XCTestCase {
     /// A request with the default deadline keeps nearly all of its time for
     /// the work: the room the host keeps for the answer is small.
     func testTheDefaultDeadlineKeepsNearlyAllOfItsWorkTime() throws {
-        let token = try preview()
         adapter.performResult = Self.forever
         let started = Date()
         DispatchQueue.global().async {
-            _ = try? self.exchange(self.frame("photos.export", Self.exportInput, token: token))
+            _ = try? self.exchange(self.frame("photos.search", Self.searchInput))
         }
         let recorded = Date().addingTimeInterval(5)
         while adapter.deadline == nil && Date() < recorded {
@@ -814,8 +901,7 @@ final class BridgeListenerTests: XCTestCase {
         XCTAssertGreaterThan(work, 4.5, "the host kept \(work) of the five second deadline")
     }
 
-    func testTeardownCancelsRunningWorkAndDiscardsTheLedger() throws {
-        _ = try preview()
+    func testTeardownCancelsRunningWork() throws {
         adapter.performResult = Self.forever
         let replied = expectation(description: "reply")
         var reply: BridgeJSON?
@@ -834,62 +920,13 @@ final class BridgeListenerTests: XCTestCase {
             XCTAssertEqual(status(reply), "cancelled")
         }
         listener.finishShutdown()
-        XCTAssertTrue(listener.approvals.records.isEmpty)
         XCTAssertEqual(registrar.events.last, "unregister 7")
-    }
-
-    func testAnotherGenerationDoesNotHonourTheToken() throws {
-        let token = try preview()
-        let other = makeListener(generation: 9)
-        try other.start()
-        defer {
-            other.beginShutdown()
-            other.finishShutdown()
-        }
-        XCTAssertNotEqual(other.socketPath, listener.socketPath)
-        let reply = try exchange(frame("photos.export", Self.exportInput, token: token), on: other)
-        XCTAssertEqual(reason(reply), "approval_unknown")
-        XCTAssertEqual(adapter.performs, 0)
-    }
-
-    // MARK: The ledger
-
-    func testTheLedgerBoundaryIsInclusive() throws {
-        var ledger = BridgeApprovalLedger()
-        let token = ledger.issue(capability: "photos.export", inputDigest: "d", now: 100)
-        let key = try ledger.begin(token: token, capability: "photos.export", inputDigest: "d", now: 700)
-        XCTAssertEqual(ledger.records[key]?.state, .inFlight)
-        XCTAssertThrowsError(try ledger.begin(token: token, capability: "photos.export", inputDigest: "d", now: 700)) {
-            XCTAssertEqual(($0 as? BridgeFailure)?.reason, "approval_used")
-        }
-        ledger.finish(key: key, redeemed: true, now: 700)
-        XCTAssertEqual(ledger.records[key]?.state, .redeemed)
-        ledger.prune(now: 701)
-        XCTAssertTrue(ledger.records.isEmpty)
-
-        let late = ledger.issue(capability: "photos.export", inputDigest: "d", now: 100)
-        XCTAssertThrowsError(try ledger.begin(token: late, capability: "photos.export", inputDigest: "d", now: 701)) {
-            XCTAssertEqual(($0 as? BridgeFailure)?.reason, "approval_expired")
-        }
-        XCTAssertTrue(ledger.records.isEmpty)
-    }
-
-    func testTheLedgerDropsTheOldestBeyondItsCapacity() {
-        var ledger = BridgeApprovalLedger()
-        let first = ledger.issue(capability: "photos.export", inputDigest: "d", now: 1)
-        for second in 2...Int64(BridgeApprovalLedger.capacity + 1) {
-            _ = ledger.issue(capability: "photos.export", inputDigest: "d", now: second)
-        }
-        XCTAssertEqual(ledger.records.count, BridgeApprovalLedger.capacity)
-        XCTAssertNil(ledger.records[BridgeApprovalLedger.key(first)])
-        ledger.discardAll()
-        XCTAssertTrue(ledger.records.isEmpty)
     }
 
     // MARK: A Shortcut run in the background
 
     /// The real adapter and the real hold behind the real listener, with a
-    /// fake opener, background task and interruption.
+    /// fake user, opener, background task and interruption.
     @MainActor
     private final class ShortcutHost {
         nonisolated static let name = "Background run"
@@ -897,6 +934,8 @@ final class BridgeListenerTests: XCTestCase {
         let adapter: ShortcutsAdapter
         private(set) var hold: ShortcutBackgroundHold!
         private(set) var openedURLs: [URL] = []
+        /// What the user answers.
+        var answer: @MainActor () async throws -> Bool = { true }
         /// What the host did, in order.
         var events: [String] = []
         private(set) var expireTask: (@MainActor () -> Void)?
@@ -907,7 +946,7 @@ final class BridgeListenerTests: XCTestCase {
             let registry = ShortcutRegistrationStore(defaults: defaults)
             try registry.save(name: Self.name, inputKind: .text)
             var opened: (URL) -> Void = { _ in }
-            adapter = ShortcutsAdapter(registry: registry, confirmation: { _, _ in true },
+            adapter = ShortcutsAdapter(registry: registry,
                                        opener: { url in opened(url); return true })
             hold = ShortcutBackgroundHold(
                 beginTask: { [weak self] expired in
@@ -923,6 +962,10 @@ final class BridgeListenerTests: XCTestCase {
                 })
             opened = { [weak self] url in self?.openedURLs.append(url) }
             adapter.onRunStarted = { [weak self] in self?.hold.runStarted($0) }
+        }
+
+        func ask(_ question: BridgeQuestion) async throws -> Bool {
+            try await hold.ask(question) { _ in try await self.answer() }
         }
 
         func removeDefaults() {
@@ -942,19 +985,20 @@ final class BridgeListenerTests: XCTestCase {
         "name": .string(ShortcutHost.name), "input": .object(["text": .string("hello")]),
     ])
 
-    /// Replaces the listener with one that serves the Shortcuts adapter.
+    /// Replaces the listener with one that serves the Shortcuts adapter, and
+    /// the fixture adapter for a copy.
     @MainActor
     private func startShortcutHost() throws -> ShortcutHost {
         let host = try ShortcutHost()
         listener.beginShutdown()
         listener.finishShutdown()
-        listener = BridgeListener(generation: 8, adapters: [ShortcutsAdapter.capability: host.adapter],
+        listener = BridgeListener(generation: 8, adapters: [ShortcutsAdapter.capability: host.adapter,
+                                                             "photos.export": adapter],
                                   registrar: registrar,
                                   stagingRoot: root.appendingPathComponent("staging"),
-                                  managedRoot: root.appendingPathComponent("managed"))
+                                  managedRoot: root.appendingPathComponent("managed"),
+                                  ask: { try await host.ask($0) })
         listener.onReply = { status in
-            // The answer of the approval comes before the run.
-            guard status != "approval_required" else { return }
             DispatchQueue.main.async { host.events.append("reply \(status)") }
         }
         listener.onSettled = { operationID in
@@ -976,14 +1020,11 @@ final class BridgeListenerTests: XCTestCase {
         }
     }
 
-    /// Approves a run and starts it; the task ends with the guest's answer.
+    /// Starts a run the user allows; the task ends with the guest's answer.
     @MainActor
     private func startRun(on host: ShortcutHost, timeoutMs: Int) async throws -> Task<BridgeJSON?, Error> {
-        let approval = try await exchangeInBackground(frame("shortcuts.invoke", Self.shortcutInput))
-        let token = try XCTUnwrap(approval?["result"]?["approval_token"]?.stringValue)
-        let line = frame("shortcuts.invoke", Self.shortcutInput, token: token, timeoutMs: timeoutMs)
         let opened = host.openedURLs.count
-        let answer = Task { try await self.exchangeInBackground(line) }
+        let answer = send(frame("shortcuts.invoke", Self.shortcutInput, timeoutMs: timeoutMs))
         try await waitUntil("the run did not open the Shortcuts app") { host.openedURLs.count == opened + 1 }
         return answer
     }
@@ -1016,7 +1057,7 @@ final class BridgeListenerTests: XCTestCase {
     func testADeadlineInTheBackgroundAnswersTheGuestBeforeTheInterruption() async throws {
         let host = try startShortcutHost()
         defer { host.removeDefaults() }
-        let answer = try await startRun(on: host, timeoutMs: 1_000)
+        let answer = try await startRun(on: host, timeoutMs: 2_000)
         host.hold.enteredBackground()
 
         let reply = try await answer.value
@@ -1073,6 +1114,92 @@ final class BridgeListenerTests: XCTestCase {
         host.hold.enteredBackground()
         try await waitUntil("the session was not interrupted") { !host.events.isEmpty }
         XCTAssertEqual(host.events, ["interrupt"])
+    }
+
+    @MainActor
+    func testARefusedRunOpensNothingAndEndsTheTask() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        host.answer = { false }
+
+        let reply = try await send(frame("shortcuts.invoke", Self.shortcutInput)).value
+
+        XCTAssertEqual(reason(reply), "user_refused")
+        try await waitUntil("the question did not settle") { host.events.last == "settled" }
+        XCTAssertEqual(host.events, ["begin", "reply denied", "end 7", "settled"])
+        XCTAssertTrue(host.openedURLs.isEmpty)
+    }
+
+    /// A question that closes because the app left still answers the guest
+    /// before the session is interrupted.
+    @MainActor
+    func testAQuestionTheBackgroundClosesAnswersBeforeTheInterruption() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        let gate = Gate()
+        host.answer = {
+            while !gate.isOpen { try await Task.sleep(nanoseconds: 20_000_000) }
+            throw BridgeConfirmation.unavailable("the app went to the background")
+        }
+        let answer = send(frame("shortcuts.invoke", Self.shortcutInput, timeoutMs: 30_000))
+        try await waitUntil("the user was not asked") { host.events == ["begin"] }
+        host.hold.enteredBackground()
+        gate.open()
+
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "unavailable")
+        XCTAssertEqual(reason(reply), "picker_unavailable")
+        try await waitUntil("the task did not end") { host.events.last == "end 7" }
+        XCTAssertEqual(host.events, ["begin", "reply unavailable", "settled", "interrupt", "end 7"])
+        XCTAssertTrue(host.openedURLs.isEmpty)
+    }
+
+    /// A copy does not run in the background, so the Allow ends its hold.
+    @MainActor
+    func testAnAllowedCopyDoesNotHoldTheSession() async throws {
+        let host = try startShortcutHost()
+        defer { host.removeDefaults() }
+        let gate = Gate()
+        adapter.performResult = {
+            while !gate.isOpen { try await Task.sleep(nanoseconds: 20_000_000) }
+            return .object(["done": .bool(true)])
+        }
+        let answer = send(frame("photos.export", Self.exportInput, timeoutMs: 30_000))
+        try await waitUntil("the copy did not start") { self.adapter.performs == 1 }
+        XCTAssertEqual(host.events, ["begin", "end 7"])
+        host.hold.enteredBackground()
+        try await waitUntil("the session was not interrupted") { host.events.last == "interrupt" }
+
+        gate.open()
+        let reply = try await answer.value
+        XCTAssertEqual(status(reply), "ok")
+    }
+
+    /// The real confirmation shows the text of the adapter with its two
+    /// answers, and closes with the failure the host gives it.
+    @MainActor
+    func testTheConfirmationShowsTheReviewAndClosesWithTheFailure() async throws {
+        try await waitUntil("the app has no window") { BridgeConfirmation.topViewController() != nil }
+        let asked = Task { try await BridgeConfirmation.ask(BridgeReview(title: "Save a copy?", message: "a.txt")) }
+        try await waitUntil("the question did not open") {
+            (BridgeConfirmation.topViewController() as? UIAlertController)?.title == "Save a copy?"
+        }
+        let alert = try XCTUnwrap(BridgeConfirmation.topViewController() as? UIAlertController)
+        XCTAssertEqual(alert.message, "a.txt")
+        XCTAssertEqual(alert.actions.map(\.title), ["Don't allow", "Allow"])
+
+        let failure = BridgeConfirmation.unavailable("the app went to the background")
+        BridgeConfirmation.close(failure)
+
+        do {
+            _ = try await asked.value
+            XCTFail("a closed question was answered")
+        } catch {
+            XCTAssertEqual(error as? BridgeFailure, failure)
+        }
+        try await waitUntil("the question stayed open") {
+            !(BridgeConfirmation.topViewController() is UIAlertController)
+        }
     }
 
     // MARK: A person in the Files picker
@@ -1132,7 +1259,8 @@ final class BridgeListenerTests: XCTestCase {
         listener = BridgeListener(generation: 8, adapters: ["files.import": FilesAdapter(presenter: picker)],
                                   registrar: registrar,
                                   stagingRoot: root.appendingPathComponent("staging"),
-                                  managedRoot: root.appendingPathComponent("managed"))
+                                  managedRoot: root.appendingPathComponent("managed"),
+                                  ask: user.ask)
         listener.clock = clock.now
         try listener.start()
         return (picker, clock)
@@ -1143,7 +1271,7 @@ final class BridgeListenerTests: XCTestCase {
         -> (picker: OpenPicker, clock: MovedClock, answer: Task<BridgeJSON?, Error>) {
         let (picker, clock) = try startFilesHost()
         let line = importFrame()
-        let answer = Task { try await self.exchangeInBackground(line) }
+        let answer = send(line)
         try await waitUntil("the picker did not open") { picker.isOpen }
         return (picker, clock, answer)
     }
@@ -1174,16 +1302,6 @@ final class BridgeListenerTests: XCTestCase {
         XCTAssertEqual(status(reply), "error")
         XCTAssertEqual(reason(reply), "timeout")
         try await waitUntil("the picker stayed open") { picker.closedByTheHost && !picker.isOpen }
-    }
-
-    func testAnExportToAPickerMayTakeFiveMinutes() throws {
-        let photo: BridgeJSON = .object(["asset_id": .string("A1"), "destination": .string("files_picker")])
-        let file: BridgeJSON = .object(["copy_id": .string("c0ffee"), "relative_path": .string("c0ffee/a.txt"),
-                                        "destination": .string("files_picker")])
-        for (capability, input) in [("photos.export", photo), ("files.export", file)] {
-            XCTAssertEqual(status(try exchange(frame(capability, input, timeoutMs: 300_000))), "approval_required")
-            XCTAssertEqual(reason(try exchange(frame(capability, input, timeoutMs: 300_001))), "host_protocol_violation")
-        }
     }
 
     func testAClosedPickerAnswersAtOnce() async throws {

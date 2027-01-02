@@ -218,7 +218,20 @@ final class ChatUITests: XCTestCase {
     }
 
     func testChatManagedVideo() {
-        completePhotosRequest(prompt: "Approve and show the thirty-second video")
+        requestPhotos(allow: true, prompt: "Show the thirty-second video")
+        let alert = app.alerts["Copy video?"]
+        let allow = alert.buttons["Allow"]
+        // The search before the question can miss its deadline while
+        // SpringBoard delivers the grant. Retry once after that turn ends.
+        let retry = app.buttons["chat-retry"]
+        if !allow.waitForExistence(timeout: 45), retry.exists { retry.tap() }
+        requireSheet(allow)
+        let review = NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@",
+                                 "Copy the video ", " from Photos into leg's files as Clip.mp4.")
+        XCTAssertTrue(alert.staticTexts.matching(review).firstMatch.exists,
+                      "the question does not name the copy: \(alert.staticTexts.allElementsBoundByIndex.map(\.label))")
+        allow.tap()
+        completed()
         let card = app.buttons["chat-media"]
         XCTAssertTrue(card.waitForExistence(timeout: 20))
         XCTAssertEqual(card.label, "Video, Clip.mp4")
@@ -279,11 +292,7 @@ final class ChatUITests: XCTestCase {
     }
 
     func testChatVideoExample() {
-        completePhotosRequest()
-    }
-
-    private func completePhotosRequest(prompt: String? = nil) {
-        requestPhotos(allow: true, prompt: prompt)
+        requestPhotos(allow: true)
         // SpringBoard can take longer than the 30 s bridge deadline to
         // deliver the grant. Retry once through the UI after that turn ends.
         XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: turnTimeout))
@@ -314,15 +323,45 @@ final class ChatUITests: XCTestCase {
         XCTAssertFalse(app.buttons["chat-media"].exists)
     }
 
-    func testChatTextShortcut() { shortcut("Text", prompt: "Run Example with the text Hello") }
-
-    func testChatJSONShortcut() { shortcut("JSON", prompt: "Run Example with JSON {\"message\":\"Hello\"}") }
-
-    func testChatFileShortcut() {
-        shortcut("File", prompt: "Import a file from Files and run Example with it, replacing the clipboard")
+    func testChatTextShortcut() {
+        shortcut("Text", prompt: "Run Example with the text Hello", review: "Text input (5 characters)")
     }
 
-    private func shortcut(_ kind: String, prompt: String) {
+    func testChatJSONShortcut() {
+        shortcut("JSON", prompt: "Run Example with JSON {\"message\":\"Hello\"}",
+                 review: "JSON object with fields: message")
+    }
+
+    func testChatFileShortcut() {
+        shortcut("File", prompt: "Import a file from Files and run Example with it, replacing the clipboard",
+                 review: "The file Example.txt passes through the clipboard and replaces what is there now.")
+    }
+
+    /// A refusal ends the one request: the command sees `user_refused`.
+    func testChatRefusedShortcut() {
+        addExampleShortcut("Text")
+        send("Refuse Example")
+        let refuse = app.alerts["Run Shortcut?"].buttons["Don't allow"]
+        requireSheet(refuse)
+        refuse.tap()
+        completed()
+    }
+
+    private func shortcut(_ kind: String, prompt: String, review: String) {
+        addExampleShortcut(kind)
+        if kind == "File" { prepareDocument() }
+        example("Example", prompt)
+        if kind == "File" { pickDocument() }
+        let alert = app.alerts["Run Shortcut?"]
+        let allow = alert.buttons["Allow"]
+        requireSheet(allow)
+        XCTAssertTrue(alert.staticTexts["Example\n\(review)"].exists,
+                      "the question does not name the Shortcut and its input: \(alert.staticTexts.allElementsBoundByIndex.map(\.label))")
+        allow.tap()
+        completed()
+    }
+
+    private func addExampleShortcut(_ kind: String) {
         launch(arguments: ["-leghost-shortcuts-fixture"])
         let add = app.buttons["example-add"]
         XCTAssertTrue(add.waitForExistence(timeout: 30))
@@ -338,13 +377,6 @@ final class ChatUITests: XCTestCase {
         name.typeText("Example")
         app.buttons["shortcut-save"].tap()
         app.buttons["shortcut-done"].tap()
-        if kind == "File" { prepareDocument() }
-        example("Example", prompt)
-        if kind == "File" { pickDocument() }
-        let allow = app.alerts["Run Shortcut?"].buttons["Allow"]
-        requireSheet(allow)
-        allow.tap()
-        completed()
     }
 
     private func readyAddButton() -> XCUIElement {
