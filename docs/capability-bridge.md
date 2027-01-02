@@ -189,7 +189,8 @@ The result is `{"authorization":"full"|"limited","assets":[…],"truncated":…}
 An asset is exactly `asset_id`, `media_type` (`"video"`), `duration_ms`,
 `created_at`, `width`, and `height`. The page holds at most `limit` assets,
 each inside the date filter, in the requested order; equal keys fall back to
-`asset_id`, ascending. Only a full page may be `truncated`.
+`asset_id`, ascending. Only a full page may be `truncated`. The iOS app writes
+`created_at` with the offset the time zone of the phone has at that date.
 
 **`photos.export`** copies one video out of the library.
 

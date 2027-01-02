@@ -344,6 +344,26 @@ final class LegHostUITests: XCTestCase {
                        "the guest has no name server")
     }
 
+    /// `date` in the guest shows the time of the phone.
+    ///
+    /// The exit status is the answer here as well. `TZ` is checked on its own,
+    /// because a simulator can be on UTC.
+    func testTheGuestHasTheTimeZoneOfThePhone() {
+        let minutes = TimeZone.current.secondsFromGMT() / 60
+        let offset = String(format: "%@%02d%02d", minutes < 0 ? "-" : "+", abs(minutes) / 60, abs(minutes) % 60)
+        let script = "test -n \"$TZ\" && test \"$(date +%z)\" = '\(offset)'"
+        app.terminate()
+        app.launchArguments = Self.launchArguments + [
+            "-leghost-reset", "-leghost-program", "/bin/sh",
+            "-leghost-program-script-base64", Data(script.utf8).base64EncodedString(),
+        ]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["guest-exited"].waitForExistence(timeout: startTimeout),
+                      "the guest shell did not exit")
+        XCTAssertEqual(app.staticTexts["guest-status-detail"].label, "The guest program exited.",
+                       "the guest does not have the offset \(offset)")
+    }
+
     /// The bridge of the ios-mobile bundle runs in the imported guest.
     ///
     /// `leg-bridge --help` exits 0 and an unknown argument exits 2, so the

@@ -29,6 +29,14 @@ final class PhotosAdapterTests: XCTestCase {
             contents: Data(contents.utf8))
     }
 
+    private static func zone(_ name: String) throws -> TimeZone {
+        try XCTUnwrap(TimeZone(identifier: name), name)
+    }
+
+    private static func date(_ text: String) throws -> Date {
+        try XCTUnwrap(BridgeValidation.parseRFC3339(text), text)
+    }
+
     private static func search(sort: BridgePhotoSort = .durationDesc, limit: Int = 20,
                                after: Date? = nil, before: Date? = nil) -> BridgeCapabilityRequest {
         .photosSearch(PhotosSearchInput(createdAfter: after, createdBefore: before, sort: sort, limit: limit))
@@ -142,7 +150,7 @@ final class PhotosAdapterTests: XCTestCase {
 
     func testASearchReturnsExactlyTheResultSchema() async throws {
         let library = FixturePhotoLibrary(assets: [Self.asset("a1", durationMs: 1_500, width: 640, height: 480)])
-        let adapter = PhotosAdapter(library: library, presenter: presenter)
+        let adapter = PhotosAdapter(library: library, presenter: presenter, timeZone: try Self.zone("Pacific/Auckland"))
 
         let result = await run(Self.search(), on: adapter)
 
@@ -153,7 +161,7 @@ final class PhotosAdapterTests: XCTestCase {
         XCTAssertEqual(assets.first?.keys, ["asset_id", "media_type", "duration_ms", "created_at", "width", "height"])
         XCTAssertEqual(assets.first?["media_type"]?.stringValue, "video")
         XCTAssertEqual(assets.first?["duration_ms"]?.integerValue, 1_500)
-        XCTAssertEqual(assets.first?["created_at"]?.stringValue, "2023-11-14T22:13:20Z")
+        XCTAssertEqual(assets.first?["created_at"]?.stringValue, "2023-11-15T11:13:20+13:00")
         XCTAssertEqual(assets.first?["width"]?.integerValue, 640)
         XCTAssertEqual(library.reads, [], "a search read an asset")
     }
@@ -202,6 +210,57 @@ final class PhotosAdapterTests: XCTestCase {
         let result = await run(Self.search(after: Self.epoch, before: Self.epoch.addingTimeInterval(100)), on: adapter)
 
         XCTAssertEqual(Set(ids(result)), ["start", "end"])
+    }
+
+    func testASearchReportsTheOffsetTheZoneHasAtThatDate() async throws {
+        let rows = [
+            ("Pacific/Auckland", "2026-01-15T00:00:00Z", "2026-01-15T13:00:00+13:00"),
+            ("Pacific/Auckland", "2026-07-15T00:00:00Z", "2026-07-15T12:00:00+12:00"),
+            ("Asia/Kolkata", "2026-01-15T00:00:00Z", "2026-01-15T05:30:00+05:30"),
+            ("America/St_Johns", "2026-01-15T00:00:00Z", "2026-01-14T20:30:00-03:30"),
+        ]
+        for (name, instant, expected) in rows {
+            let created = try Self.date(instant)
+            let library = FixturePhotoLibrary(assets: [
+                Self.asset("a1", createdOffset: created.timeIntervalSince(Self.epoch)),
+            ])
+            let adapter = PhotosAdapter(library: library, presenter: presenter, timeZone: try Self.zone(name))
+
+            let result = await run(Self.search(), on: adapter)
+
+            guard case .array(let assets)? = result.value?["assets"] else { return XCTFail("no assets for \(name)") }
+            XCTAssertEqual(assets.first?["created_at"]?.stringValue, expected, name)
+        }
+    }
+
+    /// Kolkata was 5:21:10 ahead in 1904, and a broken video can have that
+    /// date. RFC 3339 has no seconds in an offset.
+    func testAnOffsetWithSecondsIsReportedInWholeMinutes() throws {
+        let created = try Self.date("1904-01-01T00:00:00Z")
+
+        let text = BridgeValidation.formatRFC3339(created, in: try Self.zone("Asia/Kolkata"))
+
+        XCTAssertEqual(text, "1904-01-01T05:21:00+05:21")
+        XCTAssertEqual(BridgeValidation.parseRFC3339(text), created)
+    }
+
+    func testASearchFiltersByDatesWithALocalOffset() async throws {
+        let created = [
+            ("before", "2025-12-31T10:59:59Z"), ("first", "2025-12-31T11:00:00Z"),
+            ("last", "2026-01-31T10:59:59Z"), ("after", "2026-01-31T11:00:00Z"),
+        ]
+        let library = FixturePhotoLibrary(assets: try created.map { id, date in
+            Self.asset(id, createdOffset: try Self.date(date).timeIntervalSince(Self.epoch))
+        })
+        let input = try BridgeCanonicalJSON.parse(Data(#"""
+            {"filter":{"media_type":"video","created_after":"2026-01-01T00:00:00+13:00",
+            "created_before":"2026-01-31T23:59:59+13:00"},"sort":"created_desc"}
+            """#.utf8))
+        let request = try BridgeCapabilityRequest.parse(capability: "photos.search", input: input)
+
+        let result = await run(request, on: PhotosAdapter(library: library, presenter: presenter))
+
+        XCTAssertEqual(ids(result), ["last", "first"])
     }
 
     // MARK: - Export

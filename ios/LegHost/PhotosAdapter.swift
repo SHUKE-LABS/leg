@@ -309,6 +309,8 @@ final class FixturePhotoLibrary: PhotoLibraryProviding {
 final class PhotosAdapter: BridgeCapabilityAdapter {
     private let library: PhotoLibraryProviding
     private let presenter: BridgeDocumentPresenter
+    /// The zone a search reports its dates in.
+    private let timeZone: TimeZone
     /// The bundle the text of the review comes from.
     private let texts: Bundle
     /// The transfer bound; the tests lower it.
@@ -319,9 +321,11 @@ final class PhotosAdapter: BridgeCapabilityAdapter {
     /// revocation rather than a refusal.
     private var grantedBefore = false
 
-    init(library: PhotoLibraryProviding, presenter: BridgeDocumentPresenter, texts: Bundle = .main) {
+    init(library: PhotoLibraryProviding, presenter: BridgeDocumentPresenter,
+         timeZone: TimeZone = .autoupdatingCurrent, texts: Bundle = .main) {
         self.library = library
         self.presenter = presenter
+        self.timeZone = timeZone
         self.texts = texts
     }
 
@@ -374,7 +378,7 @@ final class PhotosAdapter: BridgeCapabilityAdapter {
                 "asset_id": .string(video.assetID),
                 "media_type": .string("video"),
                 "duration_ms": .integer(video.durationMs),
-                "created_at": .string(BridgeValidation.formatRFC3339(video.createdAt!)),
+                "created_at": .string(BridgeValidation.formatRFC3339(video.createdAt!, in: timeZone)),
                 "width": .integer(video.width),
                 "height": .integer(video.height),
             ])

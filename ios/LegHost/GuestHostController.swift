@@ -2121,9 +2121,10 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// The environment the guest session runs with.
     ///
     /// The list is an allowlist. The guest gets the terminal settings, the
-    /// provider configuration and, in a fixture run, the values that pin the
-    /// turn down. Nothing else of the host environment reaches the guest, and
-    /// the credential is never written down.
+    /// offset of the time zone of the phone, the provider configuration and,
+    /// in a fixture run, the values that pin the turn down. Nothing else of
+    /// the host environment reaches the guest, and the credential is never
+    /// written down.
     private func guestEnvironment() -> [String] {
         // The guest names the endpoint inside the guest; the host path of the
         // listener never reaches it.
@@ -2132,14 +2133,15 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             : ["\(BridgeListener.environmentVariable)=\(BridgeListener.guestEndpoint)"]
         // The guest names the handoff directory by its guest path only.
         let attachments = attachmentHandoff.map { [$0.environment] } ?? []
-        guard let configuration else { return Self.baseEnvironment + bridge + attachments }
+        let base = Self.baseEnvironment + [Self.timeZoneVariable(.autoupdatingCurrent, at: Date())]
+        guard let configuration else { return base + bridge + attachments }
         let isFixture = options.fixtureScenario != nil
         let baseURL = fixture?.baseURL ?? configuration.baseURL
         let model = isFixture ? ProviderConfigurationStore.fixtureModel : configuration.model
         let window = isFixture
             ? ProviderConfigurationStore.fixtureContextWindowTokens
             : configuration.contextWindowTokens
-        var environment = Self.baseEnvironment + bridge + attachments
+        var environment = base + bridge + attachments
         environment.append("LEG_PROVIDER=\(configuration.provider.rawValue)")
         environment.append("ANTHROPIC_API_KEY=\(configuration.apiKey)")
         environment.append("ANTHROPIC_BASE_URL=\(baseURL)")
@@ -2149,6 +2151,19 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             environment.append(contentsOf: Self.fixtureEnvironment(for: options.fixtureScenario))
         }
         return environment
+    }
+
+    /// The `TZ` of the guest: the offset `zone` has at `date`.
+    ///
+    /// The guest has no zone files, so the value is a POSIX zone without a
+    /// rule for a clock change. Its offset counts west of Greenwich, so the
+    /// sign is the opposite of the one in the name: `<+0530>-5:30`.
+    nonisolated static func timeZoneVariable(_ zone: TimeZone, at date: Date) -> String {
+        let minutes = zone.secondsFromGMT(for: date) / 60
+        let (hour, minute) = (abs(minutes) / 60, abs(minutes) % 60)
+        let name = String(format: minute == 0 ? "%02d" : "%02d%02d", hour, minute)
+        let offset = minute == 0 ? "\(hour)" : String(format: "%d:%02d", hour, minute)
+        return minutes < 0 ? "TZ=<-\(name)>\(offset)" : "TZ=<+\(name)>-\(offset)"
     }
 
     /// The values that pin a fixture turn down.
