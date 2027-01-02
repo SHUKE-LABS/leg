@@ -705,6 +705,10 @@ jobs:
       ) }}
     timeout-minutes: 45
     steps:
+      - name: Mark the start of the job
+        # The crash reports of this job are newer than this file.
+        run: touch "${RUNNER_TEMP}/job-started"
+
       - uses: actions/checkout@v5
 
       - name: Pin the hosted Xcode for a fork pull request
@@ -796,12 +800,20 @@ jobs:
             -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundStopsAGuestThatSleeps \
             -only-testing:LegHostTests/ShortcutTests
 
-      - name: Upload Xcode test result
+      - name: Collect the crash reports of LegHost
+        # A job that runs into its time limit counts as cancelled.
+        if: ${{ failure() || cancelled() }}
+        shell: bash
+        run: python3 ios/tests/collect-crash-reports.py "${RUNNER_TEMP}/job-started" "${RUNNER_TEMP}/crash-reports"
+
+      - name: Upload Xcode test result and crash reports
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
           name: ios-shortcut-bridge-xcresult-${{ github.sha }}
-          path: ${{ runner.temp }}/leghost-shortcut-bridge.xcresult
+          path: |
+            ${{ runner.temp }}/leghost-shortcut-bridge.xcresult
+            ${{ runner.temp }}/crash-reports/*.ips
           if-no-files-found: warn
           retention-days: 14
 
@@ -913,6 +925,10 @@ jobs:
               testTheStoppedGuestCannotWriteAfterManyRetries
     name: ios-bridge-lifecycle (${{ matrix.shard }})
     steps:
+      - name: Mark the start of the job
+        # The crash reports of this job are newer than this file.
+        run: touch "${RUNNER_TEMP}/job-started"
+
       - uses: actions/checkout@v5
 
       - name: Pin the hosted Xcode for a fork pull request
@@ -1038,7 +1054,13 @@ jobs:
           ios/tests/run-fixture-tests.sh --udid "${SIMULATOR_UDID}" \
             --class "LegHostUITests/${TEST_CLASS}" "${tests[@]}"
 
-      - name: Upload Xcode test results
+      - name: Collect the crash reports of LegHost
+        # A job that runs into its time limit counts as cancelled.
+        if: ${{ failure() || cancelled() }}
+        shell: bash
+        run: python3 ios/tests/collect-crash-reports.py "${RUNNER_TEMP}/job-started" build/crash-reports
+
+      - name: Upload Xcode test results and crash reports
         if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
@@ -1046,7 +1068,7 @@ jobs:
           path: |
             build/fixture-results/*.xcresult
             build/dd/Logs/Test/*.xcresult
-            ~/Library/Logs/DiagnosticReports/LegHost*
+            build/crash-reports/*.ips
           if-no-files-found: warn
           retention-days: 14
 
@@ -1301,6 +1323,9 @@ jobs:
 
       - name: Test the rerun of an iOS UI test
         run: python3 scripts/tests/test_run_fixture_tests.py
+
+      - name: Test the collection of iOS crash reports
+        run: python3 scripts/tests/test_collect_crash_reports.py
 
       - name: Test Android guest setup script
         run: bash android/tests/setup-guest-test.sh
