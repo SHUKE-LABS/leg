@@ -47,7 +47,7 @@ answer's `status` carries the outcome.
 | `capability` | yes | One of the capability names below. |
 | `input` | yes | A JSON object with the fields the capability accepts. |
 | `approval_token` | no | The token an earlier answer issued, replayed to redeem an approval. |
-| `timeout_ms` | no | The deadline, between 100 and 30000 milliseconds, or up to 300000 for a request that [opens a file picker](#cancellation-and-the-deadline). The default is 5000. |
+| `timeout_ms` | no | The deadline, between 100 and 30000 milliseconds, or up to 300000 for a request that [waits for the user](#cancellation-and-the-deadline). The default is 5000. |
 
 A request carries **no other field**. A request never carries shell source,
 native code, or a host filesystem path: the input is a JSON object whose
@@ -84,8 +84,8 @@ The names are the contract the mobile slices implement. The iOS host implements
 two `files` rows. The other rows remain protocol names, not desktop tools. The
 *consent* column names the capabilities the host is expected to gate behind a
 user approval. The host owns the consent decision: it may ask for an approval for any capability, and the
-bridge honours that too. For the three `export` capabilities the bridge
-enforces the column as well: see [the preview rule](#the-preview-rule).
+bridge honours that too. The bridge enforces the column as well: see
+[the preview rule](#the-preview-rule).
 
 ### iOS Shortcuts adapter
 
@@ -298,7 +298,10 @@ A host of the media and file capabilities answers with these reasons of its own:
 
 ## Approval semantics
 
-A capability that needs consent never runs before the host approved it.
+A capability that needs consent never runs before the user approved it. Either
+the host asks the user within the request, where
+[the preview rule](#the-preview-rule) allows it, or the approval takes two
+requests:
 
 1. The Skill sends the request without a token. The host answers
    `approval_required` with a review summary and a one-time token. Nothing was
@@ -336,11 +339,19 @@ model can read, or the gate means nothing.
 
 ### The preview rule
 
-`photos.export`, `media.export`, and `files.export` always need an approval. A request for one
-of them without a token is a **preview**: the host answers it
-`approval_required` and performs nothing. A host that answers a preview `ok`
-broke the protocol: the bridge answers `error` with `host_protocol_violation`,
-withholds the result, and records no approval.
+A request without a token for a capability whose consent is needed or required
+is a **preview**: the host answers it `approval_required` and performs nothing.
+A host that answers a preview `ok` broke the protocol: the bridge answers
+`error` with `host_protocol_violation`, withholds the result, and records no
+approval.
+
+There is one exception. A host on the Unix socket may ask the user itself and
+run `shortcuts.invoke`, `photos.export`, or `files.export` in the same exchange.
+The bridge takes its `ok` without a token, checks the result against the schema
+as always, and records no approval. Such a host must not answer `ok` before the
+user allowed the request: the bridge cannot see whether it asked. The transport
+decides, not the capability: over [the Android transport](#android), which moves
+no file without a token, `files.export` keeps the rule above.
 
 ### The input digest
 
@@ -448,13 +459,15 @@ it closes the connection, so the host sees the end of the exchange and can stop
 the work it started.
 
 The deadline is there for work that hangs, not for a person who is choosing.
-So `files.import`, `files.export`, and `photos.export` with the destination
-`files_picker` may ask for up to 300000 ms (5 minutes), and every other request
-for up to 30000. The time covers the choice and the copy after it. The default
+So `files.import`, `files.export`, `photos.export`, and `shortcuts.invoke` may
+ask for up to 300000 ms (5 minutes), and every other request for up to 30000.
+The time covers the answer of the user and the work after it. The default
 is 5000 for these requests too, so give `timeout_ms`, and give the command that
 runs `leg-bridge` more time than that: the `bash` tool stops a command after
 120 seconds by default. Another request that arrives in the meantime waits for
-the state lock, until its own deadline. Only the iOS host uses the longer limit.
+the state lock, until its own deadline. Only the iOS host uses the longer limit,
+and so far only for a request that opens a file picker: it refuses a frame with
+more than 30000 ms for any other one.
 On Android a request ends 30 seconds after it goes out, whatever it asked for.
 
 The deadline starts when the bridge accepts the request, so it also covers the

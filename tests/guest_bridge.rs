@@ -644,42 +644,214 @@ fn the_host_receives_the_canonical_digest_of_the_input() {
     );
 }
 
+/// The requests a host on the socket may run after it asked the user itself,
+/// each with a result inside its schema.
 #[cfg(unix)]
-#[test]
-fn a_preview_the_host_runs_is_answered_error() {
-    if !bash_available() {
-        return;
-    }
-    let scratch = scratch("preview-ran");
-    let state_dir = scratch.path.join("state");
-
-    let fixture = host::Fixture::start(scratch.path.join("host.sock"), |_request| {
-        host::Answer::Reply {
-            status: "ok".to_string(),
-            result: json!({
+fn host_asked_requests() -> Vec<(&'static str, Value, Value)> {
+    let photo = |destination: &str, relative_path: Value| {
+        (
+            "photos.export",
+            json!({"asset_id": "A1", "destination": destination}),
+            json!({
+                "authorization": "full",
+                "copy_id": "c0ffee",
+                "relative_path": relative_path,
+                "name": "clip.mov",
+                "media_type": "video",
+                "size_bytes": 12,
+                "sha256": "ab".repeat(32),
+            }),
+        )
+    };
+    vec![
+        (
+            "shortcuts.invoke",
+            json!({"name": "Bridge JSON", "input": {"format": "json"}}),
+            json!({"ok": true}),
+        ),
+        photo("guest_workspace", json!("c0ffee/clip.mov")),
+        photo("files_picker", Value::Null),
+        (
+            "files.export",
+            json!({"copy_id": "c0ffee", "relative_path": "c0ffee/notes.txt", "destination": "files_picker"}),
+            json!({
                 "export_id": "e-1",
                 "name": "notes.txt",
                 "content_type": "text/plain",
                 "size_bytes": 12,
                 "sha256": "ab".repeat(32),
             }),
-        }
-    });
-    let socket = Some(fixture.path.as_path());
-
-    let answer = ask(
-        socket,
-        &state_dir,
-        &request(
-            "r-1",
-            "files.export",
-            json!({"copy_id": "c0ffee", "relative_path": "c0ffee/notes.txt", "destination": "files_picker"}),
         ),
-    );
-    assert_status(&answer, "error");
-    assert_reason(&answer, "host_protocol_violation");
-    assert!(answer["result"].is_null());
-    assert_eq!(fixture.connection_count(), 1);
+    ]
+}
+
+/// A host that answers every request `ok` with `result`.
+#[cfg(unix)]
+fn host_that_runs(scratch: &Scratch, result: Value) -> host::Fixture {
+    host::Fixture::start(scratch.path.join("host.sock"), move |_request| {
+        host::Answer::Reply {
+            status: "ok".to_string(),
+            result: result.clone(),
+        }
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_asked_the_user_itself_answers_in_one_exchange() {
+    if !bash_available() {
+        return;
+    }
+    for (index, (capability, input, result)) in host_asked_requests().into_iter().enumerate() {
+        let scratch = scratch(&format!("asked-{index}"));
+        let state_dir = scratch.path.join("state");
+        let fixture = host_that_runs(&scratch, result.clone());
+
+        let answer = ask(
+            Some(fixture.path.as_path()),
+            &state_dir,
+            &request("r-1", capability, input),
+        );
+
+        assert_status(&answer, "ok");
+        assert_eq!(answer["result"], result, "{capability}");
+        assert!(answer["error"].is_null());
+        assert_eq!(fixture.connection_count(), 1);
+        let ledger = leg::bridge::state::BridgeState::load(&state_dir).expect("load the ledger");
+        assert!(ledger.is_known("r-1"), "{capability}");
+        assert!(ledger.approvals.is_empty(), "{capability}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_asked_the_user_itself_still_keeps_the_result_schema() {
+    if !bash_available() {
+        return;
+    }
+    // A Shortcut may return anything, so it has no result schema.
+    let exports = host_asked_requests()
+        .into_iter()
+        .filter(|(capability, ..)| *capability != "shortcuts.invoke");
+    for (index, (capability, input, mut result)) in exports.enumerate() {
+        let scratch = scratch(&format!("schema-{index}"));
+        result["host_path"] = json!("/var/mobile/clip.mov");
+        let fixture = host_that_runs(&scratch, result);
+
+        let answer = ask(
+            Some(fixture.path.as_path()),
+            &scratch.path.join("state"),
+            &request("r-1", capability, input),
+        );
+
+        assert_status(&answer, "error");
+        assert_reason(&answer, "host_protocol_violation");
+        assert!(answer["result"].is_null(), "{capability}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_preview_of_another_capability_the_host_runs_is_answered_error() {
+    if !bash_available() {
+        return;
+    }
+    let cases = [
+        ("photos.read", json!({"id": "A1"}), json!({"id": "A1"})),
+        (
+            "media.export",
+            json!({"asset_id": "A1", "destination": "guest_workspace"}),
+            json!({
+                "authorization": "full",
+                "copy_id": "c0ffee",
+                "relative_path": "c0ffee/clip.mov",
+                "name": "clip.mov",
+                "media_type": "video",
+                "size_bytes": 12,
+                "sha256": "ab".repeat(32),
+            }),
+        ),
+    ];
+    for (index, (capability, input, result)) in cases.into_iter().enumerate() {
+        let scratch = scratch(&format!("ran-{index}"));
+        let fixture = host_that_runs(&scratch, result);
+
+        let answer = ask(
+            Some(fixture.path.as_path()),
+            &scratch.path.join("state"),
+            &request("r-1", capability, input),
+        );
+
+        assert_status(&answer, "error");
+        assert_reason(&answer, "host_protocol_violation");
+        assert_eq!(
+            answer["error"]["message"],
+            "the host ran a capability that needs an approval without one"
+        );
+        assert!(answer["result"].is_null(), "{capability}");
+        assert_eq!(fixture.connection_count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_approved_export_redeems_its_token_once() {
+    if !bash_available() {
+        return;
+    }
+    let exports = host_asked_requests()
+        .into_iter()
+        .filter(|(capability, ..)| *capability != "shortcuts.invoke");
+    for (index, (capability, input, result)) in exports.enumerate() {
+        let scratch = scratch(&format!("token-{index}"));
+        let state_dir = scratch.path.join("state");
+        let exported = result.clone();
+        let fixture = host::Fixture::start(scratch.path.join("host.sock"), move |request| {
+            if request["approval_token"].is_string() {
+                host::Answer::Reply {
+                    status: "ok".to_string(),
+                    result: exported.clone(),
+                }
+            } else {
+                host::Answer::Reply {
+                    status: "approval_required".to_string(),
+                    result: json!({
+                        "approval_token": "token-0123456789abcdef",
+                        "review": {"summary": "copies one file"},
+                    }),
+                }
+            }
+        });
+        let socket = Some(fixture.path.as_path());
+
+        let preview = ask(
+            socket,
+            &state_dir,
+            &request("r-1", capability, input.clone()),
+        );
+        assert_status(&preview, "approval_required");
+        let token = &preview["result"]["approval_token"];
+        let follow_up = |id: &str| {
+            json!({
+                "version": 1,
+                "request_id": id,
+                "capability": capability,
+                "input": input,
+                "approval_token": token,
+            })
+            .to_string()
+        };
+
+        let answer = ask(socket, &state_dir, &follow_up("r-2"));
+        assert_status(&answer, "ok");
+        assert_eq!(answer["result"], result, "{capability}");
+        assert_eq!(&fixture.requests()[1]["approval_token"], token);
+
+        let again = ask(socket, &state_dir, &follow_up("r-3"));
+        assert_status(&again, "denied");
+        assert_reason(&again, "approval_used");
+        assert_eq!(fixture.connection_count(), 2, "a used token was sent");
+    }
 }
 
 #[test]

@@ -509,6 +509,36 @@ fn a_preview_takes_no_file() {
     assert!(guest.copies().is_empty());
 }
 
+/// The Android host moves the bytes after the approval, so it never runs a
+/// request without one.
+#[test]
+fn a_preview_the_host_runs_is_a_protocol_violation() {
+    let bytes = b"1234";
+    let file_result = json!({"export_id": "e-1", "name": "clip.mp4", "content_type": "video/mp4",
+                             "size_bytes": bytes.len(), "sha256": sha256_hex(bytes)});
+    let cases = [
+        ("files.export", file_export(), file_result),
+        (
+            "media.export",
+            media_export(),
+            media_result("clip.mp4", bytes),
+        ),
+    ];
+    for (capability, input, result) in cases {
+        let guest = Guest::new(move |connection, envelope| {
+            connection.reply(&envelope["frame"], "ok", result.clone());
+        });
+        guest.put("clip.mp4", bytes);
+        let answer = guest.ask(capability, &input, None);
+        assert_failure(&answer, "error", "host_protocol_violation");
+        assert_eq!(
+            answer["error"]["message"],
+            "the host ran a capability that needs an approval without one"
+        );
+        assert!(answer["result"].is_null(), "{capability}");
+    }
+}
+
 #[test]
 fn an_exported_copy_reaches_the_host_whole() {
     let (sender, received) = mpsc::channel();
