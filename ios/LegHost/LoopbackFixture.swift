@@ -411,10 +411,21 @@ final class LoopbackFixture {
         let files = #"printf '%s\n' '{"version":1,"request_id":"import-\#(runID)","capability":"files.import","timeout_ms":300000,"input":{"destination":"guest_workspace"}}' | leg-bridge"#
         let check = #" | grep -F '"status":"ok"' >/dev/null && printf IOS_FIXTURE_TOOL_RESULT"#
         let refused = #" | grep -F '"status":"denied"' | grep -F '"reason":"user_refused"' >/dev/null && printf IOS_FIXTURE_TOOL_RESULT"#
+        let show = #" | grep -F '"status":"ok"' && printf IOS_FIXTURE_TOOL_RESULT"#
         switch prompt {
         case "Find recent videos in Photos":
             return #"printf '%s\n' '{"version":1,"request_id":"videos-\#(runID)","capability":"photos.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"created_desc"}}' | leg-bridge"# + check
-        case "Import a file from Files": return files + check
+        case "Show the thirty-second video":
+            return [
+                #"videos=$(printf '%s\n' '{"version":1,"request_id":"search-\#(runID)","capability":"photos.search","timeout_ms":30000,"input":{"filter":{"media_type":"video"},"sort":"created_desc","limit":100}}' | leg-bridge)"#,
+                #"asset=$(printf '%s' "$videos" | tr '{' '\n' | sed -n '/"duration_ms":30000,/s/.*"asset_id":"\([A-Za-z0-9_/-]*\)".*/\1/p' | head -n 1)"#,
+                #"test -n "$asset" || exit 1"#,
+                #"printf '{"version":1,"request_id":"export-\#(runID)","capability":"photos.export","timeout_ms":300000,"input":{"asset_id":"%s","destination":"guest_workspace","filename":"Clip.mp4"}}\n' "$asset" | leg-bridge"# + show
+            ].joined(separator: "; ")
+        case "Import a file from Files": return files + show
+        case "Replay a missing copy":
+            // A prior response whose managed directory no longer exists.
+            return #"printf '%s\n' '{"version":1,"request_id":"old","status":"ok","result":{"copy_id":"gone","relative_path":"gone/Old.png","name":"Old.png","content_type":"image/png"}}'"# + show
         case "Run Example with the text Hello", disallowedPrompt, "Run Example with JSON {\"message\":\"Hello\"}",
              "Import a file from Files and run Example with it, replacing the clipboard":
             var steps: [String] = []
