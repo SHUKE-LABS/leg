@@ -68,7 +68,7 @@ class RunFixtureTestsTest(unittest.TestCase):
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "RUNS": str(self.runs),
             "OUTCOMES": outcomes,
-            "CHAT_ACTION_RESULTS": str(self.results) if results else "",
+            "FIXTURE_RESULTS": str(self.results) if results else "",
         }
         result = subprocess.run(
             ["bash", str(SCRIPT), "--udid", "stub", "--class", "LegHostUITests/ChatUITests", *tests],

@@ -11,6 +11,10 @@
 # `--class` runs the named tests of another UI test class the same way, such
 # as LegHostUITests/BridgeCapabilityUITests; it needs the test ids.
 #
+# FIXTURE_RESULTS names a directory that holds one result bundle per test.
+# Xcode keeps only the last five bundles in build/dd/Logs/Test, so a run that
+# keeps the evidence of every test sets the variable.
+#
 # Usage: ios/tests/run-fixture-tests.sh [--udid <simulator udid>]
 #            [--class <target/class> test id ...] [test id ...]
 
@@ -116,12 +120,13 @@ for test in "${tests[@]}"; do
     fi
     xcrun simctl terminate "${udid}" com.shukelabs.leg >/dev/null 2>&1 || true
     sleep 2
-    # Xcode rotates Logs/Test before the last chat action runs.
+    # Xcode rotates Logs/Test before the last test of a shard runs, so the
+    # bundle of every test is written to its own directory.
     bundle=""
     set --
-    if [[ -n "${CHAT_ACTION_RESULTS:-}" ]]; then
-        mkdir -p "${CHAT_ACTION_RESULTS}"
-        bundle="${CHAT_ACTION_RESULTS}/${test}.xcresult"
+    if [[ -n "${FIXTURE_RESULTS:-}" ]]; then
+        mkdir -p "${FIXTURE_RESULTS}"
+        bundle="${FIXTURE_RESULTS}/${test}.xcresult"
         set -- -resultBundlePath "${bundle}"
     fi
     if run_test "${test}" "$@"; then
