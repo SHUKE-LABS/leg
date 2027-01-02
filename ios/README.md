@@ -885,9 +885,13 @@ stable diagnostics:
 | `IOS_PROVIDER_CONFIG_UNSUPPORTED` | The item names `openai-chat-completions` or `openai-responses`. This host speaks the Anthropic Messages protocol. |
 
 The guest gets the configuration as an allowlist: `TERM`, `HOME`, `PATH`,
-`SHELL`, `LEG_PROVIDER`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`,
+`SHELL`, `TZ`, `LEG_PROVIDER`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`,
 `LEG_MODEL` and `LEG_CONTEXT_WINDOW_TOKENS`. Nothing else of the host
 environment reaches the guest, and no `LEGHOST_*` variable is ever passed on.
+
+`TZ` is the offset of the phone when the guest starts, for example
+`<+13>-13`, because the guest has no zone files. After a clock change or a
+change of the time zone, `date` in the guest is right at its next start.
 
 The save path validates the fields before calling Security. A new item uses
 `SecItemAdd`; a replacement uses `SecItemUpdate` after the duplicate-item

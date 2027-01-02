@@ -425,11 +425,16 @@ enum BridgeValidation {
         return Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanos) / 1_000_000_000)
     }
 
-    /// The RFC 3339 text of `date` in UTC, to the second.
-    static func formatRFC3339(_ date: Date) -> String {
+    /// The RFC 3339 text of `date`, to the second, with the offset `zone` has
+    /// at that date.
+    ///
+    /// The offset is a whole number of minutes, because RFC 3339 has no
+    /// seconds there. Some zones had them long ago, and a video with a broken
+    /// date can be that old.
+    static func formatRFC3339(_ date: Date, in zone: TimeZone) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.timeZone = TimeZone(secondsFromGMT: zone.secondsFromGMT(for: date) / 60 * 60)
         return formatter.string(from: date)
     }
 

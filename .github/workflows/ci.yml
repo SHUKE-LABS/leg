@@ -789,6 +789,7 @@ jobs:
             -only-testing:LegHostUITests/LegHostUITests/testTheSessionStartsInSlashWithoutItsStartDirectory \
             -only-testing:LegHostUITests/LegHostUITests/testTheSessionStartsWithTheSizeOfTheTerminal \
             -only-testing:LegHostUITests/LegHostUITests/testTheFirstSessionHasANameServer \
+            -only-testing:LegHostUITests/LegHostUITests/testTheGuestHasTheTimeZoneOfThePhone \
             -only-testing:LegHostUITests/LegHostUITests/testARealShortcutJSONResultCrossesTheHostAndGuestBoundary \
             -only-testing:LegHostUITests/LegHostUITests/testAnApprovedShortcutRunSurvivesTheShortcutsApp \
             -only-testing:LegHostUITests/LegHostFixtureUITests/testTheBackgroundInterruptsTheTurnAndKeepsTheTrail \
