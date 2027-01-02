@@ -1841,7 +1841,6 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             case .installed: outcome = "installed"
             case .updated: outcome = "updated"
             case .unchanged: outcome = "unchanged"
-            case .olderBundled: outcome = "kept"
             }
             // The guest sees what the host wrote only once its fakefs has an
             // entry for it. A package a host without the entries installed
