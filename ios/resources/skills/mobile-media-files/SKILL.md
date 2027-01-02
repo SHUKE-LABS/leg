@@ -36,9 +36,15 @@ the user asks.
   control character, no leading or trailing space or dot, not `.` or `..`.
   A name that breaks these rules is refused, not corrected.
 - Files are at most 256 MiB; a larger file fails with `size_limit`.
-- A call ends at its deadline (`timeout_ms`, 5000 ms by default, at most
-  30000 ms), also while a picker is open. Set `"timeout_ms":30000` on calls
-  that open a picker.
+- A call ends at its deadline (`timeout_ms`, 5000 ms by default). Every call
+  asks for at most 30000 ms, except the three that open a picker —
+  `files.import`, `files.export`, and `photos.export` to `files_picker` —
+  which may ask for up to 300000 ms. The person may still be choosing a file
+  or a folder when it ends.
+- The `bash` call that carries such a request needs a `timeout` of 330
+  seconds. The `bash` tool stops a command after 120 seconds by default, and
+  a command that ends first ends the request without an answer. Every other
+  call keeps the default timeout.
 
 ## photos.search (no approval)
 
@@ -54,18 +60,22 @@ For "my longest video", use `"sort":"duration_desc","limit":1`.
 
 Input: `{"asset_id":…,"destination":"guest_workspace"|"files_picker","filename"?:…}`.
 Result: `{"authorization","copy_id","relative_path","name","media_type":"video","size_bytes","sha256"}`;
-`relative_path` is `null` for `files_picker`.
+`relative_path` is `null` for `files_picker`. Set `"timeout_ms":300000` for
+`files_picker`, which opens a picker, and `"timeout_ms":30000` for
+`guest_workspace`, which does not.
 
 ## files.import (no approval)
 
 Input: `{"destination":"guest_workspace"}`. The user picks a file in the iOS
-picker. Result: `{"copy_id","relative_path","name","content_type","size_bytes","sha256"}`.
+picker. Set `"timeout_ms":300000`: the picker is open until the user is done
+with it. Result: `{"copy_id","relative_path","name","content_type","size_bytes","sha256"}`.
 
 ## files.export (approval required)
 
 Input: `{"copy_id":…,"relative_path":"<copy_id>/<name>","destination":"files_picker","filename"?:…}`.
 The user picks a folder; an existing file there is never replaced
-(`duplicate_destination`). Result: `{"export_id","name","content_type","size_bytes","sha256"}`.
+(`duplicate_destination`). Set `"timeout_ms":300000`: the picker is open until
+the user is done with it. Result: `{"export_id","name","content_type","size_bytes","sha256"}`.
 
 ## Approval
 
@@ -88,8 +98,11 @@ The user picks a folder; an existing file there is never replaced
 
    ```sh
    token=$(sed -n 's/.*"approval_token":"\([^"]*\)".*/\1/p' "$answer")
-   printf '{"version":1,"request_id":"%s","capability":"photos.export","input":%s,"approval_token":"%s","timeout_ms":30000}\n' \
-     "r-$(date +%s)-$$" "$input" "$token" | leg-bridge
+   # The deadline follows the destination: 300000 for files_picker, 30000 for
+   # guest_workspace.
+   timeout_ms=300000
+   printf '{"version":1,"request_id":"%s","capability":"photos.export","input":%s,"approval_token":"%s","timeout_ms":%s}\n' \
+     "r-$(date +%s)-$$" "$input" "$token" "$timeout_ms" | leg-bridge
    rm -f "$answer"
    ```
 
