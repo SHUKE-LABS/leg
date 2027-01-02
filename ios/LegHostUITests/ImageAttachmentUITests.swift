@@ -160,7 +160,7 @@ final class ImageAttachmentUITests: XCTestCase {
     /// then runs the guest TUI.
     ///
     /// The refusal is local, so no request leaves the guest: the only
-    /// endpoint the guest can reach is the closed port of the fixture
+    /// endpoint the guest can reach is the held port of the fixture
     /// scenario, and a request that left would be reported as a transport
     /// error. The terminal shows the refusal within a minute, and the draft
     /// still holds the text and the image.
@@ -188,7 +188,7 @@ final class ImageAttachmentUITests: XCTestCase {
         XCTAssertTrue(waitForScreen("image_input_unsupported", timeout: 60),
                       "the refusal of the image is not in the terminal")
         // The refusal is local: a request that left the guest would fail at
-        // the closed port of the fixture and be reported as a transport error.
+        // the held port of the fixture and be reported as a transport error.
         XCTAssertFalse(GuestScreen.shows("transport error:", in: GuestScreen.text(app)),
                        "a request left the guest")
         // The transcript of the turn shows the prompt as `[image: image/png

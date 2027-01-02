@@ -690,7 +690,8 @@ final class LegHostFixtureUITests: XCTestCase {
                        "the provider error was reported as a runtime error")
     }
 
-    /// The loopback port is closed, so the guest cannot reach the provider.
+    /// The loopback port is held and nothing listens on it, so the guest
+    /// cannot reach the provider.
     ///
     /// The fixture accepted no request at all, and the guest reported a
     /// transport failure in its terminal.
