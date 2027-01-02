@@ -391,7 +391,7 @@ The host pins its two inputs by URL and SHA-256:
 
 | Input | URL | SHA-256 |
 | --- | --- | --- |
-| leg ios-mobile bundle `v0.66.0` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.66.0/leg-0.66.0-i686-unknown-linux-musl-mobile.tar.gz` | `85b1ce8c521babe6b009729930cf3dcbfc404d1a1cdd63a21c1ad74f8e5b97e4` |
+| leg ios-mobile bundle `v0.71.6` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.71.6/leg-0.71.6-i686-unknown-linux-musl-mobile.tar.gz` | `66ff8482a78daaaea222b9690d5b5d977bc9e3316f7270a97c90c25ca56aaa78` |
 | Alpine i386 root `3.20.3` | `https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-minirootfs-3.20.3-x86.tar.gz` | `4c7ba1c9e6642692dd5cb302e5e58943221901f2e15991af7d5cb4ded80dc7b9` |
 
 Build, install, run and reset it with:

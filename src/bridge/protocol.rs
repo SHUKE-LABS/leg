@@ -49,12 +49,12 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const MIN_TIMEOUT_MS: u64 = 100;
 
 /// The longest deadline a request may ask for, in milliseconds, unless it
-/// waits for a person in a file picker.
+/// waits for a person.
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
 
-/// The longest deadline of a request that waits for a person in a file
-/// picker, in milliseconds.
-pub const MAX_PICKER_TIMEOUT_MS: u64 = 300_000;
+/// The longest deadline of a request that waits for a person, who chooses in
+/// a file picker or answers a confirmation, in milliseconds.
+pub const MAX_USER_TIMEOUT_MS: u64 = 300_000;
 
 /// The longest request id the bridge accepts, in characters.
 pub const MAX_REQUEST_ID_LEN: usize = 128;
@@ -640,7 +640,7 @@ pub fn validate_request(value: &Value) -> Result<BridgeRequest, BridgeError> {
         }
     };
 
-    let max_timeout_ms = max_timeout_ms(capability, &input);
+    let max_timeout_ms = max_timeout_ms(capability);
     let timeout_range =
         format!("ask for a deadline between {MIN_TIMEOUT_MS} and {max_timeout_ms} milliseconds");
     let timeout_ms = match object.get("timeout_ms") {
@@ -683,16 +683,15 @@ pub fn validate_request(value: &Value) -> Result<BridgeRequest, BridgeError> {
     })
 }
 
-/// The longest deadline a request for `capability` with `input` may ask for,
-/// in milliseconds.
-fn max_timeout_ms(capability: &Capability, input: &Value) -> u64 {
-    let opens_picker = match capability.schema {
-        InputSchema::FilesImport | InputSchema::FilesExport => true,
-        InputSchema::PhotosExport => input["destination"] == "files_picker",
-        _ => false,
-    };
-    if opens_picker {
-        MAX_PICKER_TIMEOUT_MS
+/// The longest deadline a request for `capability` may ask for, in
+/// milliseconds.
+fn max_timeout_ms(capability: &Capability) -> u64 {
+    let waits_for_user = matches!(
+        capability.name,
+        "files.import" | "files.export" | "photos.export" | "shortcuts.invoke"
+    );
+    if waits_for_user {
+        MAX_USER_TIMEOUT_MS
     } else {
         MAX_TIMEOUT_MS
     }

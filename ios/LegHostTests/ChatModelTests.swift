@@ -1012,3 +1012,60 @@ private final class FakeSessions: ChatSessions {
         try GuestSessionClient.decoder.decode(type, from: JSONSerialization.data(withJSONObject: json))
     }
 }
+
+final class ChatMediaTests: XCTestCase {
+    private let video = #"{"version":1,"request_id":"r","status":"ok","result":{"copy_id":"abc","relative_path":"abc/Clip.mp4","name":"Clip.mp4","media_type":"video"}}"#
+
+    private func tool(_ line: String) -> ChatTool {
+        ChatTool(id: "1", name: "bash", input: .null, status: .completed,
+                 output: .object(["stdout": .string(line)]))
+    }
+
+    func testOnlyCompletedWorkspaceMediaOnStdoutProducesCards() throws {
+        let image = #"{"version":1,"request_id":"i","status":"ok","result":{"copy_id":"def","relative_path":"def/a.png","name":"a.png","content_type":"image/png"}}"#
+        var live = tool("noise\n\(video)\n\(image)\n")
+        XCTAssertEqual(live.media.map(\.name), ["Clip.mp4", "a.png"])
+        XCTAssertEqual(live.media.map(\.video), [true, false])
+        let encoded = BridgeCanonicalJSON.encode(try XCTUnwrap(live.output))
+        live.output = .string(String(decoding: encoded, as: UTF8.self))
+        XCTAssertEqual(live.media.map(\.name), ["Clip.mp4", "a.png"])
+        live.status = .failed
+        XCTAssertTrue(live.media.isEmpty)
+        live.status = .completed
+        live.output = .object(["stderr": .string(video)])
+        XCTAssertTrue(live.media.isEmpty)
+        XCTAssertTrue(tool(video.replacingOccurrences(of: #""ok""#, with: #""error""#)).media.isEmpty)
+        XCTAssertTrue(tool(video.replacingOccurrences(of: #""abc/Clip.mp4""#, with: "null")).media.isEmpty)
+        XCTAssertTrue(tool(image.replacingOccurrences(of: "image/png", with: "text/plain")).media.isEmpty)
+        XCTAssertTrue(tool(#"{"version":1,"request_id":"e","status":"ok","result":{"export_id":"abc","name":"a.png","content_type":"image/png"}}"#).media.isEmpty)
+    }
+
+    func testOnlyRegularManagedCopiesCanBePreviewed() throws {
+        let scratch = try BridgeAdapterScratch()
+        let root = scratch.managedRoot
+        for path in ["/tmp/Clip.mp4", "abc/../Clip.mp4", "other/Clip.mp4", "abc/other.mp4"] {
+            XCTAssertTrue(tool(video.replacingOccurrences(of: "abc/Clip.mp4", with: path)).media.isEmpty)
+        }
+        XCTAssertTrue(tool(video.replacingOccurrences(of: "abc", with: "..")).media.isEmpty)
+        let media = try XCTUnwrap(tool(video).media.first)
+        let folder = root.appendingPathComponent("abc")
+        let file = folder.appendingPathComponent("Clip.mp4")
+        let manager = FileManager.default
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try media.snapshot(root: root))
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        let outside = scratch.outside.appendingPathComponent("Clip.mp4")
+        try Data("outside".utf8).write(to: outside)
+        try manager.createSymbolicLink(at: file, withDestinationURL: outside)
+        XCTAssertThrowsError(try media.snapshot(root: root))
+        try manager.removeItem(at: file)
+        let bytes = Data("managed".utf8)
+        try bytes.write(to: file)
+        let copy = try media.snapshot(root: root)
+        try manager.removeItem(at: file)
+        XCTAssertThrowsError(try media.snapshot(root: root))
+        try manager.createSymbolicLink(at: file, withDestinationURL: outside)
+        XCTAssertEqual(copy.url.lastPathComponent, "Clip.mp4")
+        XCTAssertEqual(try Data(contentsOf: copy.url), bytes)
+    }
+}

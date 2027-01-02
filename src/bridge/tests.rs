@@ -414,7 +414,7 @@ fn requests_are_validated_before_they_reach_the_host() {
 }
 
 #[test]
-fn only_a_request_that_opens_a_picker_may_take_five_minutes() {
+fn only_a_request_that_waits_for_the_user_may_take_five_minutes() {
     let photo = |destination| json!({"asset_id": "a-1", "destination": destination});
     let search = json!({"filter": {"media_type": "video"}, "sort": "created_desc"});
     let file = json!({
@@ -430,9 +430,9 @@ fn only_a_request_that_opens_a_picker_may_take_five_minutes() {
         ),
         ("files.export", file, 300_000),
         ("photos.export", photo("files_picker"), 300_000),
-        ("photos.export", photo("guest_workspace"), 30_000),
+        ("photos.export", photo("guest_workspace"), 300_000),
         ("photos.search", search, 30_000),
-        ("shortcuts.invoke", json!({"name": "Example"}), 30_000),
+        ("shortcuts.invoke", json!({"name": "Example"}), 300_000),
     ];
     for (capability, input, longest) in cases {
         let validate = |timeout: u64| {

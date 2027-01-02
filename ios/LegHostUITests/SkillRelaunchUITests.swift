@@ -31,7 +31,7 @@ final class SkillRelaunchUITests: XCTestCase {
         app.typeText("cat ~/.agents/skills/mobile-media-files/VERSION; "
             + "grep -c '^name: mobile-media-files' ~/.agents/skills/mobile-media-files/SKILL.md && echo SKILL''_FOUND\n")
         XCTAssertTrue(waitForOutput("SKILL_FOUND"), "the guest does not see the Skill")
-        XCTAssertTrue(waitForOutput("1.0.3"), "the guest sees another version")
+        XCTAssertTrue(waitForOutput("1.0.5"), "the guest sees another version")
 
         app.typeText("mkdir -p ~/.agents/skills/my-note && echo '# mine' > ~/.agents/skills/my-note/SKILL.md "
             + "&& echo NOTE''_MADE\n")

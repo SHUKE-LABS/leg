@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::protocol::{
-    BridgeError, BridgeStatus, MAX_PICKER_TIMEOUT_MS, MAX_REVIEW_BYTES, MIN_TIMEOUT_MS,
+    BridgeError, BridgeStatus, MAX_REVIEW_BYTES, MAX_USER_TIMEOUT_MS, MIN_TIMEOUT_MS,
     PROTOCOL_VERSION,
 };
 
@@ -80,8 +80,8 @@ struct RequestFrame<'a> {
 fn time_left_ms(deadline: Instant) -> u64 {
     let left = deadline.saturating_duration_since(Instant::now());
     u64::try_from(left.as_millis())
-        .unwrap_or(MAX_PICKER_TIMEOUT_MS)
-        .clamp(MIN_TIMEOUT_MS, MAX_PICKER_TIMEOUT_MS)
+        .unwrap_or(MAX_USER_TIMEOUT_MS)
+        .clamp(MIN_TIMEOUT_MS, MAX_USER_TIMEOUT_MS)
 }
 
 /// What the host answered.
@@ -145,6 +145,12 @@ pub struct HostExchange {
 pub trait HostAdapter {
     /// Hands one request to the host and waits for its answer.
     fn dispatch(&mut self, request: &HostRequest, deadline: Instant) -> HostExchange;
+
+    /// Whether a host on this transport may ask the user itself and run a
+    /// request without a token in the same exchange.
+    fn host_may_ask_user(&self) -> bool {
+        false
+    }
 }
 
 /// The transport the bridge uses when the host configured none.
@@ -245,6 +251,10 @@ impl SocketHostAdapter {
 }
 
 impl HostAdapter for SocketHostAdapter {
+    fn host_may_ask_user(&self) -> bool {
+        true
+    }
+
     fn dispatch(&mut self, request: &HostRequest, deadline: Instant) -> HostExchange {
         #[cfg(unix)]
         {

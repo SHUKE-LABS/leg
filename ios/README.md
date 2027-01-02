@@ -349,6 +349,12 @@ approval ledger before an adapter runs, and is torn down with the session. The
 the details: the start and teardown order, the Photos authorization matrix,
 the Files containment checks, the no-replace commit, and the failure reasons.
 
+When a completed command prints the successful response of a Photos export
+or Files import to `guest_workspace`, chat shows a thumbnail below the command
+for an image or video. Videos include their duration. Tap the card to open,
+play or share the copy in Quick Look. Reopening the conversation reads the
+managed copy again. If it is gone, chat marks it unavailable.
+
 Before the guest starts, the host installs the bundled
 `resources/skills/mobile-media-files` Skill into `data/root/.agents/skills`
 of the active root (see [Skills v1](../docs/skills-v1.md)). A user Skill or a
@@ -485,7 +491,7 @@ downloads exactly those files.
 
 | Input | URL | SHA-256 |
 | --- | --- | --- |
-| leg ios-mobile bundle `v0.66.0` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.66.0/leg-0.66.0-i686-unknown-linux-musl-mobile.tar.gz` | `85b1ce8c521babe6b009729930cf3dcbfc404d1a1cdd63a21c1ad74f8e5b97e4` |
+| leg ios-mobile bundle `v0.71.6` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.71.6/leg-0.71.6-i686-unknown-linux-musl-mobile.tar.gz` | `66ff8482a78daaaea222b9690d5b5d977bc9e3316f7270a97c90c25ca56aaa78` |
 | Alpine i386 root `3.20.3` | `https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-minirootfs-3.20.3-x86.tar.gz` | `4c7ba1c9e6642692dd5cb302e5e58943221901f2e15991af7d5cb4ded80dc7b9` |
 
 The guest bundle is the ios-mobile release asset, not the generic iSH bundle.
@@ -583,7 +589,7 @@ requested, or the `copy_id` and `relative_path` of the managed copy it named
 for a file, the approval review, and the structured Shortcut result or error.
 It never receives Shortcut source or an unregistered automation list.
 
-The pinned SHA-256 is the `SHA256SUMS` entry the `v0.66.0` release publishes
+The pinned SHA-256 is the `SHA256SUMS` entry the `v0.71.6` release publishes
 for the ios-mobile asset. The build and `ios/tests/run-pinned-inputs.sh` fail
 closed on an archive that does not match it.
 
@@ -1179,9 +1185,10 @@ in `build/dd`; `--class LegHostUITests/BridgeCapabilityUITests <test ...>`
 runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
 
 The Files cases in `ChatUITests` open the native picker. On a fresh simulator,
-place `Example.txt` containing `chat document` in the root of On My iPhone
-before running them. The `ui-chat-actions` shard seeds it before the first
-reboot.
+place `Example.txt` containing `chat document` and `ios/tests/Pattern.png` in the root
+of On My iPhone before running them. The `ui-chat-actions` shard seeds both
+before the first reboot. The fixture runner adds `ios/tests/ThirtySeconds.mp4`
+to Photos for the video card test.
 
 
 ## Host fixtures

@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 import notify
 
@@ -196,7 +197,7 @@ final class ChatUITests: XCTestCase {
         XCTAssertEqual(field.value as? String, "Please\nImport a file from Files")
     }
 
-    private func requestPhotos(allow: Bool) {
+    private func requestPhotos(allow: Bool, prompt: String? = nil) {
         app.resetAuthorizationStatus(for: .photos)
         launch()
         let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -206,13 +207,83 @@ final class ChatUITests: XCTestCase {
         let id = allow ? "kTCCServicePhotos-allow-button" : "kTCCServicePhotos-deny-button"
         // SpringBoard exposes both the outer button and a nested button with this ID.
         let choice = buttons.matching(identifier: id).firstMatch
-        example("videos", "Find recent videos in Photos")
+        if let prompt {
+            _ = readyAddButton()
+            send(prompt)
+        } else {
+            example("videos", "Find recent videos in Photos")
+        }
         requireSheet(choice)
         choice.tap()
     }
 
+    func testChatManagedVideo() {
+        completePhotosRequest(prompt: "Approve and show the thirty-second video")
+        let card = app.buttons["chat-media"]
+        XCTAssertTrue(card.waitForExistence(timeout: 20))
+        XCTAssertEqual(card.label, "Video, Clip.mp4")
+        XCTAssertEqual(card.value as? String, "0:30")
+        card.tap()
+        let preview = app.otherElements["QLPreviewControllerView"].firstMatch
+        requireSheet(preview)
+        let play = app.buttons["Play"].firstMatch
+        if !play.waitForExistence(timeout: 3) {
+            preview.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+        }
+        requireSheet(play)
+        play.tap()
+
+        // Quick Look can keep reporting Play and 0:00 during playback.
+        // Let the controls fade before comparing the clock in the clip.
+        Thread.sleep(forTimeInterval: 5)
+        if let first = videoClock() {
+            let deadline = Date().addingTimeInterval(10)
+            repeat {
+                Thread.sleep(forTimeInterval: 2)
+                if let current = videoClock(), current != first { return }
+            } while Date() < deadline
+        }
+        attachScreenshot("Video clock did not advance")
+        add(XCTAttachment(string: app.debugDescription))
+        XCTFail("Quick Look did not show the video clock advancing.")
+    }
+
+    private func videoClock() -> Data? {
+        guard let screen = app.screenshot().image.cgImage else { return nil }
+        // The 160 x 96 fixture is aspect-fitted and centered. Its seconds
+        // and milliseconds occupy x=50...100, y=5...17 in the source.
+        let scale = min(CGFloat(screen.width) / 160, CGFloat(screen.height) / 96)
+        let clock = CGRect(x: CGFloat(screen.width) / 2 - 30 * scale,
+                           y: CGFloat(screen.height) / 2 - 43 * scale,
+                           width: 50 * scale, height: 12 * scale)
+        guard let crop = screen.cropping(to: clock.integral) else { return nil }
+        return UIImage(cgImage: crop).pngData()
+    }
+
+    func testChatManagedImage() {
+        launch()
+        prepareDocument()
+        example("files", "Import a file from Files")
+        pickDocument("Pattern")
+        completed()
+        let card = app.buttons["chat-media"]
+        XCTAssertTrue(card.waitForExistence(timeout: 20))
+        XCTAssertEqual(card.label, "Photo, Pattern.png")
+        app.terminate()
+        launch(reset: false)
+        XCTAssertTrue(card.waitForExistence(timeout: startTimeout))
+        XCTAssertEqual(card.label, "Photo, Pattern.png")
+        card.tap()
+        // Quick Look hides its toolbar while showing an image full screen.
+        requireSheet(app.otherElements["QLPreviewControllerView"].firstMatch)
+    }
+
     func testChatVideoExample() {
-        requestPhotos(allow: true)
+        completePhotosRequest()
+    }
+
+    private func completePhotosRequest(prompt: String? = nil) {
+        requestPhotos(allow: true, prompt: prompt)
         // SpringBoard can take longer than the 30 s bridge deadline to
         // deliver the grant. Retry once through the UI after that turn ends.
         XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: turnTimeout))
@@ -235,6 +306,12 @@ final class ChatUITests: XCTestCase {
         example("files", "Import a file from Files")
         pickDocument()
         completed()
+        XCTAssertFalse(app.buttons["chat-media"].exists)
+        send("Replay a missing copy")
+        let missing = app.staticTexts["chat-media-missing"]
+        XCTAssertTrue(missing.waitForExistence(timeout: turnTimeout))
+        XCTAssertEqual(missing.label, "The copy of Old.png is no longer available.")
+        XCTAssertFalse(app.buttons["chat-media"].exists)
     }
 
     func testChatTextShortcut() { shortcut("Text", prompt: "Run Example with the text Hello") }
@@ -291,6 +368,7 @@ final class ChatUITests: XCTestCase {
     private func requireSheet(_ item: XCUIElement, line: UInt = #line) {
         guard !item.waitForExistence(timeout: 45) else { return }
         attachScreenshot("Missing native control")
+        add(XCTAttachment(string: app.debugDescription))
         XCTFail("Expected native control missing: \(item)", line: line)
     }
 
@@ -305,8 +383,8 @@ final class ChatUITests: XCTestCase {
         remove.tap()
     }
 
-    private func pickDocument() {
-        let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH 'Example'")).firstMatch
+    private func pickDocument(_ name: String = "Example") {
+        let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
         let browse = app.buttons["Browse"].firstMatch
         requireSheet(browse)
         if !file.waitForExistence(timeout: 2) {

@@ -1732,6 +1732,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     }
 
     private func startListener() throws {
+        _ = ChatMediaSnapshot.directory // Sweep previews left behind by a previous process.
         let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
                                                  appropriateFor: nil, create: true)
         let stagingRoot = caches.appendingPathComponent("LegHost/BridgeStaging", isDirectory: true)
@@ -1744,8 +1745,6 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         let socketParent = options.bridgeListenerFailure
             ? BridgeListener.defaultSocketParent.appendingPathComponent(String(repeating: "x", count: 104))
             : BridgeListener.defaultSocketParent
-        let managedRoot = URL(fileURLWithPath: activeRoot, isDirectory: true)
-            .appendingPathComponent("data/root/.local/share/leg/bridge", isDirectory: true)
         let presenter = LiveDocumentPresenter()
         let photos = PhotosAdapter(library: LivePhotoLibrary(), presenter: presenter)
         let files = FilesAdapter(presenter: presenter)
@@ -1757,7 +1756,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             registrar: IshBridgeEndpointRegistrar(),
             socketParent: socketParent,
             stagingRoot: stagingRoot,
-            managedRoot: managedRoot,
+            managedRoot: chatRoot,
             guestAdopter: { path in path.withCString { guest_runtime_adopt_host_tree($0) } == 0 })
         listener.onReply = { [weak self] status in
             DispatchQueue.main.async {
@@ -1870,7 +1869,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         return try ChatPreview.picked(item, photo: photo)
     }
 
-    private var chatRoot: URL {
+    var chatRoot: URL {
         URL(fileURLWithPath: activeRoot).appendingPathComponent("data" + BridgeListener.managedGuestPath)
     }
 
@@ -2160,9 +2159,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         environment.removeAll { $0.hasPrefix("LEG_TIMEOUT_SECS=")
             || $0.hasPrefix("LEG_STREAM_IDLE_TIMEOUT_SECS=") }
         if scenario == .chat {
-            // A file Shortcut can open Files and then ask for approval.
+            // A file Shortcut can open Files and then ask for approval. The
+            // import of a file asks for 300000 ms, so the bash call that
+            // carries it has to outlast that deadline.
             environment.removeAll { $0.hasPrefix("LEG_BASH_TIMEOUT_SECS=") }
-            environment.append("LEG_BASH_TIMEOUT_SECS=100")
+            environment.append("LEG_BASH_TIMEOUT_SECS=330")
         }
         environment.append("LEG_TIMEOUT_SECS=120")
         environment.append("LEG_STREAM_IDLE_TIMEOUT_SECS=120")

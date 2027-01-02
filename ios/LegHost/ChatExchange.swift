@@ -123,14 +123,8 @@ struct ChatTool: Equatable, Identifiable {
             guard name == "bash" else { return nil }
             let line = outputText.split(whereSeparator: \.isNewline).lazy
                 .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
-            return line.flatMap { Self.isBridgeResponse($0) ? nil : $0 }
+            return line.flatMap { Self.bridgeResponse($0) == nil ? $0 : nil }
         }
-    }
-
-    /// Whether a line is the answer of `leg-bridge`, which is for the model and not for the user.
-    private static func isBridgeResponse(_ line: String) -> Bool {
-        guard let value = try? BridgeCanonicalJSON.parse(Data(line.utf8)) else { return false }
-        return ["version", "request_id", "status"].allSatisfy { value[$0] != nil }
     }
 
     /// The command, or the input as JSON.
@@ -138,12 +132,32 @@ struct ChatTool: Equatable, Identifiable {
         input["command"]?.stringValue ?? Self.text(input)
     }
 
+    /// The answer of `leg-bridge`, whose JSON is for the model and not for the user.
+    private static func bridgeResponse(_ line: String) -> BridgeJSON? {
+        guard let value = try? BridgeCanonicalJSON.parse(Data(line.utf8)),
+              ["version", "request_id", "status"].allSatisfy({ value[$0] != nil }) else { return nil }
+        return value
+    }
+
+    private var streams: BridgeJSON? {
+        guard let output else { return nil }
+        // A recorded result is the text the model got.
+        return output.stringValue.flatMap { try? BridgeCanonicalJSON.parse(Data($0.utf8)) } ?? output
+    }
+
+    var media: [ChatMedia] {
+        guard name == "bash", status == .completed,
+              let stdout = streams?["stdout"]?.stringValue else { return [] }
+        return stdout.split(whereSeparator: \.isNewline).compactMap { line in
+            guard line.contains("copy_id"), let response = Self.bridgeResponse(String(line)) else { return nil }
+            return ChatMedia(response)
+        }
+    }
+
     /// What the tool returned. A command returns its two streams.
     var outputText: String {
         guard let output else { return "" }
-        // A recorded result is the text the model got.
-        let value = output.stringValue.flatMap { try? BridgeCanonicalJSON.parse(Data($0.utf8)) } ?? output
-        if let stdout = value["stdout"]?.stringValue {
+        if let value = streams, let stdout = value["stdout"]?.stringValue {
             return [stdout, value["stderr"]?.stringValue ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
         }
         return Self.text(output)

@@ -49,6 +49,7 @@
 		MM11MM11MM11MM11MM110001 /* ChatExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110002 /* ChatExchange.swift */; };
 		MM11MM11MM11MM11MM110003 /* ChatModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110004 /* ChatModel.swift */; };
 		MM11MM11MM11MM11MM110005 /* ChatScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110006 /* ChatScreen.swift */; };
+		CA17CA17CA17CA17CA170005 /* ChatMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA17CA17CA17CA17CA170006 /* ChatMedia.swift */; };
 		MM11MM11MM11MM11MM110007 /* DiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110008 /* DiagnosticsView.swift */; };
 		MM11MM11MM11MM11MM110017 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110018 /* Localizable.xcstrings */; };
 		MM11MM11MM11MM11MM110019 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = MM11MM11MM11MM11MM110020 /* InfoPlist.xcstrings */; };
@@ -157,6 +158,7 @@
 		MM11MM11MM11MM11MM110002 /* ChatExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatExchange.swift; sourceTree = "<group>"; };
 		MM11MM11MM11MM11MM110004 /* ChatModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatModel.swift; sourceTree = "<group>"; };
 		MM11MM11MM11MM11MM110006 /* ChatScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatScreen.swift; sourceTree = "<group>"; };
+		CA17CA17CA17CA17CA170006 /* ChatMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatMedia.swift; sourceTree = "<group>"; };
 		MM11MM11MM11MM11MM110008 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		MM11MM11MM11MM11MM110018 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		MM11MM11MM11MM11MM110020 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
@@ -317,6 +319,7 @@
 				MM11MM11MM11MM11MM110002 /* ChatExchange.swift */,
 				MM11MM11MM11MM11MM110004 /* ChatModel.swift */,
 				MM11MM11MM11MM11MM110006 /* ChatScreen.swift */,
+				CA17CA17CA17CA17CA170006 /* ChatMedia.swift */,
 				MM11MM11MM11MM11MM110008 /* DiagnosticsView.swift */,
 				MM11MM11MM11MM11MM110014 /* MarkdownText.swift */,
 				MM11MM11MM11MM11MM110016 /* SideList.swift */,
@@ -563,7 +566,7 @@
 			);
 			name = "Fetch pinned inputs";
 			outputPaths = (
-				"$(SRCROOT)/resources/PinnedInputs/leg-0.66.0-i686-unknown-linux-musl-mobile.tar.gz",
+				"$(SRCROOT)/resources/PinnedInputs/leg-0.71.6-i686-unknown-linux-musl-mobile.tar.gz",
 				"$(SRCROOT)/resources/PinnedInputs/alpine-minirootfs-3.20.3-x86.tar.gz",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -620,6 +623,7 @@
 				MM11MM11MM11MM11MM110001 /* ChatExchange.swift in Sources */,
 				MM11MM11MM11MM11MM110003 /* ChatModel.swift in Sources */,
 				MM11MM11MM11MM11MM110005 /* ChatScreen.swift in Sources */,
+				CA17CA17CA17CA17CA170005 /* ChatMedia.swift in Sources */,
 				MM11MM11MM11MM11MM110007 /* DiagnosticsView.swift in Sources */,
 				MM11MM11MM11MM11MM110013 /* MarkdownText.swift in Sources */,
 				MM11MM11MM11MM11MM110015 /* SideList.swift in Sources */,

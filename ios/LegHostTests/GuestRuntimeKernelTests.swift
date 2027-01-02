@@ -49,6 +49,7 @@ final class GuestRuntimeKernelTests: XCTestCase {
     /// The errno values of a Linux guest, which differ from the ones of the host.
     private enum GuestErrno {
         static let again: Int32 = -11
+        static let badFile: Int32 = -9
         static let interrupted: Int32 = -4
         static let invalid: Int32 = -22
         static let noSystemCall: Int32 = -38
@@ -317,6 +318,22 @@ final class GuestRuntimeKernelTests: XCTestCase {
     /// memory the exit let go of.
     func testTheExitOfAProcessDoesNotRaceTheReadsOfItsMemory() {
         XCTAssertEqual(guest_runtime_check_exit_exe_race(100), 100)
+    }
+
+    /// The threads of a process open, duplicate and mark files while the table
+    /// they share grows: every file keeps its close-on-exec mark, and no thread
+    /// writes to the table that was replaced.
+    func testTheThreadsOfAProcessShareATableOfFilesThatGrows() {
+        XCTAssertEqual(guest_runtime_check_files_race(300), 300)
+    }
+
+    /// A file is not duplicated to a negative number.
+    func testAFileIsNotDuplicatedToANegativeNumber() {
+        var dup3: Int32 = 0
+        var dupfd: Int32 = 0
+        XCTAssertEqual(guest_runtime_check_negative_dup(&dup3, &dupfd), 0)
+        XCTAssertEqual(dup3, GuestErrno.badFile)
+        XCTAssertEqual(dupfd, GuestErrno.invalid)
     }
     #endif
 }
