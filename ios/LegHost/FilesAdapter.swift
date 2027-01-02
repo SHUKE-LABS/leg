@@ -97,7 +97,7 @@ final class LiveDocumentPresenter: BridgeDocumentPresenter {
                 continuation.resume(throwing: BridgeFailure.cancelled)
                 return
             }
-            guard let presenter = Self.topViewController() else {
+            guard let presenter = BridgeConfirmation.topViewController() else {
                 continuation.resume(throwing: BridgeFailure.unavailable(
                     "picker_unavailable", "the app has no window to show the Files picker in"))
                 return
@@ -130,18 +130,6 @@ final class LiveDocumentPresenter: BridgeDocumentPresenter {
             guard let continuation else { return }
             self.continuation = nil
             continuation.resume(with: result)
-        }
-
-        private static func topViewController() -> UIViewController? {
-            let window = UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .flatMap(\.windows)
-                .first { $0.isKeyWindow }
-            var top = window?.rootViewController
-            while let presented = top?.presentedViewController, !presented.isBeingDismissed {
-                top = presented
-            }
-            return top
         }
     }
 }
@@ -201,6 +189,8 @@ final class FixtureDocumentPresenter: BridgeDocumentPresenter {
 /// and nothing that exists is ever overwritten.
 final class FilesAdapter: BridgeCapabilityAdapter {
     private let presenter: BridgeDocumentPresenter
+    /// The bundle the text of the review comes from.
+    private let texts: Bundle
     /// The transfer bound; the tests lower it.
     var transferLimit = BridgeLimits.maxTransferBytes
     /// Runs between the preflight of a destination and its commit; the tests
@@ -211,22 +201,22 @@ final class FilesAdapter: BridgeCapabilityAdapter {
     /// How many operations staged content.
     private(set) var stagedOperations = 0
 
-    init(presenter: BridgeDocumentPresenter) {
+    init(presenter: BridgeDocumentPresenter, texts: Bundle = .main) {
         self.presenter = presenter
+        self.texts = texts
     }
 
-    func preview(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {
+    func review(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeReview {
         guard case .filesExport(let input) = request else {
             throw BridgeFailure.protocolViolation("\(request.capability) runs without an approval")
         }
+        try proveSource(input, context: context)
+        let source = "\(input.copyID)/\(input.name)"
         let name = input.filename ?? input.name
-        return .object([
-            "action": .string("files.export"),
-            "summary": .string("Save a copy of leg's file \(input.copyID)/\(input.name) as \(name) in a folder you pick in Files"),
-            "relative_path": .string("\(input.copyID)/\(input.name)"),
-            "name": .string(name),
-            "destination": .string("files_picker"),
-        ])
+        return BridgeReview(
+            title: String(localized: "Save a copy?", bundle: texts),
+            message: String(localized: "Save a copy of leg's file \(source) as \(name) in a folder you pick in Files.",
+                            bundle: texts))
     }
 
     func perform(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON {
@@ -280,16 +270,22 @@ final class FilesAdapter: BridgeCapabilityAdapter {
         ])
     }
 
+    /// Proves that the source is a managed copy within the limit, so a
+    /// request for another file never asks the user anything.
+    private func proveSource(_ input: FilesExportInput, context: BridgeOperationContext) throws {
+        let size = try BridgeFileSystem.withManagedCopy(managedRoot: context.paths.managedRoot, copyID: input.copyID,
+                                                        name: input.name) { $0.size }
+        guard size <= transferLimit else {
+            throw BridgeFailure.error("size_limit", "the file is larger than the \(transferLimit) byte limit")
+        }
+    }
+
     private func exportFile(_ input: FilesExportInput, context: BridgeOperationContext) async throws -> BridgeJSON {
         let managedRoot = context.paths.managedRoot
         let limit = transferLimit
-        // The source is proven before the picker opens, so a request for a
-        // file that is not a managed copy never asks the user anything.
-        let size = try BridgeFileSystem.withManagedCopy(managedRoot: managedRoot, copyID: input.copyID,
-                                                        name: input.name) { $0.size }
-        guard size <= limit else {
-            throw BridgeFailure.error("size_limit", "the file is larger than the \(limit) byte limit")
-        }
+        // The user may have taken long to answer, so the source is proven
+        // again before the picker opens.
+        try proveSource(input, context: context)
         let directory = try await presenter.pickExportDirectory()
         guard presenter.startAccessing(directory) else {
             throw BridgeFailure.unavailable("permission_revoked", "the Files provider no longer grants the picked folder")

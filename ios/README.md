@@ -83,7 +83,7 @@ guest to complete.
 | Find recent videos in Photos | Allow Photos access when prompted. Limited access searches only shared videos. Denied or restricted access hides this request. |
 | Import a file from Files | Pick a readable file in the system picker. The guest receives a managed copy. |
 | Run a named Shortcut with text or JSON | Register an existing Shortcut under Shortcuts in the side list with its exact name and input kind. The examples use “Hello” or `{"message":"Hello"}`. Review and allow the run. |
-| Run a named Shortcut with a file | Register it for File input. Pick a file to import, then approve the run. The copy temporarily replaces the clipboard contents. |
+| Run a named Shortcut with a file | Register it for File input. Pick a file to import, then allow the run. The copy temporarily replaces the clipboard contents. |
 
 **Add Shortcut** opens registration when the list is empty. The Shortcuts screen lists
 all registrations, including those that do not fit in the examples.
@@ -224,7 +224,7 @@ its end or is cancelled, and no second chain starts while it runs. A retry
 is only accepted from a failed, a stopped or an interrupted state.
 
 When the app goes to the background, the host stops the session at the
-boundary below. The one exception is an approved Shortcut run that waits for its
+boundary below. The one exception is an allowed Shortcut run that waits for its
 callback: it holds the stop back, see [Shortcuts](#shortcuts).
 
 1. the chain is cancelled,
@@ -343,8 +343,8 @@ vendored iSH hook, and starts the guest with
 `LEG_BRIDGE_HOST_SOCKET=/run/leghost-bridge.sock`; the hook makes that path a
 socket inode in the guest and maps a `connect()` to it onto the listener. The
 listener routes every capability through this one endpoint, answers one
-request per connection, checks the RFC 8785 input digest and its shared
-approval ledger before an adapter runs, and is torn down with the session. The
+request per connection, checks the RFC 8785 input digest, asks the user with an
+alert before an export or a Shortcut run, and is torn down with the session. The
 [capability bridge contract](../docs/capability-bridge.md#the-ios-host) has
 the details: the start and teardown order, the Photos authorization matrix,
 the Files containment checks, the no-replace commit, and the failure reasons.
@@ -491,7 +491,7 @@ downloads exactly those files.
 
 | Input | URL | SHA-256 |
 | --- | --- | --- |
-| leg ios-mobile bundle `v0.71.6` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.71.6/leg-0.71.6-i686-unknown-linux-musl-mobile.tar.gz` | `66ff8482a78daaaea222b9690d5b5d977bc9e3316f7270a97c90c25ca56aaa78` |
+| leg ios-mobile bundle `v0.72.0` | `https://github.com/SHUKE-LABS/leg/releases/download/v0.72.0/leg-0.72.0-i686-unknown-linux-musl-mobile.tar.gz` | `4b1e340c2ac16b62e9bdfecd766a22a9d9a2d33fb44b052926b9e09c4ee9c76d` |
 | Alpine i386 root `3.20.3` | `https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86/alpine-minirootfs-3.20.3-x86.tar.gz` | `4c7ba1c9e6642692dd5cb302e5e58943221901f2e15991af7d5cb4ded80dc7b9` |
 
 The guest bundle is the ios-mobile release asset, not the generic iSH bundle.
@@ -545,22 +545,22 @@ discovery rules find it. The Skill calls only `shortcuts.invoke`; it asks for a
 missing name or input, and an unknown name returns `denied` with the stable
 reason `shortcut_not_registered` plus the registration instructions.
 
-Every invocation shows a host confirmation containing the exact name and an
-input summary. The host then opens Apple's public
+Every invocation shows an alert with the exact name and an input summary. After
+**Allow** the host opens Apple's public
 `shortcuts://x-callback-url/run-shortcut` endpoint. Text and JSON inputs use
 `input=text` and `text`. A file input uses `input=clipboard`: the guest names
 the file by the `copy_id` and the `relative_path` of a managed copy, the host
 copies it into its own staging area, and the host puts one local-only item on
 the clipboard for the Shortcuts app to read. The item carries the content of
 the file under the type of the file and the name of the file; it holds no path
-of the host. The confirmation names the file and says that the clipboard is
-overwritten. The item expires at the deadline of the request, and the host
+of the host. The alert names the file and says that the clipboard is
+replaced. The item expires at the deadline of the run, and the host
 removes it when the run ends, unless another app has written to the clipboard
 since. A Shortcut reads the content of the file, not its name: iOS names the
 item of the pasteboard itself, so an action that asks for the name of a file
 answers `Clipboard <date>`. Text and JSON inputs and
 callback results are capped at 32 KiB;
-callback waits are capped at 30 seconds.
+a run is capped at 25 seconds after the **Allow**.
 Callback URLs carry a host-generated one-time state value rather than the
 guest's request ID; unknown or stale callback states are ignored.
 The host returns structured `ok`, `denied`, `cancelled`, `unavailable`, or
@@ -573,7 +573,7 @@ copy is `denied/invalid_selection`, a file over the 256 MiB transfer limit is
 `error/insufficient_space`, and a clipboard that does not take the item is
 `error/pasteboard_failed`.
 
-An approved run opens the Shortcuts app, which puts LegHost in the background.
+An allowed run opens the Shortcuts app, which puts LegHost in the background.
 The host holds the session there with a background task until the last pending
 run has its answer. A callback brings LegHost forward and the session goes on.
 After a timeout or a cancel in the background the guest gets its answer first,
@@ -582,14 +582,14 @@ background; when it ends them before the answer, the session is interrupted at
 once.
 
 The adapter uses no private Shortcuts database entitlement and grants no
-automatic permission. The host confirmation is mandatory for every run, and
+automatic permission. The **Allow** of the user is mandatory for every run, and
 individual Shortcut actions may display Apple's own permission prompts. The
 guest/model sees the registered name and the bounded text/JSON input shape it
 requested, or the `copy_id` and `relative_path` of the managed copy it named
-for a file, the approval review, and the structured Shortcut result or error.
+for a file, and the structured Shortcut result or error.
 It never receives Shortcut source or an unregistered automation list.
 
-The pinned SHA-256 is the `SHA256SUMS` entry the `v0.71.6` release publishes
+The pinned SHA-256 is the `SHA256SUMS` entry the `v0.72.0` release publishes
 for the ios-mobile asset. The build and `ios/tests/run-pinned-inputs.sh` fail
 closed on an archive that does not match it.
 

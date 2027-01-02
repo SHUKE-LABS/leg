@@ -51,21 +51,17 @@ private struct ShortcutCallbackError {
 
 /// A native adapter for the `shortcuts.invoke` bridge capability.
 ///
-/// The `BridgeListener` owns the transport and the approval ledger. This
-/// adapter owns only the host-side registration lookup, confirmation prompt,
-/// public Shortcuts URL, and callback lifetime. In particular, it never keeps
-/// an approval token: a token is valid only in the listener that issued it.
+/// The `BridgeListener` owns the transport and asks the user. This adapter
+/// owns only the host-side registration lookup, the text of that question, the
+/// public Shortcuts URL, and the callback lifetime.
 @MainActor
 final class ShortcutsAdapter: BridgeCapabilityAdapter {
     static let capability = "shortcuts.invoke"
     static let callbackScheme = "legshortcuts"
     static let maximumInputBytes = BridgeLimits.maxInputBytes
     static let maximumResultBytes = 32 * 1024
-    // The Rust bridge rejects review values larger than 8 KiB. Keep the
-    // human-facing fragment well below that ceiling because JSON encoding
-    // escapes quotes, backslashes, and control characters again.
+    /// The bound of the text in the question that the guest chose.
     static let maximumReviewSummaryBytes = 2 * 1024
-    static let maximumReviewBytes = BridgeLimits.maxReviewBytes
     /// The bound of the file a run hands over to a Shortcut.
     static let maximumFileBytes = BridgeLimits.maxTransferBytes
     /// How long the host waits for the clipboard to take the item.
@@ -74,9 +70,10 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     static let clipboardPollSeconds: TimeInterval = 0.02
 
     private let registry: ShortcutRegistrationStore
-    private let confirmation: (String, String) async -> Bool
     private let opener: (URL) async -> Bool
     private let clipboard: ShortcutClipboard
+    /// The bundle the text of the review comes from.
+    private let texts: Bundle
     private var callbacks: [String: AsyncStream<ShortcutCallback>.Continuation] = [:]
     private var timeoutTasks: [String: Task<Void, Never>] = [:]
     /// The pasteboard items of the runs that are in flight, by operation id.
@@ -89,9 +86,6 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     var onRunStarted: ((_ operationID: String) -> Void)?
 
     init(registry: ShortcutRegistrationStore,
-         confirmation: @escaping (String, String) async -> Bool = { name, summary in
-             await ShortcutConfirmation.confirm(name: name, summary: summary)
-         },
          opener: @escaping (URL) async -> Bool = { @MainActor url in
              await withCheckedContinuation { continuation in
                  UIApplication.shared.open(url, options: [:]) { opened in
@@ -99,19 +93,20 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                  }
              }
          },
-         clipboard: ShortcutClipboard = UIPasteboard.general) {
+         clipboard: ShortcutClipboard = UIPasteboard.general,
+         texts: Bundle = .main) {
         self.registry = registry
-        self.confirmation = confirmation
         self.opener = opener
         self.clipboard = clipboard
+        self.texts = texts
     }
 
     /// The protocol methods are nonisolated wrappers so the listener can call
     /// this UI-owned adapter from its worker task. The actual work hops to the
     /// main actor before it touches registration state or UIKit.
-    nonisolated func preview(_ request: BridgeCapabilityRequest,
-                             context: BridgeOperationContext) async throws -> BridgeJSON {
-        try await previewOnMain(request, context: context)
+    nonisolated func review(_ request: BridgeCapabilityRequest,
+                            context: BridgeOperationContext) async throws -> BridgeReview {
+        try await reviewOnMain(request, context: context)
     }
 
     nonisolated func perform(_ request: BridgeCapabilityRequest,
@@ -119,28 +114,16 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
         try await performOnMain(request, context: context)
     }
 
-    private func previewOnMain(_ request: BridgeCapabilityRequest,
-                               context: BridgeOperationContext) async throws -> BridgeJSON {
+    private func reviewOnMain(_ request: BridgeCapabilityRequest,
+                              context: BridgeOperationContext) throws -> BridgeReview {
         guard case .shortcutsInvoke(let input) = request else {
             throw BridgeFailure.protocolViolation("\(request.capability) runs without a Shortcut request")
         }
         let registration = try registration(for: input)
         let validation = try validate(input.input, for: registration.inputKind)
         let summary = try inputSummary(validation: validation, context: context)
-        guard await confirmation(registration.name, summary) else {
-            throw BridgeFailure.denied("user_refused", "the user did not approve running the registered Shortcut")
-        }
-        if Task.isCancelled { throw BridgeFailure.cancelled }
-
-        let review = BridgeJSON.object([
-            "shortcut": .string(registration.name),
-            "input": .string(summary),
-            "confirmation": .string("The user approved this registered Shortcut run."),
-        ])
-        guard BridgeCanonicalJSON.encode(review).count <= Self.maximumReviewBytes else {
-            throw BridgeFailure.error("review_too_large", "the Shortcut confirmation summary is too large")
-        }
-        return review
+        return BridgeReview(title: String(localized: "Run Shortcut?", bundle: texts),
+                            message: "\(registration.name)\n\(summary)")
     }
 
     private func performOnMain(_ request: BridgeCapabilityRequest,
@@ -193,7 +176,6 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
 
     /// Cancels callbacks when the guest session is torn down or interrupted.
     func cancelAll() {
-        ShortcutConfirmation.cancel()
         for callbackState in Array(callbacks.keys) {
             finishCallback(callbackState, result: .cancelled)
         }
@@ -313,30 +295,33 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
                                context: BridgeOperationContext) throws -> String {
         switch validation {
         case .text(let text):
-            return "text input (\(text.count) characters)"
+            return String(localized: "Text input (\(String(text.count)) characters)", bundle: texts)
         case .json(let input):
-            guard case .object(let members) = input else { return "JSON object" }
-            let prefix = "JSON object with fields: "
-            var summary = prefix
-            for (index, key) in members.map(\.key).sorted().enumerated() {
-                let separator = index == 0 ? "" : ", "
-                let escapedKey = escapedReviewFragment(key,
-                                                       maximumBytes: Self.maximumReviewSummaryBytes)
-                let candidate = summary + separator + escapedKey
-                if candidate.utf8.count + "…".utf8.count > Self.maximumReviewSummaryBytes {
-                    return summary + "…"
-                }
-                summary = candidate
-            }
-            return summary
+            guard case .object(let members) = input else { return "" }
+            return String(localized: "JSON object with fields: \(fieldNames(members))", bundle: texts)
         case .file(let copyID, let name):
             // The file is proven before the user is asked, so a request for a
-            // file that cannot run never reaches the confirmation.
+            // file that cannot run never reaches the question.
             try proveManagedCopy(copyID: copyID, name: name, context: context)
             let escaped = escapedReviewFragment(name, maximumBytes: Self.maximumReviewSummaryBytes)
-            return "file \(escaped) passes through the clipboard and overwrites "
-                + "the current clipboard contents"
+            return String(localized: "The file \(escaped) passes through the clipboard and replaces what is there now.",
+                          bundle: texts)
         }
+    }
+
+    /// The names of the fields of a JSON input, sorted, escaped, and bounded.
+    private func fieldNames(_ members: [BridgeJSONMember]) -> String {
+        var names = ""
+        for (index, key) in members.map(\.key).sorted().enumerated() {
+            let separator = index == 0 ? "" : ", "
+            let escapedKey = escapedReviewFragment(key, maximumBytes: Self.maximumReviewSummaryBytes)
+            let candidate = names + separator + escapedKey
+            if candidate.utf8.count + "…".utf8.count > Self.maximumReviewSummaryBytes {
+                return names + "…"
+            }
+            names = candidate
+        }
+        return names
     }
 
     /// Proves the managed copy exists and is small enough to hand over.
@@ -664,13 +649,13 @@ final class ShortcutsAdapter: BridgeCapabilityAdapter {
     }
 }
 
-/// Keeps the guest session up in the background while an approved Shortcut run
-/// waits for its answer.
+/// Keeps the guest session up in the background while an operation waits for
+/// its answer: the question to the user, and an approved Shortcut run.
 ///
 /// Opening the Shortcuts app puts LegHost in the background, where the host
-/// interrupts the session. A pending run holds that interruption back under a
-/// background task of iOS. The hold ends with the last pending run, or when
-/// iOS expires the task.
+/// interrupts the session. A pending operation holds that interruption back
+/// under a background task of iOS. The hold ends with the last pending
+/// operation, or when iOS expires the task.
 @MainActor
 final class ShortcutBackgroundHold {
     typealias BeginTask = @MainActor (_ expired: @escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier
@@ -678,7 +663,7 @@ final class ShortcutBackgroundHold {
     private let beginTask: BeginTask
     private let endTask: @MainActor (UIBackgroundTaskIdentifier) -> Void
     private let interrupt: @MainActor () async -> Void
-    /// The runs whose answer the guest does not have yet.
+    /// The operations whose answer the guest does not have yet.
     private var pendingRuns: Set<String> = []
     private var task = UIBackgroundTaskIdentifier.invalid
     private var inBackground = false
@@ -697,7 +682,24 @@ final class ShortcutBackgroundHold {
         self.interrupt = interrupt
     }
 
-    /// An approved run is about to open the Shortcuts app.
+    /// Puts `question` to the user through `confirm` and holds the session
+    /// until the guest has the answer.
+    ///
+    /// After an Allow only a Shortcut keeps the hold: a copy does not run in
+    /// the background.
+    func ask(_ question: BridgeQuestion,
+             confirm: @MainActor (BridgeReview) async throws -> Bool) async throws -> Bool {
+        if Task.isCancelled { throw BridgeFailure.cancelled }
+        runStarted(question.operationID)
+        let allowed = try await confirm(question.review)
+        if allowed && question.capability != ShortcutsAdapter.capability {
+            runSettled(question.operationID)
+        }
+        return allowed
+    }
+
+    /// The user is asked about an operation, or an approved run is about to
+    /// open the Shortcuts app.
     func runStarted(_ operationID: String) {
         pendingRuns.insert(operationID)
         guard task == .invalid else { return }
@@ -758,55 +760,3 @@ final class ShortcutBackgroundHold {
         endTask(held)
     }
 }
-
-/// Presents the explicit run confirmation without putting the confirmation
-/// decision into the guest or the model.
-@MainActor
-enum ShortcutConfirmation {
-    private static var pending: (alert: UIAlertController,
-                                  continuation: CheckedContinuation<Bool, Never>)?
-
-    static func confirm(name: String, summary: String) async -> Bool {
-        guard let presenter = topViewController() else { return false }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let alert = UIAlertController(title: String(localized: "Run Shortcut?"),
-                                              message: "\(name)\n\(summary)",
-                                              preferredStyle: .alert)
-                Self.pending = (alert, continuation)
-                alert.addAction(UIAlertAction(title: String(localized: "Deny"), style: .cancel) { _ in
-                    Task { @MainActor in Self.finish(false) }
-                })
-                alert.addAction(UIAlertAction(title: String(localized: "Allow"), style: .default) { _ in
-                    Task { @MainActor in Self.finish(true) }
-                })
-                presenter.present(alert, animated: true)
-            }
-        } onCancel: {
-            Task { @MainActor in Self.cancel() }
-        }
-    }
-
-    static func cancel() {
-        guard let pending else { return }
-        Self.pending = nil
-        pending.alert.dismiss(animated: true)
-        pending.continuation.resume(returning: false)
-    }
-
-    private static func finish(_ result: Bool) {
-        guard let pending else { return }
-        Self.pending = nil
-        pending.continuation.resume(returning: result)
-    }
-
-    private static func topViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let window = scenes.flatMap(\.windows).first { $0.isKeyWindow }
-        var controller = window?.rootViewController
-        while let presented = controller?.presentedViewController { controller = presented }
-        return controller
-    }
-}
-
-// End of file

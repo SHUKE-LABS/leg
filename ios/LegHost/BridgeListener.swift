@@ -6,7 +6,6 @@ import Security
 /// The status a host reply carries.
 enum BridgeReplyStatus: String {
     case ok
-    case approvalRequired = "approval_required"
     case denied
     case cancelled
     case unavailable
@@ -106,7 +105,7 @@ enum BridgeCapabilityRequest: Equatable {
         "photos.search", "photos.export", "files.import", "files.export", "shortcuts.invoke",
     ]
 
-    /// The capabilities that run only after a human approved them.
+    /// The capabilities that run only after the user allowed them.
     static let approvalCapabilities: Set<String> = [
         "photos.export", "files.export", "shortcuts.invoke",
     ]
@@ -241,7 +240,6 @@ enum BridgeCapabilityRequest: Equatable {
 enum BridgeLimits {
     static let maxInputBytes = 32 * 1024
     static let maxResultBytes = 64 * 1024
-    static let maxReviewBytes = 8 * 1024
     static let maxFrameBytes = 64 * 1024
     static let maxTransferBytes: Int64 = 268_435_456
     static let defaultSearchLimit = 20
@@ -257,20 +255,16 @@ enum BridgeLimits {
     static let defaultTimeoutMs = 5_000
     static let minTimeoutMs = 100
     static let maxTimeoutMs = 30_000
-    /// The longest deadline of a request that waits for a person in a file
-    /// picker.
-    static let maxPickerTimeoutMs = 300_000
-    /// How long an approval stays valid, in seconds.
-    static let approvalLifetimeSeconds: Int64 = 600
+    /// The longest deadline of a request that waits for a person: for an
+    /// answer, or in a file picker.
+    static let maxPersonTimeoutMs = 300_000
 
-    /// The longest deadline a request for `capability` with `input` may
-    /// carry, in milliseconds.
-    static func longestTimeoutMs(capability: String, input: BridgeJSON) -> Int {
+    /// The longest deadline a request for `capability` may carry, in
+    /// milliseconds.
+    static func longestTimeoutMs(capability: String) -> Int {
         switch capability {
-        case "files.import", "files.export":
-            return maxPickerTimeoutMs
-        case "photos.export" where input["destination"]?.stringValue == BridgePhotoDestination.filesPicker.rawValue:
-            return maxPickerTimeoutMs
+        case "files.import", "files.export", "photos.export", "shortcuts.invoke":
+            return maxPersonTimeoutMs
         default:
             return maxTimeoutMs
         }
@@ -476,115 +470,40 @@ struct BridgeOperationContext {
     var publishManagedCopy: (_ copyID: String) throws -> Void = { _ in }
 }
 
+/// What the user reads before an operation runs, in the language of the app.
+struct BridgeReview: Equatable, Sendable {
+    let title: String
+    let message: String
+}
+
+/// One question to the user: whether an operation may run.
+struct BridgeQuestion: Equatable, Sendable {
+    let capability: String
+    let operationID: String
+    let review: BridgeReview
+}
+
 /// A host adapter that serves capabilities.
 ///
-/// The listener checked the envelope, the schema, and the approval before
-/// it calls an adapter. Cancellation is the Swift task's: the listener
+/// The listener checked the envelope and the schema before it calls an
+/// adapter. Cancellation is the Swift task's: the listener
 /// cancels the task at the deadline and at teardown, and an adapter that
 /// sees it stops, removes what it staged, and throws `CancellationError` or
 /// `BridgeFailure.cancelled`.
 protocol BridgeCapabilityAdapter: AnyObject {
-    /// The review summary of a capability that needs an approval.
+    /// What the user is asked before a capability that needs an approval.
     ///
-    /// A preview has no side effect: it opens no picker, reads no content,
-    /// stages nothing, and changes no destination. It may look up metadata
-    /// to say what would happen.
-    func preview(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON
+    /// A review has no side effect: it opens no picker, reads no content,
+    /// stages nothing, and changes no destination. A request that cannot run
+    /// throws here, so the user is not asked about it.
+    func review(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeReview
 
     /// Runs the capability and returns its result.
     ///
     /// For a capability that needs an approval, the listener calls this only
-    /// with an approval it verified. A failure is a thrown `BridgeFailure`.
+    /// after the user allowed the review of the same request. A failure is a
+    /// thrown `BridgeFailure`.
     func perform(_ request: BridgeCapabilityRequest, context: BridgeOperationContext) async throws -> BridgeJSON
-}
-
-// MARK: - The approval ledger
-
-/// The approvals the host issued to one guest generation.
-///
-/// The ledger lives in memory and belongs to one listener, so a new
-/// generation starts with none. It keeps the SHA-256 of a token, never the
-/// token. An approval is valid while `now <= expiresAt`, with
-/// `expiresAt = issuedAt + 600` in whole Unix seconds, the rule the guest
-/// bridge applies too. Expired records are pruned before every lookup,
-/// insert, and transition.
-struct BridgeApprovalLedger {
-    enum State: Equatable {
-        case unused
-        /// A continuation is running on the approval.
-        case inFlight
-        case redeemed
-    }
-
-    struct Record: Equatable {
-        let capability: String
-        let inputDigest: String
-        let issuedAt: Int64
-        let expiresAt: Int64
-        var state: State
-    }
-
-    /// The most approvals the ledger holds; the oldest goes first.
-    static let capacity = 32
-
-    private(set) var records: [String: Record] = [:]
-
-    /// Issues a token for `capability` and `inputDigest`.
-    mutating func issue(capability: String, inputDigest: String, now: Int64) -> String {
-        prune(now: now)
-        while records.count >= Self.capacity,
-              let oldest = records.min(by: { $0.value.issuedAt < $1.value.issuedAt })?.key {
-            records.removeValue(forKey: oldest)
-        }
-        let token = BridgeValidation.newGeneratedID() + BridgeValidation.newGeneratedID()
-        records[Self.key(token)] = Record(capability: capability, inputDigest: inputDigest, issuedAt: now,
-                                          expiresAt: now + BridgeLimits.approvalLifetimeSeconds, state: .unused)
-        return token
-    }
-
-    /// Starts a continuation on `token`; the returned key finishes it.
-    mutating func begin(token: String, capability: String, inputDigest: String, now: Int64) throws -> String {
-        let key = Self.key(token)
-        defer { prune(now: now) }
-        guard let record = records[key] else {
-            throw BridgeFailure.denied("approval_unknown", "the host did not issue the approval token")
-        }
-        guard now <= record.expiresAt else {
-            records.removeValue(forKey: key)
-            throw BridgeFailure.denied("approval_expired", "the approval expired")
-        }
-        guard record.state == .unused else {
-            throw BridgeFailure.denied("approval_used", "the approval was already used")
-        }
-        guard record.capability == capability, record.inputDigest == inputDigest else {
-            throw BridgeFailure.denied("approval_mismatch", "the approval was issued for another request")
-        }
-        records[key]?.state = .inFlight
-        return key
-    }
-
-    /// Ends the continuation on `key`: a decision redeems the approval, and
-    /// anything else — a cancel, a timeout, a failure — invalidates it.
-    mutating func finish(key: String, redeemed: Bool, now: Int64) {
-        prune(now: now)
-        if redeemed {
-            records[key]?.state = .redeemed
-        } else {
-            records.removeValue(forKey: key)
-        }
-    }
-
-    mutating func prune(now: Int64) {
-        records = records.filter { now <= $0.value.expiresAt }
-    }
-
-    mutating func discardAll() {
-        records.removeAll()
-    }
-
-    static func key(_ token: String) -> String {
-        BridgeCanonicalJSON.sha256Hex(Data(token.utf8))
-    }
 }
 
 // MARK: - The guest endpoint
@@ -632,10 +551,10 @@ struct BridgeListenerError: Error, LocalizedError {
 ///   an `input_sha256` that is not the digest of the input — is refused with
 ///   `error/host_protocol_violation` when it names a usable request id and
 ///   nonce, and closed without a reply otherwise;
-/// - a capability that needs an approval and carries no token is a preview:
-///   the adapter describes what it would do, and the host issues a token;
-/// - a continuation runs only on a token this listener issued for the same
-///   capability and input, unused and not expired.
+/// - a capability that needs an approval is put to the user, and runs in the
+///   same exchange when the user allows it in time;
+/// - the host issues no approval token, so a request that carries one is
+///   refused with `denied/approval_unknown`.
 ///
 /// The work of an adapter is cancelled at the request deadline, when the
 /// guest closes the connection, and at teardown.
@@ -696,8 +615,9 @@ final class BridgeListener: @unchecked Sendable {
     private let stagingRoot: URL
     private let managedRoot: URL
     private let guestAdopter: (String) -> Bool
-    /// The clock of the ledger, in whole Unix seconds.
-    var now: () -> Int64 = { Int64(Date().timeIntervalSince1970.rounded(.down)) }
+    /// Puts a question to the user; true is an Allow. A question that could
+    /// not be asked, or that the host closed, throws.
+    private let ask: (BridgeQuestion) async throws -> Bool
     /// The clock of the request deadlines; the tests move it.
     var clock: () -> Date = { Date() }
     /// Called with the status of every reply the listener wrote.
@@ -707,8 +627,8 @@ final class BridgeListener: @unchecked Sendable {
     /// The guest closed the connection before the answer could reach it: the
     /// host has no one left to answer, and the reason belongs in the log.
     var onReplyFailure: ((Int32) -> Void)?
-    /// Called with the operation id once the `perform` of an adapter is over
-    /// for the guest: the guest took the reply, or its connection is gone.
+    /// Called with the operation id once an operation is over for the guest:
+    /// the guest took the reply, or its connection is gone.
     var onSettled: ((_ operationID: String) -> Void)?
     /// How long the teardown waits for the workers before it leaves the rest
     /// of the teardown to the last worker that ends.
@@ -732,11 +652,16 @@ final class BridgeListener: @unchecked Sendable {
     /// How long a stopped adapter may take to remove what it staged before
     /// the answer goes out anyway, in seconds.
     var answerCleanup: TimeInterval = 0.2
+    /// The part of the deadline a question leaves for the work, in seconds,
+    /// and the longest time a Shortcut run gets after the Allow.
+    ///
+    /// A run opens the Shortcuts app, and iOS grants about thirty seconds in
+    /// the background: the answer has to be inside that grant.
+    static let workReserve: TimeInterval = 25
     /// Called with the socket path right before the bind, for the tests.
     var beforeBind: ((String) -> Void)?
 
     private let lock = NSLock()
-    private var ledger = BridgeApprovalLedger()
     private var listenFD: Int32 = -1
     private var wakeFDs: [Int32] = [-1, -1]
     private var socketDirectory: URL?
@@ -756,7 +681,8 @@ final class BridgeListener: @unchecked Sendable {
          socketParent: URL = BridgeListener.defaultSocketParent,
          stagingRoot: URL,
          managedRoot: URL,
-         guestAdopter: @escaping (_ guestPath: String) -> Bool = { _ in true }) {
+         guestAdopter: @escaping (_ guestPath: String) -> Bool = { _ in true },
+         ask: @escaping (BridgeQuestion) async throws -> Bool) {
         self.generation = generation
         self.generationID = BridgeValidation.newGeneratedID()
         self.adapters = adapters
@@ -765,6 +691,7 @@ final class BridgeListener: @unchecked Sendable {
         self.stagingRoot = stagingRoot
         self.managedRoot = managedRoot
         self.guestAdopter = guestAdopter
+        self.ask = ask
     }
 
     deinit {
@@ -774,13 +701,6 @@ final class BridgeListener: @unchecked Sendable {
         beginShutdown()
         _ = workers.wait(timeout: .now() + joinTimeout)
         release()
-    }
-
-    /// The approvals the listener holds, for the tests.
-    var approvals: BridgeApprovalLedger {
-        lock.lock()
-        defer { lock.unlock() }
-        return ledger
     }
 
     // MARK: Start and stop
@@ -1082,7 +1002,6 @@ final class BridgeListener: @unchecked Sendable {
     private func release() {
         lock.lock()
         defer { lock.unlock() }
-        ledger.discardAll()
         if registered {
             registrar.unregister(generation: generation)
             registered = false
@@ -1175,7 +1094,7 @@ final class BridgeListener: @unchecked Sendable {
     private struct Reply {
         let status: BridgeReplyStatus
         let body: BridgeJSON
-        /// The operation this reply settles, when an adapter performed one.
+        /// The operation this reply settles, when one was asked or performed.
         var settles: String?
     }
 
@@ -1245,54 +1164,63 @@ final class BridgeListener: @unchecked Sendable {
         let gap = answerGap * reserve / room
         let workDeadline = arrived.addingTimeInterval(timeout - reserve)
         let answerDeadline = arrived.addingTimeInterval(timeout - gap)
-        let context = BridgeOperationContext(
-            generation: generationID,
-            operationID: operationID,
-            deadline: workDeadline,
-            paths: BridgeOperationPaths(
-                staging: stagingRoot.appendingPathComponent(generationID, isDirectory: true)
-                    .appendingPathComponent(operationID, isDirectory: true),
-                managedRoot: managedRoot),
-            publishManagedCopy: { [guestAdopter] copyID in
-                guard guestAdopter("\(Self.managedGuestPath)/\(copyID)") else {
-                    throw BridgeFailure.error("io_failure", "the guest could not be given the managed copy")
-                }
-            })
-
-        // A preview: the adapter says what it would do, and nothing happens.
-        if typed.requiresApproval && request.approvalToken == nil {
-            switch run(fd: fd, deadline: context.deadline, answerDeadline: answerDeadline,
-                       { try await adapter.preview(typed, context: context) }) {
-            case .failure(let error):
-                return failure(error)
-            case .success(let review):
-                guard BridgeCanonicalJSON.encode(review).count <= BridgeLimits.maxReviewBytes else {
-                    return failure(.error("result_too_large", "the review summary is larger than the limit"))
-                }
-                lock.lock()
-                let token = ledger.issue(capability: request.capability, inputDigest: request.inputDigest, now: now())
-                lock.unlock()
-                return reply(.approvalRequired, result: .object(["approval_token": .string(token), "review": review]))
-            }
+        func context(until deadline: Date) -> BridgeOperationContext {
+            BridgeOperationContext(
+                generation: generationID,
+                operationID: operationID,
+                deadline: deadline,
+                paths: BridgeOperationPaths(
+                    staging: stagingRoot.appendingPathComponent(generationID, isDirectory: true)
+                        .appendingPathComponent(operationID, isDirectory: true),
+                    managedRoot: managedRoot),
+                publishManagedCopy: { [guestAdopter] copyID in
+                    guard guestAdopter("\(Self.managedGuestPath)/\(copyID)") else {
+                        throw BridgeFailure.error("io_failure", "the guest could not be given the managed copy")
+                    }
+                })
         }
 
-        var ledgerKey: String?
-        if let token = request.approvalToken {
-            lock.lock()
-            defer { lock.unlock() }
-            do {
-                ledgerKey = try ledger.begin(token: token, capability: request.capability,
-                                             inputDigest: request.inputDigest, now: now())
-            } catch let error as BridgeFailure {
-                return failure(error)
-            } catch {
-                return failure(.denied("approval_unknown", "the approval token is not usable"))
+        guard request.approvalToken == nil else {
+            return failure(.denied("approval_unknown", "the host did not issue the approval token"))
+        }
+        var deadline = workDeadline
+        if typed.requiresApproval {
+            let workReserve = min(Self.workReserve, workDeadline.timeIntervalSince(arrived) / 2)
+            let questionDeadline = workDeadline.addingTimeInterval(-workReserve)
+            let reviewContext = context(until: workDeadline)
+            let allowed: Result<Bool, BridgeFailure> = run(fd: fd, deadline: questionDeadline,
+                                                           answerDeadline: answerDeadline) { [ask] in
+                let review = try await adapter.review(typed, context: reviewContext)
+                return try await ask(BridgeQuestion(capability: request.capability, operationID: operationID,
+                                                    review: review))
+            }
+            var refusal: BridgeFailure?
+            switch allowed {
+            case .success(true) where clock() < questionDeadline:
+                break
+            case .success(false):
+                refusal = .denied("user_refused", "the user did not allow it, and nothing ran")
+            case .failure(let error) where error != .timeout:
+                refusal = error
+            default:
+                refusal = .error("timeout", "the user did not answer in time, and nothing ran")
+            }
+            if let refusal {
+                var refused = failure(refusal)
+                refused.settles = operationID
+                return refused
+            }
+            if case .shortcutsInvoke = typed {
+                deadline = min(workDeadline, clock().addingTimeInterval(Self.workReserve))
             }
         }
 
         var answer: Reply
-        switch run(fd: fd, deadline: context.deadline, answerDeadline: answerDeadline,
-                   { try await adapter.perform(typed, context: context) }) {
+        let performContext = context(until: deadline)
+        // The answer keeps its distance from the end of the work.
+        let performAnswerDeadline = answerDeadline.addingTimeInterval(deadline.timeIntervalSince(workDeadline))
+        switch run(fd: fd, deadline: deadline, answerDeadline: performAnswerDeadline,
+                   { try await adapter.perform(typed, context: performContext) }) {
         case .success(let result):
             if BridgeCanonicalJSON.encode(result).count > BridgeLimits.maxResultBytes {
                 answer = failure(.error("result_too_large", "the result is larger than the limit"))
@@ -1303,12 +1231,6 @@ final class BridgeListener: @unchecked Sendable {
             answer = failure(error)
         }
         answer.settles = operationID
-        if let ledgerKey {
-            let decided = answer.status == .ok || answer.status == .denied
-            lock.lock()
-            ledger.finish(key: ledgerKey, redeemed: decided, now: now())
-            lock.unlock()
-        }
         return answer
     }
 
@@ -1327,15 +1249,15 @@ final class BridgeListener: @unchecked Sendable {
         }
     }
 
-    /// Runs the work of an adapter until it ends, the deadline passes, the
-    /// guest closes the connection, or the listener shuts down.
+    /// Runs a question or the work of an adapter until it ends, the deadline
+    /// passes, the guest closes the connection, or the listener shuts down.
     ///
     /// The deadline is the deadline of the work; the answer deadline is the
     /// moment the answer has to be written to reach the guest.
-    private func run(fd: Int32, deadline: Date, answerDeadline: Date,
-                     _ body: @escaping () async throws -> BridgeJSON) -> Result<BridgeJSON, BridgeFailure> {
+    private func run<Value>(fd: Int32, deadline: Date, answerDeadline: Date,
+                            _ body: @escaping () async throws -> Value) -> Result<Value, BridgeFailure> {
         let done = DispatchSemaphore(value: 0)
-        let box = ResultBox()
+        let box = ResultBox<Value>()
         lock.lock()
         guard accepting else {
             lock.unlock()
@@ -1417,17 +1339,17 @@ final class BridgeListener: @unchecked Sendable {
         return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0
     }
 
-    private final class ResultBox: @unchecked Sendable {
+    private final class ResultBox<Value>: @unchecked Sendable {
         private let lock = NSLock()
-        private var value: Result<BridgeJSON, BridgeFailure>?
+        private var value: Result<Value, BridgeFailure>?
 
-        func set(_ result: Result<BridgeJSON, BridgeFailure>) {
+        func set(_ result: Result<Value, BridgeFailure>) {
             lock.lock()
             value = result
             lock.unlock()
         }
 
-        func get() -> Result<BridgeJSON, BridgeFailure>? {
+        func get() -> Result<Value, BridgeFailure>? {
             lock.lock()
             defer { lock.unlock() }
             return value
@@ -1446,8 +1368,6 @@ struct HostRequest {
     let nonce: String
     let capability: String
     let input: BridgeJSON
-    /// The digest the host computed; the request's own only has to agree.
-    let inputDigest: String
     let approvalToken: String?
     let timeoutMs: Int
 
@@ -1484,7 +1404,7 @@ struct HostRequest {
             token = text
         }
         guard let timeout = value["timeout_ms"]?.integerValue,
-              (Int64(BridgeLimits.minTimeoutMs)...Int64(BridgeLimits.longestTimeoutMs(capability: capability, input: input)))
+              (Int64(BridgeLimits.minTimeoutMs)...Int64(BridgeLimits.longestTimeoutMs(capability: capability)))
                 .contains(timeout) else {
             throw BridgeFailure.protocolViolation("the request deadline is out of range")
         }
@@ -1492,7 +1412,6 @@ struct HostRequest {
         self.nonce = nonce
         self.capability = capability
         self.input = input
-        self.inputDigest = computed
         self.approvalToken = token
         self.timeoutMs = Int(timeout)
     }

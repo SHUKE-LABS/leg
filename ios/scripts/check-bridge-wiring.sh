@@ -30,8 +30,8 @@ expect() {
     fi
 }
 
-for file in BridgeCanonicalJSON.swift BridgeListener.swift PhotosAdapter.swift FilesAdapter.swift GuestSkillInstaller.swift \
-    ImageAttachments.swift; do
+for file in BridgeCanonicalJSON.swift BridgeListener.swift PhotosAdapter.swift FilesAdapter.swift \
+    BridgeConfirmation.swift GuestSkillInstaller.swift ImageAttachments.swift; do
     expect AA11AA11AA11AA11AA110032 LegHost "${file}" Sources
 done
 expect AA11AA11AA11AA11AA110034 LegHost skills Resources

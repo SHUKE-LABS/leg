@@ -732,10 +732,6 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         }
         return ShortcutsAdapter(
             registry: shortcutRegistry,
-            confirmation: { [useSheet = options.fixtureScenario == .chat] name, summary in
-                if useSheet { return await ShortcutConfirmation.confirm(name: name, summary: summary) }
-                return true
-            },
             opener: { [weak self] url in
                 guard let self,
                       let callback = Self.shortcutsFixtureCallback(from: url) else {
@@ -750,7 +746,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         return ShortcutsAdapter(registry: shortcutRegistry)
         #endif
     }()
-    /// Holds the interruption back while an approved Shortcut run is pending.
+    /// Holds the interruption back while a question to the user or an approved
+    /// Shortcut run is pending.
     private lazy var shortcutHold: ShortcutBackgroundHold = ShortcutBackgroundHold(
         interrupt: { [weak self] in await self?.interruptSession() })
     /// Whether the run still has to interrupt the session on its own.
@@ -936,9 +933,24 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
     /// The app went to the background.
     ///
     /// The session is interrupted, at once or, while an approved Shortcut run
-    /// is pending, when that run ends without bringing the app back.
+    /// is pending, when that run ends without bringing the app back. An open
+    /// question closes, and the guest gets that answer before the
+    /// interruption.
     func handleBackground() {
         shortcutHold.enteredBackground()
+        BridgeConfirmation.close(BridgeConfirmation.unavailable("the app went to the background"))
+    }
+
+    /// Asks the user whether an operation of the guest may run.
+    private func ask(_ question: BridgeQuestion) async throws -> Bool {
+        #if DEBUG
+        // The fixture that returns a fixed result has no one to tap.
+        if options.shortcutsFixture, options.fixtureScenario != .chat,
+           question.capability == ShortcutsAdapter.capability {
+            return try await shortcutHold.ask(question) { _ in true }
+        }
+        #endif
+        return try await shortcutHold.ask(question) { try await BridgeConfirmation.ask($0) }
     }
 
     /// Interrupts the session.
@@ -1049,8 +1061,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         "{\"count\":2,\"ok\":true,\"source\":\"ios-shortcuts-fixture\"}"
 
     /// Seeds the fixture registration without changing the production setup
-    /// flow. The adapter still performs its normal exact-name lookup and
-    /// approval binding for every request.
+    /// flow. The adapter still performs its normal exact-name lookup for every
+    /// request.
     private func configureShortcutsFixtureIfNeeded() throws {
         guard options.shortcutsFixture, options.fixtureScenario != .chat,
               shortcutRegistry.registration(named: Self.shortcutsFixtureName) == nil else {
@@ -1172,6 +1184,7 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         guest_runtime_set_output_notify(nil, nil)
         guest_runtime_set_exit_notify(nil, nil)
         exitContext = nil
+        BridgeConfirmation.close(.cancelled)
         shortcutsAdapter.cancelAll()
 
         // A start of the session API that is under way ends first: a program
@@ -1757,7 +1770,11 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
             socketParent: socketParent,
             stagingRoot: stagingRoot,
             managedRoot: chatRoot,
-            guestAdopter: { path in path.withCString { guest_runtime_adopt_host_tree($0) } == 0 })
+            guestAdopter: { path in path.withCString { guest_runtime_adopt_host_tree($0) } == 0 },
+            ask: { [weak self] question in
+                guard let self else { throw BridgeFailure.cancelled }
+                return try await self.ask(question)
+            })
         listener.onReply = { [weak self] status in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -2158,9 +2175,8 @@ final class GuestHostController: NSObject, ObservableObject, WKScriptMessageHand
         environment.removeAll { $0.hasPrefix("LEG_TIMEOUT_SECS=")
             || $0.hasPrefix("LEG_STREAM_IDLE_TIMEOUT_SECS=") }
         if scenario == .chat {
-            // A file Shortcut can open Files and then ask for approval. The
-            // import of a file asks for 300000 ms, so the bash call that
-            // carries it has to outlast that deadline.
+            // A request that waits for the user asks for 300000 ms, so the
+            // bash call that carries it has to outlast that deadline.
             environment.removeAll { $0.hasPrefix("LEG_BASH_TIMEOUT_SECS=") }
             environment.append("LEG_BASH_TIMEOUT_SECS=330")
         }
