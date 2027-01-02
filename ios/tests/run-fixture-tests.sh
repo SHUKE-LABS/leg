@@ -82,6 +82,28 @@ if [[ -z "${udid}" ]]; then
 fi
 echo "simulator: ${udid}"
 
+log="$(mktemp)"
+trap 'rm -f "${log}"' EXIT
+
+run_test() {
+    local test="$1"
+    shift
+    xcodebuild test-without-building "$@" \
+        -project "${PROJECT}" \
+        -scheme "${SCHEME}" \
+        -sdk iphonesimulator \
+        -destination "platform=iOS Simulator,id=${udid}" \
+        -derivedDataPath "${DERIVED_DATA}" \
+        -only-testing:"${TEST_CLASS}/${test}" 2>&1 | tee "${log}"
+}
+
+# xcodebuild can stop on the result bundle that it is writing itself, before
+# the test starts.
+collided_with_its_bundle() {
+    grep -q 'Existing file at -resultBundlePath' "${log}" &&
+        ! grep -q 'Test Case .* started' "${log}"
+}
+
 status=0
 for test in "${tests[@]}"; do
     echo "=== ${test}"
@@ -95,21 +117,25 @@ for test in "${tests[@]}"; do
     xcrun simctl terminate "${udid}" com.shukelabs.leg >/dev/null 2>&1 || true
     sleep 2
     # Xcode rotates Logs/Test before the last chat action runs.
+    bundle=""
     set --
     if [[ -n "${CHAT_ACTION_RESULTS:-}" ]]; then
         mkdir -p "${CHAT_ACTION_RESULTS}"
-        set -- -resultBundlePath "${CHAT_ACTION_RESULTS}/${test}.xcresult"
+        bundle="${CHAT_ACTION_RESULTS}/${test}.xcresult"
+        set -- -resultBundlePath "${bundle}"
     fi
-    if ! xcodebuild test-without-building "$@" \
-        -project "${PROJECT}" \
-        -scheme "${SCHEME}" \
-        -sdk iphonesimulator \
-        -destination "platform=iOS Simulator,id=${udid}" \
-        -derivedDataPath "${DERIVED_DATA}" \
-        -only-testing:"${TEST_CLASS}/${test}"; then
-        echo "error: ${test} failed" >&2
-        status=1
+    if run_test "${test}" "$@"; then
+        continue
     fi
+    if [[ -n "${bundle}" ]] && collided_with_its_bundle; then
+        echo "${test} did not start: xcodebuild collided with its result bundle; running it once more"
+        rm -rf "${bundle}"
+        if run_test "${test}" "$@"; then
+            continue
+        fi
+    fi
+    echo "error: ${test} failed" >&2
+    status=1
 done
 
 if [[ "${status}" -ne 0 ]]; then
