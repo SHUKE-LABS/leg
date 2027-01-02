@@ -1185,6 +1185,9 @@ in `build/dd`; `--class LegHostUITests/BridgeCapabilityUITests <test ...>`
 runs bridge tests the same way, as the `ios-bridge-lifecycle` CI job does.
 When `xcodebuild` stops on its own result bundle before the test starts, the
 script removes that bundle and runs the test once more.
+When an iOS job of CI fails, its artifact also has the crash reports (`.ips`)
+that LegHost left during that job; `ios/tests/collect-crash-reports.py` picks
+them.
 
 The Files cases in `ChatUITests` open the native picker. On a fresh simulator,
 place `Example.txt` containing `chat document` and `ios/tests/Pattern.png` in the root
